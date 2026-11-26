@@ -1,0 +1,15 @@
+[package]
+name = "veylith-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+curve25519-dalek.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,373 @@
+//! Goldilocks field arithmetic (`p = 2^64 - 2^32 + 1`), Poseidon2 algebraic hash
+//! permutation (width 12, rate 8), and Poseidon2 Merkle accumulator for FCMP proving.
+
+use std::ops::{Add, Mul, Sub};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::MerkleProof;
+
+/// Prime modulus for the 64-bit Goldilocks field: `p = 2^64 - 2^32 + 1`.
+pub const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
+
+const WIDTH: usize = 12;
+const RATE: usize = 8;
+const EXTERNAL_HALF_ROUNDS: usize = 4;
+const INTERNAL_ROUNDS: usize = 22;
+const INTERNAL_DIAG: [u64; WIDTH] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+
+/// Element of the prime field `F_p` where `p = 2^64 - 2^32 + 1`.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Goldilocks(pub u64);
+
+impl Goldilocks {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    /// Reduces `v` modulo `GOLDILOCKS_MODULUS`.
+    pub fn new(v: u64) -> Self {
+        Self(v % GOLDILOCKS_MODULUS)
+    }
+
+    /// Field exponentiation `self^exp mod p`.
+    pub fn pow(self, mut exp: u64) -> Self {
+        let mut base = self;
+        let mut acc = Self::ONE;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = acc * base;
+            }
+            base = base * base;
+            exp >>= 1;
+        }
+        acc
+    }
+
+    /// Multiplicative inverse via Fermat's Little Theorem, returning `None` for zero.
+    pub fn inv(self) -> Option<Self> {
+        if self.0 == 0 {
+            None
+        } else {
+            Some(self.pow(GOLDILOCKS_MODULUS - 2))
+        }
+    }
+
+    /// Poseidon2 degree-7 power S-box `x -> x^7`.
+    #[inline]
+    pub fn sbox(self) -> Self {
+        let x2 = self * self;
+        let x3 = x2 * self;
+        let x4 = x2 * x2;
+        x4 * x3
+    }
+}
+
+impl Add for Goldilocks {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        let sum = u128::from(self.0) + u128::from(rhs.0);
+        Self((sum % u128::from(GOLDILOCKS_MODULUS)) as u64)
+    }
+}
+
+impl Sub for Goldilocks {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        if self.0 >= rhs.0 {
+            Self(self.0 - rhs.0)
+        } else {
+            Self(GOLDILOCKS_MODULUS - (rhs.0 - self.0))
+        }
+    }
+}
+
+impl Mul for Goldilocks {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self {
+        let prod = u128::from(self.0) * u128::from(rhs.0);
+        Self((prod % u128::from(GOLDILOCKS_MODULUS)) as u64)
+    }
+}
+
+struct RoundConstants {
+    external_begin: [[Goldilocks; WIDTH]; EXTERNAL_HALF_ROUNDS],
+    internal: [Goldilocks; INTERNAL_ROUNDS],
+    external_end: [[Goldilocks; WIDTH]; EXTERNAL_HALF_ROUNDS],
+}
+
+static ROUND_CONSTANTS: OnceLock<RoundConstants> = OnceLock::new();
+
+fn compute_round_constants() -> RoundConstants {
+    let mut xof = blake3::Hasher::new();
+    xof.update(b"veylith.poseidon2.goldilocks.w12.rc.v1");
+    let mut reader = xof.finalize_xof();
+
+    let mut next_fe = || -> Goldilocks {
+        let mut buf = [0u8; 8];
+        loop {
+            reader.fill(&mut buf);
+            let candidate = u64::from_le_bytes(buf);
+            if candidate < GOLDILOCKS_MODULUS {
+                return Goldilocks(candidate);
+            }
+        }
+    };
+
+    let mut external_begin = [[Goldilocks::ZERO; WIDTH]; EXTERNAL_HALF_ROUNDS];
+    for round in &mut external_begin {
+        for slot in round {
+            *slot = next_fe();
+        }
+    }
+    let mut internal = [Goldilocks::ZERO; INTERNAL_ROUNDS];
+    for slot in &mut internal {
+        *slot = next_fe();
+    }
+    let mut external_end = [[Goldilocks::ZERO; WIDTH]; EXTERNAL_HALF_ROUNDS];
+    for round in &mut external_end {
+        for slot in round {
+            *slot = next_fe();
+        }
+    }
+
+    RoundConstants {
+        external_begin,
+        internal,
+        external_end,
+    }
+}
+
+fn round_constants() -> &'static RoundConstants {
+    ROUND_CONSTANTS.get_or_init(compute_round_constants)
+}
+
+#[inline]
+fn mds_4x4(chunk: &mut [Goldilocks; 4]) {
+    // Circulant MDS matrix circ(2, 3, 1, 1) from Poseidon2 specification.
+    let [x0, x1, x2, x3] = *chunk;
+    let two = Goldilocks(2);
+    let three = Goldilocks(3);
+    chunk[0] = two * x0 + three * x1 + x2 + x3;
+    chunk[1] = x0 + two * x1 + three * x2 + x3;
+    chunk[2] = x0 + x1 + two * x2 + three * x3;
+    chunk[3] = three * x0 + x1 + x2 + two * x3;
+}
+
+#[inline]
+fn external_mds(state: &mut [Goldilocks; WIDTH]) {
+    for block in 0..3 {
+        let base = block * 4;
+        let mut chunk = [
+            state[base],
+            state[base + 1],
+            state[base + 2],
+            state[base + 3],
+        ];
+        mds_4x4(&mut chunk);
+        state[base..base + 4].copy_from_slice(&chunk);
+    }
+    for j in 0..4 {
+        let col_sum = state[j] + state[j + 4] + state[j + 8];
+        state[j] = state[j] + col_sum;
+        state[j + 4] = state[j + 4] + col_sum;
+        state[j + 8] = state[j + 8] + col_sum;
+    }
+}
+
+#[inline]
+fn internal_mds(state: &mut [Goldilocks; WIDTH]) {
+    let mut sum = Goldilocks::ZERO;
+    for s in state.iter() {
+        sum = sum + *s;
+    }
+    for (i, s) in state.iter_mut().enumerate() {
+        *s = *s * Goldilocks(INTERNAL_DIAG[i]) + sum;
+    }
+}
+
+/// Applies the width-12 Poseidon2 permutation over Goldilocks in place.
+pub fn poseidon2_permute(state: &mut [Goldilocks; WIDTH]) {
+    let rc = round_constants();
+
+    external_mds(state);
+
+    for round_rc in &rc.external_begin {
+        for i in 0..WIDTH {
+            state[i] = (state[i] + round_rc[i]).sbox();
+        }
+        external_mds(state);
+    }
+
+    for &rc_0 in &rc.internal {
+        state[0] = (state[0] + rc_0).sbox();
+        internal_mds(state);
+    }
+
+    for round_rc in &rc.external_end {
+        for i in 0..WIDTH {
+            state[i] = (state[i] + round_rc[i]).sbox();
+        }
+        external_mds(state);
+    }
+}
+
+/// Hashes `inputs` with `domain_tag` using a Poseidon2 sponge, returning 4 Goldilocks elements.
+pub fn poseidon2_hash(domain_tag: u64, inputs: &[Goldilocks]) -> [Goldilocks; 4] {
+    let mut state = [Goldilocks::ZERO; WIDTH];
+    state[RATE] = Goldilocks::new(domain_tag);
+    state[RATE + 1] = Goldilocks::new(inputs.len() as u64);
+
+    if inputs.is_empty() {
+        poseidon2_permute(&mut state);
+    } else {
+        for chunk in inputs.chunks(RATE) {
+            for (i, &val) in chunk.iter().enumerate() {
+                state[i] = state[i] + val;
+            }
+            poseidon2_permute(&mut state);
+        }
+    }
+
+    [state[0], state[1], state[2], state[3]]
+}
+
+/// Domain-separated 32-byte Poseidon2 digest over arbitrary byte slices.
+pub fn poseidon2_hash_bytes(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    stream.extend_from_slice(domain);
+    stream.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    for part in parts {
+        stream.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        stream.extend_from_slice(part);
+    }
+    stream.push(0x01);
+
+    let mut fields = Vec::with_capacity(stream.len().div_ceil(7));
+    for chunk in stream.chunks(7) {
+        let mut limb = [0u8; 8];
+        limb[..chunk.len()].copy_from_slice(chunk);
+        fields.push(Goldilocks(u64::from_le_bytes(limb)));
+    }
+
+    let digest_fe = poseidon2_hash(0x5645_594C_4954_4832, &fields);
+    let mut out = [0u8; 32];
+    for (i, fe) in digest_fe.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&fe.0.to_le_bytes());
+    }
+    out
+}
+
+/// Append-only Poseidon2 binary Merkle accumulator for Plonky3 Curve-Tree FCMP proofs.
+///
+/// Updates branches incrementally in `O(log N)` per `append`, providing `O(1)` `root()` and
+/// `O(log N)` `prove(idx)` with zero full-tree rebuilds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Poseidon2Accumulator {
+    levels: Vec<Vec<[u8; 32]>>,
+}
+
+impl Poseidon2Accumulator {
+    /// Appends a note commitment and returns its zero-based leaf index.
+    pub fn append(&mut self, commitment: [u8; 32]) -> usize {
+        let leaf = poseidon2_hash_bytes(b"veylith.poseidon2.leaf.v1", &[&commitment]);
+        if self.levels.is_empty() {
+            self.levels.push(vec![leaf]);
+            return 0;
+        }
+        let leaf_index = self.levels[0].len();
+        self.levels[0].push(leaf);
+
+        let mut depth = 0usize;
+        let mut idx = leaf_index;
+        while self.levels[depth].len() > 1 {
+            let left_idx = idx & !1;
+            let left = self.levels[depth][left_idx];
+            let right = self.levels[depth]
+                .get(left_idx + 1)
+                .copied()
+                .unwrap_or(left);
+            let parent = poseidon2_hash_bytes(b"veylith.poseidon2.node.v1", &[&left, &right]);
+            let parent_idx = left_idx >> 1;
+            if depth + 1 == self.levels.len() {
+                self.levels.push(vec![parent]);
+            } else if parent_idx < self.levels[depth + 1].len() {
+                self.levels[depth + 1][parent_idx] = parent;
+            } else {
+                self.levels[depth + 1].push(parent);
+            }
+            idx = parent_idx;
+            depth += 1;
+        }
+        leaf_index
+    }
+
+    /// Returns the number of committed notes.
+    pub fn len(&self) -> usize {
+        self.levels.first().map_or(0, Vec::len)
+    }
+
+    /// Returns true if empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the current Poseidon2 Merkle root in `O(1)`.
+    pub fn root(&self) -> [u8; 32] {
+        self.levels
+            .last()
+            .and_then(|top| top.first())
+            .copied()
+            .unwrap_or([0u8; 32])
+    }
+
+    /// Generates an inclusion proof for `leaf_index` in `O(log N)`.
+    pub fn prove(&self, leaf_index: usize) -> Option<MerkleProof> {
+        if leaf_index >= self.len() {
+            return None;
+        }
+        let depth_count = self.levels.len().saturating_sub(1);
+        let mut siblings = Vec::with_capacity(depth_count);
+        let mut idx = leaf_index;
+        for level in &self.levels[..depth_count] {
+            let is_right = (idx & 1) == 1;
+            let sib_idx = if is_right { idx - 1 } else { idx + 1 };
+            let sib = level.get(sib_idx).copied().unwrap_or(level[idx]);
+            siblings.push((sib, is_right));
+            idx >>= 1;
+        }
+        Some(MerkleProof {
+            leaf_index,
+            siblings,
+        })
+    }
+
+    /// Verifies a Poseidon2 Merkle inclusion proof against `expected_root`.
+    pub fn verify(expected_root: [u8; 32], commitment: [u8; 32], proof: &MerkleProof) -> bool {
+        if proof.siblings.len() >= usize::BITS as usize {
+            return false;
+        }
+        if (proof.leaf_index >> proof.siblings.len()) != 0 {
+            return false;
+        }
+        let mut cur = poseidon2_hash_bytes(b"veylith.poseidon2.leaf.v1", &[&commitment]);
+        for (depth, (sib, is_right)) in proof.siblings.iter().enumerate() {
+            let expected_right = ((proof.leaf_index >> depth) & 1) == 1;
+            if *is_right != expected_right {
+                return false;
+            }
+            cur = if *is_right {
+                poseidon2_hash_bytes(b"veylith.poseidon2.node.v1", &[sib, &cur])
+            } else {
+                poseidon2_hash_bytes(b"veylith.poseidon2.node.v1", &[&cur, sib])
+            };
+        }
+        cur == expected_root
+    }
+}

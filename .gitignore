@@ -1,0 +1,27 @@
+# Dependencies, builds & releases
+node_modules/
+dist/
+build/
+target/
+release/
+/releases/
+
+# Runtime ledger state & local secrets
+*.redb
+*.wal
+*.enc.json
+*.secret.json
+*.secret.hex
+*.bak
+*.tmp
+testnet-n*/
+data/
+
+# Python caches
+**/__pycache__/
+*.pyc
+
+# Environment, logs & archives
+.env*
+*.log
+*.zip
