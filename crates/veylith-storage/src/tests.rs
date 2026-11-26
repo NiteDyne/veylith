@@ -1,0 +1,898 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::redb::{
+    compute_redb_header_mac_v2, hash_sorted_hashes, GenesisAllocationV2, RedbHeaderBodyV2,
+    RedbSignedHeaderV2, RestitutionVaultV2, REDB_HEADER_KEY, REDB_HEADER_VERSION_V2, REDB_META,
+    REDB_NULLIFIERS, REDB_VALID_ROOTS,
+};
+use crate::*;
+use ::redb::ReadableTable;
+use veylith_crypto::{
+    derive_stealth_output, encrypt_note_memo, prove_blinding_excess, random_scalar,
+    DeterministicRng, RangeProof64, StealthKeypair,
+};
+use veylith_ledger::{
+    compute_tx_binding, FeeMarketState, ShieldedOutput, TransparentAccount, VeyTx, MOTES_PER_VYLT,
+};
+
+fn temp_store_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("veylith_storage_test_{}_{tag}", std::process::id()))
+}
+
+#[test]
+fn file_store_roundtrips_ledger_with_blake3_and_poseidon2_roots() {
+    let dir = temp_store_dir("roundtrip");
+    let _ = fs::remove_dir_all(&dir);
+    let store = FileLedgerStore::new(&dir);
+
+    assert!(store.load_ledger().unwrap().is_none());
+
+    let mut rng = DeterministicRng::from_seed(88);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [4u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let (out, shared) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind = random_scalar(&mut rng);
+    let amt = 250 * MOTES_PER_VYLT;
+    let fee = 10_000u64;
+    let (commit, range) = RangeProof64::prove(&mut rng, amt, blind);
+    let note = ShieldedOutput::new(
+        out,
+        commit,
+        range,
+        encrypt_note_memo(shared, &out, amt, blind, "persist-test"),
+    );
+
+    let anchor = ledger.accumulator.root();
+    let bind = compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[note.commitment_hash]);
+    ledger
+        .apply_tx(&VeyTx::Mixed {
+            anchor_root: anchor,
+            transparent_in_motes: amt + fee,
+            transparent_out_motes: 0,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![note],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+        })
+        .unwrap();
+
+    store.save_ledger(&ledger).expect("save ledger succeeds");
+    let loaded = store
+        .load_ledger()
+        .expect("load ledger succeeds")
+        .expect("snapshot exists");
+
+    assert_eq!(loaded.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(
+        loaded.poseidon2_accumulator.root(),
+        ledger.poseidon2_accumulator.root()
+    );
+    assert_eq!(loaded.shielded_pool_motes, ledger.shielded_pool_motes);
+    assert_eq!(loaded.burned_fees_motes, ledger.burned_fees_motes);
+    assert_eq!(loaded.committed_outputs.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_store_rejects_corrupted_state_file() {
+    let dir = temp_store_dir("corrupt");
+    let _ = fs::remove_dir_all(&dir);
+    let store = FileLedgerStore::new(&dir);
+
+    let ledger = LedgerState::bootstrap(100_000_000, [9u8; 32]).unwrap();
+    store.save_ledger(&ledger).unwrap();
+
+    let path = store.state_file_path();
+    let mut raw = fs::read_to_string(&path).unwrap();
+    raw = raw.replacen("500000", "500001", 1);
+    fs::write(&path, raw).unwrap();
+
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_store_recovers_from_backup_after_mid_rename_crash() {
+    let dir = temp_store_dir("bak_recovery");
+    let _ = fs::remove_dir_all(&dir);
+    let store = FileLedgerStore::new(&dir);
+
+    let ledger = LedgerState::bootstrap(100_000_000, [11u8; 32]).unwrap();
+    store.save_ledger(&ledger).unwrap();
+
+    let final_path = store.state_file_path();
+    let bak_path = store.backup_file_path();
+    fs::rename(&final_path, &bak_path).unwrap();
+    assert!(!final_path.exists());
+    assert!(bak_path.exists());
+
+    let recovered = store
+        .load_ledger()
+        .expect("backup recovery succeeds")
+        .expect("recovered state exists");
+    assert_eq!(recovered.accumulator.root(), ledger.accumulator.root());
+    assert!(final_path.exists(), "primary file must be restored");
+    assert!(!bak_path.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_append_reload_compaction_and_corruption_rejection() {
+    let dir = temp_store_dir("wal_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    let store = FileLedgerStore::with_checkpoint_interval(&dir, 4);
+
+    let mut rng = DeterministicRng::from_seed(140);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [5u8; 32]).unwrap();
+    store.save_ledger(&ledger).expect("initial checkpoint");
+    assert!(!store.wal_file_path().exists());
+
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+    let fee = 10_000u64;
+
+    let mut make_mint =
+        |recipient: &StealthKeypair, val_vylt: u64, memo: &str, l: &mut LedgerState| {
+            let amt = val_vylt * MOTES_PER_VYLT;
+            let (out, shared) =
+                derive_stealth_output(&recipient.address(), random_scalar(&mut rng), 0).unwrap();
+            let blind = random_scalar(&mut rng);
+            let (commit, range) = RangeProof64::prove(&mut rng, amt, blind);
+            let note = ShieldedOutput::new(
+                out,
+                commit,
+                range,
+                encrypt_note_memo(shared, &out, amt, blind, memo),
+            );
+            let anchor = l.accumulator.root();
+            let bind =
+                compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[note.commitment_hash]);
+            let tx = VeyTx::Mixed {
+                anchor_root: anchor,
+                transparent_in_motes: amt + fee,
+                transparent_out_motes: 0,
+                shielded_inputs: vec![],
+                shielded_outputs: vec![note],
+                fee_motes: fee,
+                excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+            };
+            l.apply_tx(&tx).unwrap();
+            tx
+        };
+
+    // Append 3 transactions via two batches -> remains in WAL (< interval 4).
+    let tx1 = make_mint(&alice, 100, "w1", &mut ledger);
+    let tx2 = make_mint(&bob, 200, "w2", &mut ledger);
+    store
+        .persist_batch(&ledger, &[tx1, tx2])
+        .expect("batch 1 WAL");
+    let tx3 = make_mint(&alice, 50, "w3", &mut ledger);
+    store.persist_batch(&ledger, &[tx3]).expect("batch 2 WAL");
+    assert!(
+        store.wal_file_path().exists(),
+        "WAL file must exist before compaction"
+    );
+
+    // Reloading must replay both WAL batches and match exact roots/pools.
+    let reloaded = store
+        .load_ledger()
+        .expect("WAL reload succeeds")
+        .expect("ledger present");
+    assert_eq!(reloaded.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(
+        reloaded.poseidon2_accumulator.root(),
+        ledger.poseidon2_accumulator.root()
+    );
+    assert_eq!(reloaded.shielded_pool_motes, ledger.shielded_pool_motes);
+    assert_eq!(reloaded.committed_outputs.len(), 3);
+
+    // 1-bit flip in WAL must trigger ChecksumMismatch.
+    let mut wal_bytes = fs::read(store.wal_file_path()).unwrap();
+    let last = wal_bytes.len() - 1;
+    wal_bytes[last] ^= 0x01;
+    fs::write(store.wal_file_path(), &wal_bytes).unwrap();
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    // Restore valid WAL, then append tx #4 -> triggers auto-compaction deleting WAL.
+    wal_bytes[last] ^= 0x01;
+    fs::write(store.wal_file_path(), &wal_bytes).unwrap();
+    let tx4 = make_mint(&bob, 75, "w4", &mut ledger);
+    store
+        .persist_batch(&ledger, &[tx4])
+        .expect("batch 3 compacts");
+    assert!(
+        !store.wal_file_path().exists(),
+        "reaching checkpoint interval must compact and delete WAL"
+    );
+    let compacted = store.load_ledger().unwrap().unwrap();
+    assert_eq!(compacted.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(compacted.committed_outputs.len(), 4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_store_incremental_persist_batch_reload_and_tamper_rejection() {
+    use veylith_crypto::{derive_key_image_nullifier, prove_spend_auth};
+    use veylith_ledger::ShieldedSpend;
+
+    let dir = temp_store_dir("redb_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb store");
+    assert!(store.load_ledger().unwrap().is_none());
+
+    let mut rng = DeterministicRng::from_seed(512);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [7u8; 32]).unwrap();
+    store.save_ledger(&ledger).expect("initial redb save");
+
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+    let fee = 10_000u64;
+
+    // Batch 1: Mixed shield to Alice (1 output).
+    let amt = 300 * MOTES_PER_VYLT;
+    let (out1, sh1) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b1 = random_scalar(&mut rng);
+    let (c1, r1) = RangeProof64::prove(&mut rng, amt, b1);
+    let note1 = ShieldedOutput::new(
+        out1,
+        c1,
+        r1,
+        encrypt_note_memo(sh1, &out1, amt, b1, "redb-mint"),
+    );
+    let a0 = ledger.accumulator.root();
+    let bind1 = compute_tx_binding(1, a0, amt + fee, 0, fee, &[], &[note1.commitment_hash]);
+    let tx1 = VeyTx::Mixed {
+        anchor_root: a0,
+        transparent_in_motes: amt + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note1.clone()],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b1, &bind1),
+    };
+    ledger.apply_tx(&tx1).unwrap();
+    store
+        .persist_batch(&ledger, &[tx1])
+        .expect("persist batch 1");
+
+    // Batch 2: Private transfer Alice -> Bob (1 input spent, 2 new outputs).
+    let a1 = ledger.accumulator.root();
+    let (sk_alice, _) = alice.recover_output(&note1.stealth).unwrap();
+    let nf = derive_key_image_nullifier(sk_alice, &note1.commitment_hash);
+    let mem_proof = ledger.accumulator.prove(0).unwrap();
+    let send_amt = 120 * MOTES_PER_VYLT;
+    let chg_amt = amt - fee - send_amt;
+
+    let (out2, sh2) = derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let b2 = random_scalar(&mut rng);
+    let (c2, r2) = RangeProof64::prove(&mut rng, send_amt, b2);
+    let note2 = ShieldedOutput::new(
+        out2,
+        c2,
+        r2,
+        encrypt_note_memo(sh2, &out2, send_amt, b2, "redb-pay"),
+    );
+
+    let (out3, sh3) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 1).unwrap();
+    let b3 = random_scalar(&mut rng);
+    let (c3, r3) = RangeProof64::prove(&mut rng, chg_amt, b3);
+    let note3 = ShieldedOutput::new(
+        out3,
+        c3,
+        r3,
+        encrypt_note_memo(sh3, &out3, chg_amt, b3, "redb-chg"),
+    );
+
+    let bind2 = compute_tx_binding(
+        0,
+        a1,
+        0,
+        0,
+        fee,
+        &[(note1.commitment_hash, nf)],
+        &[note2.commitment_hash, note3.commitment_hash],
+    );
+    let (_, auth) = prove_spend_auth(&mut rng, sk_alice, &note1.commitment_hash, &bind2);
+    let tx2 = VeyTx::Shielded {
+        anchor_root: a1,
+        inputs: vec![ShieldedSpend {
+            asset_id: note1.asset_id,
+            stealth: note1.stealth,
+            value_commit: note1.value_commit,
+            memo_digest: note1.memo.digest(),
+            nullifier: nf,
+            membership_proof: mem_proof,
+            spend_auth: auth,
+        }],
+        outputs: vec![note2, note3],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, (b2 + b3) - b1, &bind2),
+    };
+    ledger.apply_tx(&tx2).unwrap();
+    store
+        .persist_batch(&ledger, &[tx2])
+        .expect("persist batch 2");
+
+    // Reload and verify exact equality across accumulators, pools, nullifiers, and outputs.
+    let reloaded = store
+        .load_ledger()
+        .expect("redb reload succeeds")
+        .expect("ledger exists");
+    assert_eq!(reloaded.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(
+        reloaded.poseidon2_accumulator.root(),
+        ledger.poseidon2_accumulator.root()
+    );
+    assert_eq!(reloaded.committed_outputs.len(), 3);
+    assert_eq!(reloaded.spent_nullifiers, ledger.spent_nullifiers);
+    assert_eq!(reloaded.valid_roots, ledger.valid_roots);
+    assert_eq!(reloaded.shielded_pool_motes, ledger.shielded_pool_motes);
+    assert_eq!(reloaded.burned_fees_motes, ledger.burned_fees_motes);
+
+    // Tamper 1 byte of a nullifier key (preserving count!) -> must fail ChecksumMismatch.
+    let orig_nf = *ledger.spent_nullifiers.iter().next().unwrap();
+    let mut bad_nf = orig_nf;
+    bad_nf[0] ^= 0x80;
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut nf_tbl = wtxn.open_table(REDB_NULLIFIERS).unwrap();
+            nf_tbl.remove(orig_nf.as_slice()).unwrap();
+            nf_tbl.insert(bad_nf.as_slice(), 1u8).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+    // Restore nullifier before testing root tamper.
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut nf_tbl = wtxn.open_table(REDB_NULLIFIERS).unwrap();
+            nf_tbl.remove(bad_nf.as_slice()).unwrap();
+            nf_tbl.insert(orig_nf.as_slice(), 1u8).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    // Tamper 1 byte of a valid_root key (preserving count!) -> must fail ChecksumMismatch.
+    let orig_root = *ledger.valid_roots.iter().next().unwrap();
+    let mut bad_root = orig_root;
+    bad_root[0] ^= 0x40;
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut roots_tbl = wtxn.open_table(REDB_VALID_ROOTS).unwrap();
+            roots_tbl.remove(orig_root.as_slice()).unwrap();
+            roots_tbl.insert(bad_root.as_slice(), 1u8).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    // Tamper 1 byte in REDB_META header -> MAC check must reject with ChecksumMismatch.
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            let mut bytes = meta.get(REDB_HEADER_KEY).unwrap().unwrap().value().to_vec();
+            bytes[5] ^= 0x01;
+            meta.insert(REDB_HEADER_KEY, bytes.as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch | StorageError::Serialization(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_persists_and_reloads_ring_shielded_transactions() {
+    use veylith_crypto::{
+        derive_key_image, derive_stealth_output, encrypt_note_memo, prove_blinding_excess,
+        random_scalar, DeterministicRng, RangeProof64, RingMember, RingSpendProof, StealthKeypair,
+        ValueCommitment,
+    };
+    use veylith_ledger::{
+        compute_ring_inputs_binding, compute_tx_binding, RingSpend, MOTES_PER_VYLT,
+    };
+
+    let dir = std::env::temp_dir().join(format!("veylith_redb_ring_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb store");
+
+    let mut rng = DeterministicRng::from_seed(5511);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [8u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+
+    let mut alice_blind = random_scalar(&mut rng);
+    let mut alice_note = None;
+    for i in 0..8usize {
+        let target = if i == 3 {
+            alice.address()
+        } else {
+            bob.address()
+        };
+        let (st, sh) = derive_stealth_output(&target, random_scalar(&mut rng), 0).unwrap();
+        let b = random_scalar(&mut rng);
+        let amt = 50 * MOTES_PER_VYLT;
+        let (cm_pt, rp) = RangeProof64::prove(&mut rng, amt, b);
+        let memo = encrypt_note_memo(sh, &st, amt, b, "ring-seed");
+        let out = ShieldedOutput::new(st, cm_pt, rp, memo);
+        let anchor = ledger.accumulator.root();
+        let bind = compute_tx_binding(1, anchor, amt, 0, 0, &[], &[out.commitment_hash]);
+        let tx = VeyTx::Mixed {
+            anchor_root: anchor,
+            transparent_in_motes: amt,
+            transparent_out_motes: 0,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![out.clone()],
+            fee_motes: 0,
+            excess_proof: prove_blinding_excess(&mut rng, b, &bind),
+        };
+        ledger.apply_tx(&tx).unwrap();
+        if i == 3 {
+            alice_blind = b;
+            alice_note = Some(out);
+        }
+    }
+    store.save_ledger(&ledger).unwrap();
+
+    let anchor = ledger.accumulator.root();
+    let in_note = alice_note.unwrap();
+    let (sk, _) = alice.recover_output(&in_note.stealth).unwrap();
+    let ring_indices: Vec<u64> = (0..8u64).collect();
+    let ring: Vec<RingMember> = ledger
+        .committed_outputs
+        .iter()
+        .map(|o| RingMember {
+            output_pubkey: o.output.stealth.output_pubkey,
+            value_commit: o.output.value_commit,
+        })
+        .collect();
+    let fee = 10_000u64;
+    let (st_out, sh_out) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_out = random_scalar(&mut rng);
+    let (c_out, r_out) = RangeProof64::prove(&mut rng, 50 * MOTES_PER_VYLT - fee, b_out);
+    let out = ShieldedOutput::new(
+        st_out,
+        c_out,
+        r_out,
+        encrypt_note_memo(
+            sh_out,
+            &st_out,
+            50 * MOTES_PER_VYLT - fee,
+            b_out,
+            "redb-ring",
+        ),
+    );
+    let pseudo_b = random_scalar(&mut rng);
+    let ki_expected = derive_key_image(sk);
+    let pc_expected = ValueCommitment::commit(50 * MOTES_PER_VYLT, pseudo_b);
+    let bind = compute_ring_inputs_binding(
+        anchor,
+        fee,
+        &[(ring_indices.as_slice(), ki_expected, pc_expected)],
+        &[out.commitment_hash],
+    );
+    let (ki, pc, proof) =
+        RingSpendProof::prove(&mut rng, &ring, 3, sk, alice_blind, pseudo_b, &bind).unwrap();
+    let ring_spend = RingSpend {
+        ring_indices,
+        nullifier: ki,
+        pseudo_commit: pc,
+        proof,
+    };
+
+    let ring_tx = VeyTx::RingShielded {
+        anchor_root: anchor,
+        inputs: vec![ring_spend],
+        outputs: vec![out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b_out - pseudo_b, &bind),
+    };
+    ledger.apply_tx(&ring_tx).unwrap();
+    store.persist_batch(&ledger, &[ring_tx]).unwrap();
+
+    let reloaded = store.load_ledger().unwrap().unwrap();
+    assert_eq!(reloaded.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(reloaded.spent_nullifiers, ledger.spent_nullifiers);
+    assert_eq!(reloaded.committed_outputs.len(), 9);
+    assert_eq!(reloaded.burned_fees_motes, fee);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_store_roundtrips_monetary_policy_state() {
+    use veylith_crypto::TrapdoorValidatorKey;
+    use veylith_ledger::ValidatorEpochParticipation;
+
+    let dir = temp_store_dir("redb_monetary");
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb store");
+
+    let mut rng = DeterministicRng::from_seed(772);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [9u8; 32]).unwrap();
+    let val = TrapdoorValidatorKey::generate(&mut rng);
+    let sched = val.prepare_epoch(0, 8).unwrap();
+    ledger
+        .register_stake(
+            0,
+            8,
+            val.burn_commitment,
+            sched.epoch_slope_root,
+            50_000 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+
+    ledger.fee_market.update_after_block(256);
+    let alice = StealthKeypair::generate(&mut rng);
+    let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b = random_scalar(&mut rng);
+    let amt = 10 * MOTES_PER_VYLT;
+    let fee = 15_000u64;
+    let (cm, rp) = RangeProof64::prove(&mut rng, amt, b);
+    let note = ShieldedOutput::new(
+        st,
+        cm,
+        rp,
+        encrypt_note_memo(sh, &st, amt, b, "monetary-persist"),
+    );
+    let anchor = ledger.accumulator.root();
+    let bind = compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[note.commitment_hash]);
+    let tx = VeyTx::Mixed {
+        anchor_root: anchor,
+        transparent_in_motes: amt + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b, &bind),
+    };
+    ledger.apply_tx(&tx).unwrap();
+    ledger
+        .settle_epoch_rewards(
+            0,
+            &[ValidatorEpochParticipation {
+                burn_commitment: val.burn_commitment,
+                participated_rounds: 8,
+            }],
+        )
+        .unwrap();
+
+    // Trigger slash on validator -> 90% burn / 10% bounty.
+    let d1 = [0x01u8; 32];
+    let d2 = [0x02u8; 32];
+    let s1 = val.sign_round_header(&sched, 1, d1).unwrap();
+    let s2 = val.sign_round_header(&sched, 1, d2).unwrap();
+    ledger
+        .apply_tx(&VeyTx::Slash {
+            burn_commitment: val.burn_commitment,
+            digest_a: d1,
+            sig_a: Box::new(s1),
+            digest_b: d2,
+            sig_b: Box::new(s2),
+        })
+        .unwrap();
+
+    store.save_ledger(&ledger).expect("save monetary state");
+    let reloaded = store.load_ledger().unwrap().unwrap();
+    assert_eq!(reloaded.fee_market, ledger.fee_market);
+    assert_eq!(reloaded.burned_fees_motes, ledger.burned_fees_motes);
+    assert_eq!(reloaded.validator_tips_motes, ledger.validator_tips_motes);
+    assert_eq!(
+        reloaded.total_minted_rewards_motes,
+        ledger.total_minted_rewards_motes
+    );
+    assert_eq!(
+        reloaded.validator_rewards_pool_motes,
+        ledger.validator_rewards_pool_motes
+    );
+    assert_eq!(reloaded.settled_reward_epochs, ledger.settled_reward_epochs);
+    assert_eq!(reloaded.slash_burned_motes, 45_000 * MOTES_PER_VYLT);
+    assert_eq!(reloaded.slash_bounty_motes, 5_000 * MOTES_PER_VYLT);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_store_migrates_authenticated_v2_header_and_rejects_tampered_v2() {
+    let dir = temp_store_dir("redb_v2_migrate");
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb store");
+
+    let ledger = LedgerState::bootstrap(100_000_000, [3u8; 32]).unwrap();
+    store.save_ledger(&ledger).expect("initial save");
+
+    // Rewrite REDB_META header with an authentic v2 header (legacy 80/5/9.5/0.5/5 JSON layout).
+    let total_v2 = ledger.genesis.total_motes;
+    let victim_v2 = (total_v2 / 1_000) * 800;
+    let v2_body = RedbHeaderBodyV2 {
+        version: REDB_HEADER_VERSION_V2,
+        genesis: GenesisAllocationV2 {
+            total_motes: total_v2,
+            victim_vault_motes: victim_v2,
+            post_mainnet_bootstrap_motes: (total_v2 / 1_000) * 50,
+            dev_stream_motes: (total_v2 / 1_000) * 95,
+            ops_gas_float_motes: (total_v2 / 1_000) * 5,
+            security_audit_vault_motes: (total_v2 / 1_000) * 50,
+        },
+        restitution: RestitutionVaultV2 {
+            merkle_root: ledger.restitution.merkle_root,
+            remaining_motes: victim_v2,
+            claimed_motes: 0,
+            burned_motes: 0,
+            closed: false,
+            claimed_leaves: HashSet::new(),
+        },
+        transparent_pool_motes: ledger.transparent_pool_motes,
+        shielded_pool_motes: ledger.shielded_pool_motes,
+        burned_fees_motes: ledger.burned_fees_motes,
+        shielded_asset_pools: Vec::new(),
+        stakes: Vec::new(),
+        total_slashed_motes: 0,
+        accumulator_root: ledger.accumulator.root(),
+        poseidon2_root: ledger.poseidon2_accumulator.root(),
+        output_count: 0,
+        nullifier_count: 0,
+        root_count: 1,
+        nullifiers_hash: hash_sorted_hashes(
+            b"veylith.storage.redb.nullifiers.v1",
+            &ledger.spent_nullifiers,
+        ),
+        valid_roots_hash: hash_sorted_hashes(
+            b"veylith.storage.redb.valid_roots.v1",
+            &ledger.valid_roots,
+        ),
+    };
+    let v2_mac = compute_redb_header_mac_v2(&v2_body).unwrap();
+    let v2_bytes = serde_json::to_vec(&RedbSignedHeaderV2 {
+        body: v2_body,
+        mac: v2_mac,
+    })
+    .unwrap();
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            meta.insert(REDB_HEADER_KEY, v2_bytes.as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    let migrated = store
+        .load_ledger()
+        .expect("v2 header must load cleanly")
+        .expect("ledger exists");
+    assert_eq!(migrated.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(migrated.fee_market, FeeMarketState::default());
+
+    // Corrupting v2 MAC is rejected with ChecksumMismatch.
+    let mut bad_v2: RedbSignedHeaderV2 = serde_json::from_slice(&v2_bytes).unwrap();
+    bad_v2.mac[0] ^= 0x01;
+    let bad_bytes = serde_json::to_vec(&bad_v2).unwrap();
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            meta.insert(REDB_HEADER_KEY, bad_bytes.as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_store_roundtrips_transparent_accounts_and_dual_lane_txs() {
+    use veylith_crypto::{prove_spend_auth, TransparentKeypair};
+    use veylith_ledger::{
+        compute_shield_tx_binding, compute_transparent_tx_binding, compute_unshield_tx_binding,
+        ShieldedSpend, TransparentOutput, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
+    };
+
+    let dir = temp_store_dir("redb_dual_lane");
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb store");
+
+    let mut rng = DeterministicRng::from_seed(919);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [9u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let exch = TransparentKeypair::generate(&mut rng);
+    let custody = TransparentKeypair::generate(&mut rng);
+
+    // 1) Shield 200 VYLT from OpsGasFloat to Alice.
+    let fund_amt = 200 * MOTES_PER_VYLT;
+    let fee = 10_000u64;
+    let (st0, sh0) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b0 = random_scalar(&mut rng);
+    let (cm0, rp0) = RangeProof64::prove(&mut rng, fund_amt, b0);
+    let note0 = ShieldedOutput::new(
+        st0,
+        cm0,
+        rp0,
+        encrypt_note_memo(sh0, &st0, fund_amt, b0, "seed"),
+    );
+    let anchor0 = ledger.accumulator.root();
+    let bind0 = compute_tx_binding(
+        1,
+        anchor0,
+        fund_amt + fee,
+        0,
+        fee,
+        &[],
+        &[note0.commitment_hash],
+    );
+    let tx_fund = VeyTx::Mixed {
+        anchor_root: anchor0,
+        transparent_in_motes: fund_amt + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note0.clone()],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b0, &bind0),
+    };
+    ledger.apply_tx(&tx_fund).unwrap();
+    store.persist_batch(&ledger, &[tx_fund]).unwrap();
+
+    // 2) Unshield 120 VYLT to exchange keypair + shielded change back to Alice.
+    let unshield_amt = 120 * MOTES_PER_VYLT;
+    let chg_amt = fund_amt - unshield_amt - fee;
+    let (st1, sh1) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b1 = random_scalar(&mut rng);
+    let (cm1, rp1) = RangeProof64::prove(&mut rng, chg_amt, b1);
+    let chg_out = ShieldedOutput::new(
+        st1,
+        cm1,
+        rp1,
+        encrypt_note_memo(sh1, &st1, chg_amt, b1, "change"),
+    );
+    let t_out = TransparentOutput {
+        to_pubkey: exch.public_key(),
+        amount_motes: unshield_amt,
+        memo_tag: Some(777),
+    };
+    let anchor1 = ledger.accumulator.root();
+    let mp0 = ledger.accumulator.prove(0).unwrap();
+    let (spend_sk0, _) = alice.recover_output(&note0.stealth).unwrap();
+    let provisional_nf =
+        veylith_crypto::derive_key_image_nullifier(spend_sk0, &note0.commitment_hash);
+    let bind_unshield = compute_unshield_tx_binding(
+        anchor1,
+        &[(note0.commitment_hash, provisional_nf)],
+        &[chg_out.commitment_hash],
+        std::slice::from_ref(&t_out),
+        fee,
+    );
+    let (nf0, sa0) = prove_spend_auth(&mut rng, spend_sk0, &note0.commitment_hash, &bind_unshield);
+    let tx_unshield = VeyTx::Unshield {
+        anchor_root: anchor1,
+        inputs: vec![ShieldedSpend {
+            asset_id: note0.asset_id,
+            stealth: note0.stealth,
+            value_commit: note0.value_commit,
+            memo_digest: note0.memo.digest(),
+            nullifier: nf0,
+            membership_proof: mp0,
+            spend_auth: sa0,
+        }],
+        shielded_change: vec![chg_out],
+        transparent_outputs: vec![t_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b1 - b0, &bind_unshield),
+    };
+    ledger.apply_tx(&tx_unshield).unwrap();
+    store.persist_batch(&ledger, &[tx_unshield]).unwrap();
+
+    // 3) Transparent transfer: exchange -> custody (50 VYLT + fee).
+    let xfer_amt = 50 * MOTES_PER_VYLT;
+    let xfer_outs = vec![TransparentOutput {
+        to_pubkey: custody.public_key(),
+        amount_motes: xfer_amt,
+        memo_tag: Some(888),
+    }];
+    let bind_t = compute_transparent_tx_binding(&exch.public_key(), 0, &xfer_outs, fee);
+    let (sig_r_t, sig_s_t) = exch.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &bind_t);
+    let tx_transparent = VeyTx::Transparent {
+        from_pubkey: exch.public_key(),
+        nonce: 0,
+        outputs: xfer_outs,
+        fee_motes: fee,
+        sig_r: sig_r_t,
+        sig_s: sig_s_t,
+    };
+    ledger.apply_tx(&tx_transparent).unwrap();
+    store.persist_batch(&ledger, &[tx_transparent]).unwrap();
+
+    // 4) Reshield 25 VYLT from custody -> Alice stealth note.
+    let reshield_amt = 25 * MOTES_PER_VYLT;
+    let (st2, sh2) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b2 = random_scalar(&mut rng);
+    let (cm2, rp2) = RangeProof64::prove(&mut rng, reshield_amt, b2);
+    let note2 = ShieldedOutput::new(
+        st2,
+        cm2,
+        rp2,
+        encrypt_note_memo(sh2, &st2, reshield_amt, b2, "reshield"),
+    );
+    let anchor2 = ledger.accumulator.root();
+    let bind_shield = compute_shield_tx_binding(
+        anchor2,
+        &custody.public_key(),
+        0,
+        reshield_amt + fee,
+        &[note2.commitment_hash],
+        fee,
+    );
+    let (sig_r_s, sig_s_s) = custody.sign(&mut rng, SHIELD_TX_SIG_DOMAIN, &bind_shield);
+    let tx_shield = VeyTx::Shield {
+        anchor_root: anchor2,
+        from_pubkey: custody.public_key(),
+        nonce: 0,
+        transparent_in_motes: reshield_amt + fee,
+        outputs: vec![note2],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b2, &bind_shield),
+        sig_r: sig_r_s,
+        sig_s: sig_s_s,
+    };
+    ledger.apply_tx(&tx_shield).unwrap();
+    store.persist_batch(&ledger, &[tx_shield]).unwrap();
+    drop(store);
+
+    let reopened = RedbLedgerStore::open(&dir).expect("reopen redb store");
+    let loaded = reopened
+        .load_ledger()
+        .expect("load ledger")
+        .expect("ledger present");
+    assert_eq!(loaded.transparent_accounts, ledger.transparent_accounts);
+    assert_eq!(loaded.spent_nullifiers, ledger.spent_nullifiers);
+    assert_eq!(loaded.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(
+        loaded.poseidon2_accumulator.root(),
+        ledger.poseidon2_accumulator.root()
+    );
+    assert_eq!(
+        loaded.transparent_accounts[&exch.public_key()],
+        TransparentAccount {
+            balance_motes: unshield_amt - xfer_amt - fee,
+            nonce: 1,
+        }
+    );
+    assert_eq!(
+        loaded.transparent_accounts[&custody.public_key()],
+        TransparentAccount {
+            balance_motes: xfer_amt - reshield_amt - fee,
+            nonce: 1,
+        }
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

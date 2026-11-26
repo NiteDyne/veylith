@@ -1,0 +1,2104 @@
+use super::*;
+use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
+use veylith_crypto::{
+    decrypt_note_memo, derive_key_image_nullifier, derive_stealth_output, encrypt_asset_note_memo,
+    encrypt_note_memo, generator_h, prove_blinding_excess, prove_spend_auth, random_scalar,
+    DeterministicRng, OneTimeOutput, StealthKeypair,
+};
+
+fn build_valid_shield_and_spend(
+    rng: &mut DeterministicRng,
+) -> (
+    LedgerState,
+    StealthKeypair,
+    StealthKeypair,
+    ShieldedOutput,
+    Scalar,
+    VeyTx,
+) {
+    let mut ledger = LedgerState::bootstrap(100_000_000, [1u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(rng);
+    let bob = StealthKeypair::generate(rng);
+
+    let (out_a, shared_a) = derive_stealth_output(&alice.address(), random_scalar(rng), 0).unwrap();
+    let blind_a = random_scalar(rng);
+    let shield_motes = 1_000 * MOTES_PER_VYLT;
+    let fee = 10_000u64;
+    let (commit_a, range_a) = RangeProof64::prove(rng, shield_motes, blind_a);
+    let memo_a = encrypt_note_memo(shared_a, &out_a, shield_motes, blind_a, "alice-shield");
+    let shielded_note = ShieldedOutput::new(out_a, commit_a, range_a, memo_a);
+
+    let anchor0 = ledger.accumulator.root();
+    let mixed_binding = compute_tx_binding(
+        1,
+        anchor0,
+        shield_motes + fee,
+        0,
+        fee,
+        &[],
+        &[shielded_note.commitment_hash],
+    );
+    let excess_proof = prove_blinding_excess(rng, blind_a, &mixed_binding);
+    let mixed_tx = VeyTx::Mixed {
+        anchor_root: anchor0,
+        transparent_in_motes: shield_motes + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![shielded_note.clone()],
+        fee_motes: fee,
+        excess_proof,
+    };
+    ledger.apply_tx(&mixed_tx).expect("mixed shield must pass");
+
+    let anchor = ledger.accumulator.root();
+    let membership_proof = ledger.accumulator.prove(0).unwrap();
+    let (alice_spend_sk, _) = alice.recover_output(&shielded_note.stealth).unwrap();
+
+    let (out_b, shared_b) = derive_stealth_output(&bob.address(), random_scalar(rng), 0).unwrap();
+    let blind_b = random_scalar(rng);
+    let (commit_b, range_b) = RangeProof64::prove(rng, shield_motes - fee, blind_b);
+    let memo_b = encrypt_note_memo(shared_b, &out_b, shield_motes - fee, blind_b, "bob-payment");
+    let bob_note = ShieldedOutput::new(out_b, commit_b, range_b, memo_b);
+
+    let nf = derive_key_image_nullifier(alice_spend_sk, &shielded_note.commitment_hash);
+    let priv_binding = compute_tx_binding(
+        0,
+        anchor,
+        0,
+        0,
+        fee,
+        &[(shielded_note.commitment_hash, nf)],
+        &[bob_note.commitment_hash],
+    );
+    let (nf2, spend_auth) = prove_spend_auth(
+        rng,
+        alice_spend_sk,
+        &shielded_note.commitment_hash,
+        &priv_binding,
+    );
+    assert_eq!(nf, nf2);
+    let excess_priv = prove_blinding_excess(rng, blind_b - blind_a, &priv_binding);
+
+    let priv_tx = VeyTx::Shielded {
+        anchor_root: anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: shielded_note.asset_id,
+            stealth: shielded_note.stealth,
+            value_commit: shielded_note.value_commit,
+            memo_digest: shielded_note.memo.digest(),
+            nullifier: nf,
+            membership_proof,
+            spend_auth,
+        }],
+        outputs: vec![bob_note],
+        fee_motes: fee,
+        excess_proof: excess_priv,
+    };
+
+    (ledger, alice, bob, shielded_note, blind_a, priv_tx)
+}
+
+#[test]
+fn genesis_split_and_merkle_restitution_claims_and_burn() {
+    let mut tree = MerkleAccumulator::default();
+    let amount_a = 10_000 * MOTES_PER_VYLT;
+    let amount_b = 25_000 * MOTES_PER_VYLT;
+    tree.append(RestitutionVault::victim_claim_leaf(b"0xVictimA", amount_a));
+    tree.append(RestitutionVault::victim_claim_leaf(b"0xVictimB", amount_b));
+
+    let mut ledger = LedgerState::bootstrap(100_000_000, tree.root()).unwrap();
+    assert_eq!(
+        ledger.genesis.victim_vault_motes
+            + ledger.genesis.post_mainnet_bootstrap_motes
+            + ledger.genesis.dev_stream_motes
+            + ledger.genesis.ecosystem_infra_motes
+            + ledger.genesis.ops_gas_float_motes
+            + ledger.genesis.security_audit_vault_motes,
+        ledger.genesis.total_motes
+    );
+
+    let proof_a = tree.prove(0).unwrap();
+    ledger
+        .restitution
+        .record_claim(10, b"0xVictimA", amount_a, &proof_a)
+        .unwrap();
+
+    assert_eq!(
+        ledger
+            .restitution
+            .record_claim(11, b"0xVictimA", amount_a, &proof_a),
+        Err(LedgerError::ClaimAlreadyProcessed)
+    );
+    assert_eq!(
+        ledger
+            .restitution
+            .record_claim(11, b"0xVictimA", amount_a + 1, &proof_a),
+        Err(LedgerError::InvalidClaimProof)
+    );
+
+    assert_eq!(ledger.restitution.finalize_unclaimed_burn(364), 0);
+    let burned = ledger.restitution.finalize_unclaimed_burn(365);
+    assert_eq!(burned, 29_990_000 * MOTES_PER_VYLT);
+    let proof_b = tree.prove(1).unwrap();
+    assert_eq!(
+        ledger
+            .restitution
+            .record_claim(365, b"0xVictimB", amount_b, &proof_b),
+        Err(LedgerError::ClaimWindowClosed)
+    );
+}
+
+#[test]
+fn mixed_and_shielded_tx_enforce_auth_range_memo_and_nullifiers() {
+    let mut rng = DeterministicRng::from_seed(10);
+    let (mut ledger, _, bob, _, _, priv_tx) = build_valid_shield_and_spend(&mut rng);
+    ledger.apply_tx(&priv_tx).expect("shielded spend must pass");
+
+    let bob_indexed = &ledger.committed_outputs[1];
+    let (_, shared_b) = bob.recover_output(&bob_indexed.output.stealth).unwrap();
+    let plain = decrypt_note_memo(
+        shared_b,
+        &bob_indexed.output.stealth,
+        &bob_indexed.output.memo,
+    )
+    .expect("bob decrypts memo");
+    assert_eq!(plain.note_text, "bob-payment");
+    assert_eq!(plain.value_motes, 1_000 * MOTES_PER_VYLT - 10_000);
+    assert_eq!(ledger.poseidon2_accumulator.len(), ledger.accumulator.len());
+
+    assert_eq!(
+        ledger.apply_tx(&priv_tx),
+        Err(LedgerError::DuplicateNullifier),
+        "replay must be rejected"
+    );
+}
+
+#[test]
+fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflation() {
+    let mut rng = DeterministicRng::from_seed(108);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [5u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+
+    let btc = AssetId::derive(b"bridged:btc");
+    let usd = AssetId::derive(b"bridged:usd");
+    let fee = 10_000u64;
+
+    // 1. Shield 100 VYLT to Alice for gas/fees.
+    let (out_v, sh_v) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_v = random_scalar(&mut rng);
+    let vylt_amt = 100 * MOTES_PER_VYLT;
+    let (c_v, r_v) = RangeProof64::prove(&mut rng, vylt_amt, b_v);
+    let m_v = encrypt_note_memo(sh_v, &out_v, vylt_amt, b_v, "alice-vylt");
+    let note_v = ShieldedOutput::new(out_v, c_v, r_v, m_v);
+    let a0 = ledger.accumulator.root();
+    let bnd0 = compute_tx_binding(
+        1,
+        a0,
+        vylt_amt + fee,
+        0,
+        fee,
+        &[],
+        &[note_v.commitment_hash],
+    );
+    ledger
+        .apply_tx(&VeyTx::Mixed {
+            anchor_root: a0,
+            transparent_in_motes: vylt_amt + fee,
+            transparent_out_motes: 0,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![note_v.clone()],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, b_v, &bnd0),
+        })
+        .unwrap();
+
+    // 2. Mint 10 vBTC to Alice and 500_000 vUSD to Bob into MASP.
+    let (out_btc, sh_btc) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_btc = random_scalar(&mut rng);
+    let (c_btc, r_btc) = RangeProof64::prove_asset(&mut rng, btc, 10, b_btc);
+    let m_btc = encrypt_asset_note_memo(sh_btc, &out_btc, btc, 10, b_btc, "alice-btc");
+    let note_btc = ShieldedOutput::new_asset(btc, out_btc, c_btc, r_btc, m_btc);
+    ledger
+        .mint_bridged_asset_note(note_btc.clone(), 10)
+        .unwrap();
+
+    let (out_usd, sh_usd) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_usd = random_scalar(&mut rng);
+    let (c_usd, r_usd) = RangeProof64::prove_asset(&mut rng, usd, 500_000, b_usd);
+    let m_usd = encrypt_asset_note_memo(sh_usd, &out_usd, usd, 500_000, b_usd, "bob-usd");
+    let note_usd = ShieldedOutput::new_asset(usd, out_usd, c_usd, r_usd, m_usd);
+    ledger
+        .mint_bridged_asset_note(note_usd.clone(), 500_000)
+        .unwrap();
+
+    // 3. Atomic multi-asset swap: Alice trades 2 vBTC to Bob for 100_000 vUSD + pays VYLT fee.
+    let anchor = ledger.accumulator.root();
+    let (sk_v, _) = alice.recover_output(&note_v.stealth).unwrap();
+    let (sk_btc, _) = alice.recover_output(&note_btc.stealth).unwrap();
+    let (sk_usd, _) = bob.recover_output(&note_usd.stealth).unwrap();
+
+    let p_v = ledger.accumulator.prove(0).unwrap();
+    let p_btc = ledger.accumulator.prove(1).unwrap();
+    let p_usd = ledger.accumulator.prove(2).unwrap();
+
+    let nf_v = derive_key_image_nullifier(sk_v, &note_v.commitment_hash);
+    let nf_btc = derive_key_image_nullifier(sk_btc, &note_btc.commitment_hash);
+    let nf_usd = derive_key_image_nullifier(sk_usd, &note_usd.commitment_hash);
+
+    let b_out_v = random_scalar(&mut rng);
+    let (ov, sv) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let (cv, rv) = RangeProof64::prove(&mut rng, vylt_amt - fee, b_out_v);
+    let out_alice_vylt = ShieldedOutput::new(
+        ov,
+        cv,
+        rv,
+        encrypt_note_memo(sv, &ov, vylt_amt - fee, b_out_v, "vylt-change"),
+    );
+
+    let b_out_btc_bob = random_scalar(&mut rng);
+    let (ob1, sb1) = derive_stealth_output(&bob.address(), random_scalar(&mut rng), 1).unwrap();
+    let (cb1, rb1) = RangeProof64::prove_asset(&mut rng, btc, 2, b_out_btc_bob);
+    let out_bob_btc = ShieldedOutput::new_asset(
+        btc,
+        ob1,
+        cb1,
+        rb1,
+        encrypt_asset_note_memo(sb1, &ob1, btc, 2, b_out_btc_bob, "swap-btc"),
+    );
+
+    let b_out_btc_alice = random_scalar(&mut rng);
+    let (ob2, sb2) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 2).unwrap();
+    let (cb2, rb2) = RangeProof64::prove_asset(&mut rng, btc, 8, b_out_btc_alice);
+    let out_alice_btc = ShieldedOutput::new_asset(
+        btc,
+        ob2,
+        cb2,
+        rb2,
+        encrypt_asset_note_memo(sb2, &ob2, btc, 8, b_out_btc_alice, "btc-change"),
+    );
+
+    let b_out_usd_alice = random_scalar(&mut rng);
+    let (ou1, su1) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 3).unwrap();
+    let (cu1, ru1) = RangeProof64::prove_asset(&mut rng, usd, 100_000, b_out_usd_alice);
+    let out_alice_usd = ShieldedOutput::new_asset(
+        usd,
+        ou1,
+        cu1,
+        ru1,
+        encrypt_asset_note_memo(su1, &ou1, usd, 100_000, b_out_usd_alice, "swap-usd"),
+    );
+
+    let b_out_usd_bob = random_scalar(&mut rng);
+    let (ou2, su2) = derive_stealth_output(&bob.address(), random_scalar(&mut rng), 4).unwrap();
+    let (cu2, ru2) = RangeProof64::prove_asset(&mut rng, usd, 400_000, b_out_usd_bob);
+    let out_bob_usd = ShieldedOutput::new_asset(
+        usd,
+        ou2,
+        cu2,
+        ru2,
+        encrypt_asset_note_memo(su2, &ou2, usd, 400_000, b_out_usd_bob, "usd-change"),
+    );
+
+    let out_cms = [
+        out_alice_vylt.commitment_hash,
+        out_bob_btc.commitment_hash,
+        out_alice_btc.commitment_hash,
+        out_alice_usd.commitment_hash,
+        out_bob_usd.commitment_hash,
+    ];
+    let spend_pairs = [
+        (note_v.commitment_hash, nf_v),
+        (note_btc.commitment_hash, nf_btc),
+        (note_usd.commitment_hash, nf_usd),
+    ];
+    let swap_binding = compute_tx_binding(0, anchor, 0, 0, fee, &spend_pairs, &out_cms);
+
+    let (_, auth_v) = prove_spend_auth(&mut rng, sk_v, &note_v.commitment_hash, &swap_binding);
+    let (_, auth_btc) =
+        prove_spend_auth(&mut rng, sk_btc, &note_btc.commitment_hash, &swap_binding);
+    let (_, auth_usd) =
+        prove_spend_auth(&mut rng, sk_usd, &note_usd.commitment_hash, &swap_binding);
+
+    let excess_swap = prove_blinding_excess(
+        &mut rng,
+        (b_out_v + b_out_btc_bob + b_out_btc_alice + b_out_usd_alice + b_out_usd_bob)
+            - (b_v + b_btc + b_usd),
+        &swap_binding,
+    );
+
+    let swap_tx = VeyTx::Shielded {
+        anchor_root: anchor,
+        inputs: vec![
+            ShieldedSpend {
+                asset_id: note_v.asset_id,
+                stealth: note_v.stealth,
+                value_commit: note_v.value_commit,
+                memo_digest: note_v.memo.digest(),
+                nullifier: nf_v,
+                membership_proof: p_v,
+                spend_auth: auth_v,
+            },
+            ShieldedSpend {
+                asset_id: note_btc.asset_id,
+                stealth: note_btc.stealth,
+                value_commit: note_btc.value_commit,
+                memo_digest: note_btc.memo.digest(),
+                nullifier: nf_btc,
+                membership_proof: p_btc,
+                spend_auth: auth_btc,
+            },
+            ShieldedSpend {
+                asset_id: note_usd.asset_id,
+                stealth: note_usd.stealth,
+                value_commit: note_usd.value_commit,
+                memo_digest: note_usd.memo.digest(),
+                nullifier: nf_usd,
+                membership_proof: p_usd,
+                spend_auth: auth_usd,
+            },
+        ],
+        outputs: vec![
+            out_alice_vylt,
+            out_bob_btc.clone(),
+            out_alice_btc,
+            out_alice_usd,
+            out_bob_usd,
+        ],
+        fee_motes: fee,
+        excess_proof: excess_swap,
+    };
+
+    ledger
+        .apply_tx(&swap_tx)
+        .expect("atomic multi-asset MASP swap passes");
+    assert_eq!(ledger.accumulator.len(), 8);
+    assert_eq!(ledger.poseidon2_accumulator.len(), 8);
+
+    // 4. Cross-asset counterfeit attempt (inflating 1 unit from USD into BTC) must fail.
+    let mut fake_ledger = LedgerState::bootstrap(100_000_000, [5u8; 32]).unwrap();
+    let (f_out_in, f_sh_in) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let fb_in = random_scalar(&mut rng);
+    let (fc_in, fr_in) = RangeProof64::prove_asset(&mut rng, usd, 100, fb_in);
+    let f_note_in = ShieldedOutput::new_asset(
+        usd,
+        f_out_in,
+        fc_in,
+        fr_in,
+        encrypt_asset_note_memo(f_sh_in, &f_out_in, usd, 100, fb_in, "usd"),
+    );
+    fake_ledger
+        .mint_bridged_asset_note(f_note_in.clone(), 100)
+        .unwrap();
+
+    let (f_out_bad, f_sh_bad) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 1).unwrap();
+    let fb_bad = random_scalar(&mut rng);
+    let (fc_bad, fr_bad) = RangeProof64::prove_asset(&mut rng, btc, 100, fb_bad);
+    let f_note_bad = ShieldedOutput::new_asset(
+        btc,
+        f_out_bad,
+        fc_bad,
+        fr_bad,
+        encrypt_asset_note_memo(f_sh_bad, &f_out_bad, btc, 100, fb_bad, "fake-btc"),
+    );
+
+    let f_anchor = fake_ledger.accumulator.root();
+    let (f_sk, _) = bob.recover_output(&f_note_in.stealth).unwrap();
+    let f_nf = derive_key_image_nullifier(f_sk, &f_note_in.commitment_hash);
+    let f_bind = compute_tx_binding(
+        0,
+        f_anchor,
+        0,
+        0,
+        0,
+        &[(f_note_in.commitment_hash, f_nf)],
+        &[f_note_bad.commitment_hash],
+    );
+    let (_, f_auth) = prove_spend_auth(&mut rng, f_sk, &f_note_in.commitment_hash, &f_bind);
+    let fake_tx = VeyTx::Shielded {
+        anchor_root: f_anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: usd,
+            stealth: f_note_in.stealth,
+            value_commit: f_note_in.value_commit,
+            memo_digest: f_note_in.memo.digest(),
+            nullifier: f_nf,
+            membership_proof: fake_ledger.accumulator.prove(0).unwrap(),
+            spend_auth: f_auth,
+        }],
+        outputs: vec![f_note_bad],
+        fee_motes: 0,
+        excess_proof: prove_blinding_excess(&mut rng, fb_bad - fb_in, &f_bind),
+    };
+    assert_eq!(
+        fake_ledger.apply_tx(&fake_tx),
+        Err(LedgerError::InvalidBalanceProof)
+    );
+}
+
+#[test]
+fn rejects_tampered_note_memo() {
+    let mut rng = DeterministicRng::from_seed(109);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [1u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let (out_a, shared_a) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind_a = random_scalar(&mut rng);
+    let (commit_a, range_a) = RangeProof64::prove(&mut rng, 500 * MOTES_PER_VYLT, blind_a);
+    let memo_a = encrypt_note_memo(shared_a, &out_a, 500 * MOTES_PER_VYLT, blind_a, "ok");
+    let mut note = ShieldedOutput::new(out_a, commit_a, range_a, memo_a);
+    note.memo.ciphertext[0] ^= 0x01;
+
+    assert_eq!(
+        ledger.insert_shielded_note(note),
+        Err(LedgerError::InvalidNoteCommitment)
+    );
+}
+
+#[test]
+fn rejects_forged_nullifier_double_spend() {
+    let mut rng = DeterministicRng::from_seed(11);
+    let (mut ledger, _, _, _, _, mut priv_tx) = build_valid_shield_and_spend(&mut rng);
+    ledger.apply_tx(&priv_tx).expect("initial spend passes");
+
+    if let VeyTx::Shielded { inputs, .. } = &mut priv_tx {
+        inputs[0].nullifier = [0x99; 32];
+    }
+    assert_eq!(
+        ledger.apply_tx(&priv_tx),
+        Err(LedgerError::InvalidSpendAuthorization)
+    );
+}
+
+#[test]
+fn rejects_unauthorized_theft_spend() {
+    let mut rng = DeterministicRng::from_seed(12);
+    let (mut ledger, _, _, note_a, blind_a, _) = build_valid_shield_and_spend(&mut rng);
+    let mallory = StealthKeypair::generate(&mut rng);
+
+    let anchor = ledger.accumulator.root();
+    let membership_proof = ledger.accumulator.prove(0).unwrap();
+    let (out_m, shared_m) =
+        derive_stealth_output(&mallory.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind_m = random_scalar(&mut rng);
+    let fee = 10_000u64;
+    let (commit_m, range_m) = RangeProof64::prove(&mut rng, 1_000 * MOTES_PER_VYLT - fee, blind_m);
+    let memo_m = encrypt_note_memo(
+        shared_m,
+        &out_m,
+        1_000 * MOTES_PER_VYLT - fee,
+        blind_m,
+        "stolen",
+    );
+    let mallory_note = ShieldedOutput::new(out_m, commit_m, range_m, memo_m);
+
+    let fake_nf = derive_key_image_nullifier(mallory.spend_sk, &note_a.commitment_hash);
+    let binding = compute_tx_binding(
+        0,
+        anchor,
+        0,
+        0,
+        fee,
+        &[(note_a.commitment_hash, fake_nf)],
+        &[mallory_note.commitment_hash],
+    );
+    let (_, fake_auth) = prove_spend_auth(
+        &mut rng,
+        mallory.spend_sk,
+        &note_a.commitment_hash,
+        &binding,
+    );
+    let excess_proof = prove_blinding_excess(&mut rng, blind_m - blind_a, &binding);
+
+    let theft_tx = VeyTx::Shielded {
+        anchor_root: anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: note_a.asset_id,
+            stealth: note_a.stealth,
+            value_commit: note_a.value_commit,
+            memo_digest: note_a.memo.digest(),
+            nullifier: fake_nf,
+            membership_proof,
+            spend_auth: fake_auth,
+        }],
+        outputs: vec![mallory_note],
+        fee_motes: fee,
+        excess_proof,
+    };
+    assert_eq!(
+        ledger.apply_tx(&theft_tx),
+        Err(LedgerError::InvalidSpendAuthorization)
+    );
+}
+
+#[test]
+fn rejects_swapped_value_commitment_inflation() {
+    let mut rng = DeterministicRng::from_seed(13);
+    let (mut ledger, alice, _, note_a, _, _) = build_valid_shield_and_spend(&mut rng);
+    let (alice_sk, _) = alice.recover_output(&note_a.stealth).unwrap();
+
+    let anchor = ledger.accumulator.root();
+    let membership_proof = ledger.accumulator.prove(0).unwrap();
+
+    let fake_blind = random_scalar(&mut rng);
+    let inflated_commit = ValueCommitment::commit(1_000_000 * MOTES_PER_VYLT, fake_blind);
+    let memo_digest = note_a.memo.digest();
+    let forged_cm = ShieldedOutput::compute_commitment_from_digest(
+        note_a.asset_id,
+        &note_a.stealth,
+        &inflated_commit,
+        &memo_digest,
+    );
+
+    let (out_b, shared_b) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 1).unwrap();
+    let blind_out = random_scalar(&mut rng);
+    let fee = 10_000u64;
+    let (commit_out, range_out) =
+        RangeProof64::prove(&mut rng, 1_000_000 * MOTES_PER_VYLT - fee, blind_out);
+    let memo_out = encrypt_note_memo(
+        shared_b,
+        &out_b,
+        1_000_000 * MOTES_PER_VYLT - fee,
+        blind_out,
+        "inflated",
+    );
+    let out_note = ShieldedOutput::new(out_b, commit_out, range_out, memo_out);
+
+    let nf = derive_key_image_nullifier(alice_sk, &forged_cm);
+    let binding = compute_tx_binding(
+        0,
+        anchor,
+        0,
+        0,
+        fee,
+        &[(forged_cm, nf)],
+        &[out_note.commitment_hash],
+    );
+    let (_, spend_auth) = prove_spend_auth(&mut rng, alice_sk, &forged_cm, &binding);
+    let excess_proof = prove_blinding_excess(&mut rng, blind_out - fake_blind, &binding);
+
+    let inflation_tx = VeyTx::Shielded {
+        anchor_root: anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: note_a.asset_id,
+            stealth: note_a.stealth,
+            value_commit: inflated_commit,
+            memo_digest,
+            nullifier: nf,
+            membership_proof,
+            spend_auth,
+        }],
+        outputs: vec![out_note],
+        fee_motes: fee,
+        excess_proof,
+    };
+    assert_eq!(
+        ledger.apply_tx(&inflation_tx),
+        Err(LedgerError::InvalidMembershipProof)
+    );
+}
+
+#[test]
+fn rejects_negative_pedersen_output_range_attack() {
+    let mut rng = DeterministicRng::from_seed(14);
+    let (mut ledger, alice, _, note_a, blind_a, _) = build_valid_shield_and_spend(&mut rng);
+    let (alice_sk, _) = alice.recover_output(&note_a.stealth).unwrap();
+
+    let anchor = ledger.accumulator.root();
+    let membership_proof = ledger.accumulator.prove(0).unwrap();
+    let fee = 10_000u64;
+
+    let (out1, shared1) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let (out2, shared2) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 1).unwrap();
+    let b1 = random_scalar(&mut rng);
+    let b2 = random_scalar(&mut rng);
+    let neg_pt = RistrettoPoint::mul_base(&b1) - Scalar::from(500 * MOTES_PER_VYLT) * generator_h();
+    let neg_commit = ValueCommitment(neg_pt.compress().to_bytes());
+    let (_, dummy_range) = RangeProof64::prove(&mut rng, 1, b1);
+    let dummy_memo = encrypt_note_memo(shared1, &out1, 1, b1, "neg");
+    let bad_note1 = ShieldedOutput::new(out1, neg_commit, dummy_range, dummy_memo);
+
+    let (commit2, range2) = RangeProof64::prove(&mut rng, 1_500 * MOTES_PER_VYLT - fee, b2);
+    let memo2 = encrypt_note_memo(shared2, &out2, 1_500 * MOTES_PER_VYLT - fee, b2, "pos");
+    let note2 = ShieldedOutput::new(out2, commit2, range2, memo2);
+
+    let nf = derive_key_image_nullifier(alice_sk, &note_a.commitment_hash);
+    let binding = compute_tx_binding(
+        0,
+        anchor,
+        0,
+        0,
+        fee,
+        &[(note_a.commitment_hash, nf)],
+        &[bad_note1.commitment_hash, note2.commitment_hash],
+    );
+    let (_, spend_auth) = prove_spend_auth(&mut rng, alice_sk, &note_a.commitment_hash, &binding);
+    let excess_proof = prove_blinding_excess(&mut rng, (b1 + b2) - blind_a, &binding);
+
+    let bad_tx = VeyTx::Shielded {
+        anchor_root: anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: note_a.asset_id,
+            stealth: note_a.stealth,
+            value_commit: note_a.value_commit,
+            memo_digest: note_a.memo.digest(),
+            nullifier: nf,
+            membership_proof,
+            spend_auth,
+        }],
+        outputs: vec![bad_note1, note2],
+        fee_motes: fee,
+        excess_proof,
+    };
+    assert_eq!(
+        ledger.apply_tx(&bad_tx),
+        Err(LedgerError::InvalidRangeProof)
+    );
+}
+
+#[test]
+fn rejects_mixed_tx_overflow() {
+    let mut rng = DeterministicRng::from_seed(15);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [2u8; 32]).unwrap();
+    let anchor0 = ledger.accumulator.root();
+    let binding = compute_tx_binding(1, anchor0, 0, u64::MAX, 0, &[], &[]);
+    let excess_proof = prove_blinding_excess(&mut rng, Scalar::ZERO, &binding);
+    let overflow_tx = VeyTx::Mixed {
+        anchor_root: anchor0,
+        transparent_in_motes: 0,
+        transparent_out_motes: u64::MAX,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![],
+        fee_motes: 0,
+        excess_proof,
+    };
+    assert_eq!(
+        ledger.apply_tx(&overflow_tx),
+        Err(LedgerError::ArithmeticOverflow)
+    );
+}
+
+#[test]
+fn turnstile_blocks_shielded_pool_underflow_and_mixed_passthrough() {
+    let mut rng = DeterministicRng::from_seed(16);
+    let (mut ledger, _, bob, _, _, priv_tx) = build_valid_shield_and_spend(&mut rng);
+
+    let anchor0 = ledger.accumulator.root();
+    let passthrough_binding = compute_tx_binding(1, anchor0, 100, 50, 50, &[], &[]);
+    let passthrough_tx = VeyTx::Mixed {
+        anchor_root: anchor0,
+        transparent_in_motes: 100,
+        transparent_out_motes: 50,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![],
+        fee_motes: 50,
+        excess_proof: prove_blinding_excess(&mut rng, Scalar::ZERO, &passthrough_binding),
+    };
+    assert_eq!(
+        ledger.apply_tx(&passthrough_tx),
+        Err(LedgerError::MixedPassthroughForbidden)
+    );
+
+    ledger.apply_tx(&priv_tx).unwrap();
+    assert_eq!(
+        ledger.transparent_pool_motes + ledger.shielded_pool_motes + ledger.burned_fees_motes,
+        ledger.genesis.ops_gas_float_motes
+    );
+
+    let bob_indexed = ledger.committed_outputs[1].clone();
+    let (bob_sk, shared_b) = bob.recover_output(&bob_indexed.output.stealth).unwrap();
+    let bob_plain = decrypt_note_memo(
+        shared_b,
+        &bob_indexed.output.stealth,
+        &bob_indexed.output.memo,
+    )
+    .unwrap();
+    let anchor2 = ledger.accumulator.root();
+    let bob_proof = ledger.accumulator.prove(bob_indexed.leaf_index).unwrap();
+    let nf_bob = derive_key_image_nullifier(bob_sk, &bob_indexed.output.commitment_hash);
+    let over_drain = ledger.shielded_pool_motes + 1;
+    let fee = 10_000u64;
+    let underflow_binding = compute_tx_binding(
+        1,
+        anchor2,
+        0,
+        over_drain,
+        fee,
+        &[(bob_indexed.output.commitment_hash, nf_bob)],
+        &[],
+    );
+    let (_, bob_auth) = prove_spend_auth(
+        &mut rng,
+        bob_sk,
+        &bob_indexed.output.commitment_hash,
+        &underflow_binding,
+    );
+    let underflow_tx = VeyTx::Mixed {
+        anchor_root: anchor2,
+        transparent_in_motes: 0,
+        transparent_out_motes: over_drain,
+        shielded_inputs: vec![ShieldedSpend {
+            asset_id: bob_indexed.output.asset_id,
+            stealth: bob_indexed.output.stealth,
+            value_commit: bob_indexed.output.value_commit,
+            memo_digest: bob_indexed.output.memo.digest(),
+            nullifier: nf_bob,
+            membership_proof: bob_proof.clone(),
+            spend_auth: bob_auth,
+        }],
+        shielded_outputs: vec![],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, -bob_plain.blinding, &underflow_binding),
+    };
+    assert_eq!(
+        ledger.apply_tx(&underflow_tx),
+        Err(LedgerError::ShieldedPoolUnderflow)
+    );
+
+    let unshield_motes = bob_plain.value_motes - fee;
+    let ok_binding = compute_tx_binding(
+        1,
+        anchor2,
+        0,
+        unshield_motes,
+        fee,
+        &[(bob_indexed.output.commitment_hash, nf_bob)],
+        &[],
+    );
+    let (_, bob_ok_auth) = prove_spend_auth(
+        &mut rng,
+        bob_sk,
+        &bob_indexed.output.commitment_hash,
+        &ok_binding,
+    );
+    let ok_unshield = VeyTx::Mixed {
+        anchor_root: anchor2,
+        transparent_in_motes: 0,
+        transparent_out_motes: unshield_motes,
+        shielded_inputs: vec![ShieldedSpend {
+            asset_id: bob_indexed.output.asset_id,
+            stealth: bob_indexed.output.stealth,
+            value_commit: bob_indexed.output.value_commit,
+            memo_digest: bob_indexed.output.memo.digest(),
+            nullifier: nf_bob,
+            membership_proof: bob_proof,
+            spend_auth: bob_ok_auth,
+        }],
+        shielded_outputs: vec![],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, -bob_plain.blinding, &ok_binding),
+    };
+    ledger
+        .apply_tx(&ok_unshield)
+        .expect("valid unshield passes");
+    assert_eq!(ledger.shielded_pool_motes, 0);
+    assert_eq!(
+        ledger.transparent_pool_motes + ledger.shielded_pool_motes + ledger.burned_fees_motes,
+        ledger.genesis.ops_gas_float_motes
+    );
+}
+
+#[test]
+fn rejects_identity_stealth_output_zero_op_mixed_and_corrupt_snapshots() {
+    let mut rng = DeterministicRng::from_seed(17);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [3u8; 32]).unwrap();
+    let zero_pt = RistrettoPoint::default().compress().to_bytes();
+
+    // Identity stealth output_pubkey rejected at integrity gate.
+    let blind = random_scalar(&mut rng);
+    let (commit, range) = RangeProof64::prove(&mut rng, 100, blind);
+    let bad_stealth = OneTimeOutput {
+        tx_pubkey: RistrettoPoint::mul_base(&Scalar::ONE).compress().to_bytes(),
+        output_pubkey: zero_pt,
+        output_index: 0,
+    };
+    let memo = encrypt_note_memo(Scalar::ONE, &bad_stealth, 100, blind, "bad");
+    let bad_note = ShieldedOutput::new(bad_stealth, commit, range, memo);
+    assert_eq!(
+        ledger.insert_shielded_note(bad_note),
+        Err(LedgerError::InvalidStealthKeys)
+    );
+
+    // Identity validator burn_commitment rejected on stake registration.
+    assert_eq!(
+        ledger.register_stake(1, 8, zero_pt, [1u8; 32], 1_000),
+        Err(LedgerError::InvalidBurnCommitment)
+    );
+
+    // Zero-op Mixed tx rejected with EmptyInputs.
+    let anchor = ledger.accumulator.root();
+    let bind = compute_tx_binding(1, anchor, 0, 0, 0, &[], &[]);
+    let zero_mixed = VeyTx::Mixed {
+        anchor_root: anchor,
+        transparent_in_motes: 0,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![],
+        fee_motes: 0,
+        excess_proof: prove_blinding_excess(&mut rng, Scalar::ZERO, &bind),
+    };
+    assert_eq!(ledger.apply_tx(&zero_mixed), Err(LedgerError::EmptyInputs));
+
+    // Corrupt snapshot failing restitution conservation is rejected.
+    let mut corrupt = ledger.to_snapshot();
+    corrupt.restitution.burned_motes = 999;
+    assert!(matches!(
+        LedgerState::from_snapshot(corrupt),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // Corrupt snapshot exceeding total supply is rejected.
+    let mut inflated = ledger.to_snapshot();
+    inflated.shielded_pool_motes = inflated.genesis.total_motes;
+    assert!(matches!(
+        LedgerState::from_snapshot(inflated),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+}
+
+#[test]
+fn restitution_replay_reports_already_processed_even_when_vault_exhausted() {
+    let mut tree = MerkleAccumulator::default();
+    let genesis = GenesisAllocation::from_total_vylt(100).unwrap();
+    let amt = genesis.victim_vault_motes;
+    tree.append(RestitutionVault::victim_claim_leaf(b"0xSoleVictim", amt));
+
+    let mut ledger = LedgerState::bootstrap(100, tree.root()).unwrap();
+    let proof = tree.prove(0).unwrap();
+    ledger
+        .restitution
+        .record_claim(0, b"0xSoleVictim", amt, &proof)
+        .unwrap();
+    assert_eq!(ledger.restitution.remaining_motes, 0);
+    assert_eq!(
+        ledger
+            .restitution
+            .record_claim(1, b"0xSoleVictim", amt, &proof),
+        Err(LedgerError::ClaimAlreadyProcessed)
+    );
+}
+
+#[test]
+fn randomized_state_machine_preserves_supply_and_dual_accumulators() {
+    let mut rng = DeterministicRng::from_seed(919);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [7u8; 32]).unwrap();
+    let wallets: Vec<StealthKeypair> = (0..3).map(|_| StealthKeypair::generate(&mut rng)).collect();
+    let mut unspent_notes: Vec<(usize, usize, ShieldedOutput, Scalar, u64)> = Vec::new();
+    let fee = 10_000u64;
+
+    for step in 0..42u64 {
+        let mode = rng.gen_u32() % 4;
+        if unspent_notes.is_empty() || mode == 0 {
+            // Valid transparent -> shielded deposit from OpsGasFloat.
+            let owner_idx = (rng.gen_u32() as usize) % wallets.len();
+            let amount_motes = (10 + u64::from(rng.gen_u32() % 90)) * MOTES_PER_VYLT;
+            if amount_motes + fee > ledger.transparent_pool_motes {
+                continue;
+            }
+            let (stealth, shared) =
+                derive_stealth_output(&wallets[owner_idx].address(), random_scalar(&mut rng), 0)
+                    .unwrap();
+            let blind = random_scalar(&mut rng);
+            let (commit, range) = RangeProof64::prove(&mut rng, amount_motes, blind);
+            let memo = encrypt_note_memo(shared, &stealth, amount_motes, blind, "fuzz-shield");
+            let out = ShieldedOutput::new(stealth, commit, range, memo);
+            let anchor = ledger.accumulator.root();
+            let bind = compute_tx_binding(
+                1,
+                anchor,
+                amount_motes + fee,
+                0,
+                fee,
+                &[],
+                &[out.commitment_hash],
+            );
+            let tx = VeyTx::Mixed {
+                anchor_root: anchor,
+                transparent_in_motes: amount_motes + fee,
+                transparent_out_motes: 0,
+                shielded_inputs: vec![],
+                shielded_outputs: vec![out.clone()],
+                fee_motes: fee,
+                excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+            };
+            ledger.apply_tx(&tx).unwrap();
+            let leaf_idx = ledger.committed_outputs.len() - 1;
+            unspent_notes.push((leaf_idx, owner_idx, out, blind, amount_motes));
+        } else if mode == 1 || mode == 2 {
+            // Valid shielded transfer consuming one random owned note.
+            let pick = (rng.gen_u32() as usize) % unspent_notes.len();
+            let (leaf_idx, owner_idx, in_note, in_blind, in_val) = unspent_notes.remove(pick);
+            if in_val <= fee {
+                continue;
+            }
+            let recv_idx = (rng.gen_u32() as usize) % wallets.len();
+            let out_val = in_val - fee;
+            let (out_stealth, shared) =
+                derive_stealth_output(&wallets[recv_idx].address(), random_scalar(&mut rng), 0)
+                    .unwrap();
+            let out_blind = random_scalar(&mut rng);
+            let (commit, range) = RangeProof64::prove(&mut rng, out_val, out_blind);
+            let memo = encrypt_note_memo(shared, &out_stealth, out_val, out_blind, "fuzz-hop");
+            let out_note = ShieldedOutput::new(out_stealth, commit, range, memo);
+
+            let (sk, _) = wallets[owner_idx].recover_output(&in_note.stealth).unwrap();
+            let anchor = ledger.accumulator.root();
+            let mem_proof = ledger.accumulator.prove(leaf_idx).unwrap();
+            let nf = derive_key_image_nullifier(sk, &in_note.commitment_hash);
+            let bind = compute_tx_binding(
+                0,
+                anchor,
+                0,
+                0,
+                fee,
+                &[(in_note.commitment_hash, nf)],
+                &[out_note.commitment_hash],
+            );
+            let (_, auth) = prove_spend_auth(&mut rng, sk, &in_note.commitment_hash, &bind);
+            let tx = VeyTx::Shielded {
+                anchor_root: anchor,
+                inputs: vec![ShieldedSpend {
+                    asset_id: in_note.asset_id,
+                    stealth: in_note.stealth,
+                    value_commit: in_note.value_commit,
+                    memo_digest: in_note.memo.digest(),
+                    nullifier: nf,
+                    membership_proof: mem_proof,
+                    spend_auth: auth,
+                }],
+                outputs: vec![out_note.clone()],
+                fee_motes: fee,
+                excess_proof: prove_blinding_excess(&mut rng, out_blind - in_blind, &bind),
+            };
+            ledger.apply_tx(&tx).unwrap();
+            let new_leaf = ledger.committed_outputs.len() - 1;
+            unspent_notes.push((new_leaf, recv_idx, out_note, out_blind, out_val));
+        } else {
+            // Adversarial fault injection must fail atomically without altering pools or length.
+            let pre_len = ledger.committed_outputs.len();
+            let pre_pool = ledger.shielded_pool_motes;
+            let pick = (rng.gen_u32() as usize) % unspent_notes.len();
+            let (leaf_idx, owner_idx, in_note, in_blind, _) = &unspent_notes[pick];
+            let wrong_owner = (owner_idx + 1) % wallets.len();
+            let fake_sk = wallets[wrong_owner].spend_sk;
+            let anchor = ledger.accumulator.root();
+            let nf = derive_key_image_nullifier(fake_sk, &in_note.commitment_hash);
+            let bind =
+                compute_tx_binding(0, anchor, 0, 0, fee, &[(in_note.commitment_hash, nf)], &[]);
+            let (_, fake_auth) =
+                prove_spend_auth(&mut rng, fake_sk, &in_note.commitment_hash, &bind);
+            let bad_tx = VeyTx::Shielded {
+                anchor_root: anchor,
+                inputs: vec![ShieldedSpend {
+                    asset_id: in_note.asset_id,
+                    stealth: in_note.stealth,
+                    value_commit: in_note.value_commit,
+                    memo_digest: in_note.memo.digest(),
+                    nullifier: nf,
+                    membership_proof: ledger.accumulator.prove(*leaf_idx).unwrap(),
+                    spend_auth: fake_auth,
+                }],
+                outputs: vec![],
+                fee_motes: fee,
+                excess_proof: prove_blinding_excess(&mut rng, -*in_blind, &bind),
+            };
+            assert!(ledger.apply_tx(&bad_tx).is_err());
+            assert_eq!(ledger.committed_outputs.len(), pre_len);
+            assert_eq!(ledger.shielded_pool_motes, pre_pool);
+        }
+
+        if step == 20 || step == 41 {
+            let rebuilt = LedgerState::from_snapshot(ledger.to_snapshot()).unwrap();
+            assert_eq!(rebuilt.accumulator.root(), ledger.accumulator.root());
+            assert_eq!(
+                rebuilt.poseidon2_accumulator.root(),
+                ledger.poseidon2_accumulator.root()
+            );
+        }
+
+        assert_eq!(
+            ledger.transparent_pool_motes + ledger.shielded_pool_motes + ledger.burned_fees_motes,
+            ledger.genesis.ops_gas_float_motes
+        );
+        assert_eq!(ledger.accumulator.len(), ledger.committed_outputs.len());
+        assert_eq!(
+            ledger.poseidon2_accumulator.len(),
+            ledger.committed_outputs.len()
+        );
+    }
+}
+
+#[test]
+fn rejects_duplicate_note_replay_and_corrupted_slashed_snapshot() {
+    let mut rng = DeterministicRng::from_seed(920);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [8u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let (out_a, shared_a) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind_a = random_scalar(&mut rng);
+    let amt = 50 * MOTES_PER_VYLT;
+    let fee = 10_000u64;
+    let (c_a, r_a) = RangeProof64::prove(&mut rng, amt, blind_a);
+    let note = ShieldedOutput::new(
+        out_a,
+        c_a,
+        r_a,
+        encrypt_note_memo(shared_a, &out_a, amt, blind_a, "replay-check"),
+    );
+
+    let a0 = ledger.accumulator.root();
+    let b0 = compute_tx_binding(1, a0, amt + fee, 0, fee, &[], &[note.commitment_hash]);
+    let tx = VeyTx::Mixed {
+        anchor_root: a0,
+        transparent_in_motes: amt + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, blind_a, &b0),
+    };
+    ledger.apply_tx(&tx).expect("initial deposit succeeds");
+    assert_eq!(
+        ledger.apply_tx(&tx),
+        Err(LedgerError::DuplicateNoteOutput),
+        "replayed output note must never duplicate commitment or stealth key"
+    );
+
+    let mut bad_snap = ledger.to_snapshot();
+    bad_snap.total_slashed_motes = 123_456;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_snap),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+}
+
+#[test]
+fn binary_tx_codec_and_parallel_verified_crypto_tx_enforce_bounds_and_order() {
+    let mut rng = DeterministicRng::from_seed(921);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [9u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+    let fee = 10_000u64;
+
+    // Mint 4 independent shielded notes so 4 shielded sends can run in a single batch.
+    let mut txs = Vec::with_capacity(4);
+    let mut notes = Vec::with_capacity(4);
+    let mut blinds = Vec::with_capacity(4);
+    for i in 0..4u32 {
+        let (out, shared) =
+            derive_stealth_output(&alice.address(), random_scalar(&mut rng), i).unwrap();
+        let blind = random_scalar(&mut rng);
+        let amt = 50 * MOTES_PER_VYLT;
+        let (c, r) = RangeProof64::prove(&mut rng, amt, blind);
+        let note = ShieldedOutput::new(
+            out,
+            c,
+            r,
+            encrypt_note_memo(shared, &out, amt, blind, "seed"),
+        );
+        let anchor = ledger.accumulator.root();
+        let bind = compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[note.commitment_hash]);
+        let mint_tx = VeyTx::Mixed {
+            anchor_root: anchor,
+            transparent_in_motes: amt + fee,
+            transparent_out_motes: 0,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![note.clone()],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+        };
+        let decoded_mint = VeyTx::decode_binary(&mint_tx.encode_binary()).unwrap();
+        assert_eq!(decoded_mint, mint_tx);
+        ledger.apply_tx(&decoded_mint).unwrap();
+        notes.push((ledger.committed_outputs.len() - 1, note, amt));
+        blinds.push(blind);
+    }
+
+    let batch_anchor = ledger.accumulator.root();
+    for i in 0..4usize {
+        let (leaf_idx, note_in, amt) = &notes[i];
+        let in_blind = blinds[i];
+        let send_amt = 20 * MOTES_PER_VYLT;
+        let chg_amt = amt - fee - send_amt;
+        let (out1, sh1) =
+            derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+        let b1 = random_scalar(&mut rng);
+        let (c1, r1) = RangeProof64::prove(&mut rng, send_amt, b1);
+        let n1 = ShieldedOutput::new(
+            out1,
+            c1,
+            r1,
+            encrypt_note_memo(sh1, &out1, send_amt, b1, "pay"),
+        );
+
+        let (out2, sh2) =
+            derive_stealth_output(&alice.address(), random_scalar(&mut rng), 1).unwrap();
+        let b2 = random_scalar(&mut rng);
+        let (c2, r2) = RangeProof64::prove(&mut rng, chg_amt, b2);
+        let n2 = ShieldedOutput::new(
+            out2,
+            c2,
+            r2,
+            encrypt_note_memo(sh2, &out2, chg_amt, b2, "chg"),
+        );
+
+        let (sk, _) = alice.recover_output(&note_in.stealth).unwrap();
+        let nf = derive_key_image_nullifier(sk, &note_in.commitment_hash);
+        let proof = ledger.accumulator.prove(*leaf_idx).unwrap();
+        let bind = compute_tx_binding(
+            0,
+            batch_anchor,
+            0,
+            0,
+            fee,
+            &[(note_in.commitment_hash, nf)],
+            &[n1.commitment_hash, n2.commitment_hash],
+        );
+        let (_, auth) = prove_spend_auth(&mut rng, sk, &note_in.commitment_hash, &bind);
+        let tx = VeyTx::Shielded {
+            anchor_root: batch_anchor,
+            inputs: vec![ShieldedSpend {
+                asset_id: note_in.asset_id,
+                stealth: note_in.stealth,
+                value_commit: note_in.value_commit,
+                memo_digest: note_in.memo.digest(),
+                nullifier: nf,
+                membership_proof: proof,
+                spend_auth: auth,
+            }],
+            outputs: vec![n1, n2],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, (b1 + b2) - in_blind, &bind),
+        };
+        let encoded = tx.encode_binary();
+        assert!(
+            encoded.len() < 26_000,
+            "canonical 2-output binary tx {} exceeds 26,000 bytes",
+            encoded.len()
+        );
+        assert_eq!(VeyTx::decode_binary(&encoded).unwrap(), tx);
+        assert!(VeyTx::decode_binary(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0x99);
+        assert!(VeyTx::decode_binary(&trailing).is_err());
+        assert!(VeyTx::decode_binary(&[250u8]).is_err());
+        txs.push(tx);
+    }
+
+    // Batch binary encode/decode roundtrip.
+    let batch_bytes = VeyTx::encode_batch_binary(&txs).unwrap();
+    assert_eq!(VeyTx::decode_batch_binary(&batch_bytes, 8).unwrap(), txs);
+    assert!(matches!(
+        VeyTx::decode_batch_binary(&batch_bytes, 3),
+        Err(LedgerError::TxBatchTooLarge)
+    ));
+
+    // Corrupt tx #2 in parallel batch verify and confirm order-preserving results.
+    let mut mixed_batch = txs.clone();
+    if let VeyTx::Shielded { outputs, .. } = &mut mixed_batch[2] {
+        outputs[0].range_proof.a_commit[0] ^= 0xFF;
+    }
+    let par = VerifiedCryptoTx::verify_batch_parallel(mixed_batch);
+    assert_eq!(par.len(), 4);
+    assert!(par[0].is_ok());
+    assert!(par[1].is_ok());
+    assert_eq!(
+        par[2].as_ref().unwrap_err(),
+        &LedgerError::InvalidRangeProof
+    );
+    assert!(par[3].is_ok());
+
+    // Compare LedgerState applying via apply_verified_tx vs apply_tx.
+    let mut seq_ledger = ledger.clone();
+    let mut par_ledger = ledger;
+    for tx in &txs {
+        seq_ledger.apply_tx(tx).unwrap();
+    }
+    let verified = VerifiedCryptoTx::verify_batch_parallel(txs);
+    for res in verified {
+        par_ledger.apply_verified_tx(&res.unwrap()).unwrap();
+    }
+    assert_eq!(seq_ledger.accumulator.root(), par_ledger.accumulator.root());
+    assert_eq!(
+        seq_ledger.poseidon2_accumulator.root(),
+        par_ledger.poseidon2_accumulator.root()
+    );
+    assert_eq!(
+        seq_ledger.shielded_pool_motes,
+        par_ledger.shielded_pool_motes
+    );
+    assert_eq!(seq_ledger.burned_fees_motes, par_ledger.burned_fees_motes);
+}
+
+#[test]
+fn ring_shielded_hides_leaf_index_preserves_masp_and_blocks_cross_mode_double_spend() {
+    let mut rng = DeterministicRng::from_seed(4242);
+    let btc = AssetId::derive(b"bridged:btc");
+    let mut ledger = LedgerState::bootstrap(100_000_000, [7u8; 32]).unwrap();
+
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+
+    // Populate 64 outputs on-chain with Alice owning native output at index 17
+    // and MASP bridged BTC output at index 51.
+    let mut alice_vylt_note = None;
+    let mut alice_vylt_blind = Scalar::ZERO;
+    let mut alice_btc_note = None;
+    let mut alice_btc_blind = Scalar::ZERO;
+
+    let _decoy_anchor = ledger.accumulator.root();
+    let mut seed_txs = Vec::new();
+    for i in 0..64usize {
+        let owner = if i == 17 || i == 51 {
+            alice.address()
+        } else {
+            StealthKeypair::generate(&mut rng).address()
+        };
+        let (st, sh) = derive_stealth_output(&owner, random_scalar(&mut rng), 0).unwrap();
+        let blind = random_scalar(&mut rng);
+        if i == 51 {
+            let (cm_pt, rp) = RangeProof64::prove_asset(&mut rng, btc, 500_000, blind);
+            let memo = encrypt_asset_note_memo(sh, &st, btc, 500_000, blind, "alice-btc");
+            let note = ShieldedOutput::new_asset(btc, st, cm_pt, rp, memo);
+            ledger
+                .mint_bridged_asset_note(note.clone(), 500_000)
+                .unwrap();
+            alice_btc_note = Some(note);
+            alice_btc_blind = blind;
+        } else {
+            let val = 20 * MOTES_PER_VYLT;
+            let (cm_pt, rp) = RangeProof64::prove(&mut rng, val, blind);
+            let memo = encrypt_note_memo(sh, &st, val, blind, "seed-vylt");
+            let note = ShieldedOutput::new(st, cm_pt, rp, memo);
+            let cur_anchor = ledger.accumulator.root();
+            let bind = compute_tx_binding(1, cur_anchor, val, 0, 0, &[], &[note.commitment_hash]);
+            let excess = prove_blinding_excess(&mut rng, blind, &bind);
+            let tx = VeyTx::Mixed {
+                anchor_root: cur_anchor,
+                transparent_in_motes: val,
+                transparent_out_motes: 0,
+                shielded_inputs: vec![],
+                shielded_outputs: vec![note.clone()],
+                fee_motes: 0,
+                excess_proof: excess,
+            };
+            if i == 17 {
+                alice_vylt_note = Some(note);
+                alice_vylt_blind = blind;
+            }
+            ledger.apply_tx(&tx).unwrap();
+            seed_txs.push(tx);
+        }
+    }
+    let _ = seed_txs;
+
+    // Snapshot + batch-MSM reload check across all 64 RangeProof64 outputs.
+    let reloaded = LedgerState::from_snapshot(ledger.to_snapshot())
+        .expect("from_snapshot batch MSM must verify 64 outputs");
+    assert_eq!(reloaded.committed_outputs.len(), 64);
+
+    // Corrupt one output RangeProof inside snapshot and confirm from_snapshot rejects.
+    let mut corrupt_snap = ledger.to_snapshot();
+    corrupt_snap.committed_outputs[51].output.range_proof.tau_x[0] ^= 1;
+    assert_eq!(
+        LedgerState::from_snapshot(corrupt_snap).unwrap_err(),
+        LedgerError::InvalidRangeProof
+    );
+
+    let anchor = ledger.accumulator.root();
+    let fee = 10_000u64;
+    let in_vylt = alice_vylt_note.unwrap();
+    let in_btc = alice_btc_note.unwrap();
+    let (sk_vylt, _) = alice.recover_output(&in_vylt.stealth).unwrap();
+    let (sk_btc, _) = alice.recover_output(&in_btc.stealth).unwrap();
+
+    let ring_indices: Vec<u64> = (0..64u64).collect();
+    let ring: Vec<RingMember> = ring_indices
+        .iter()
+        .map(|&idx| {
+            let o = &ledger.committed_outputs[idx as usize].output;
+            RingMember {
+                output_pubkey: o.stealth.output_pubkey,
+                value_commit: o.value_commit,
+            }
+        })
+        .collect();
+
+    // Build 1-in-2-out RingShielded native transfer.
+    let (out_recv_s, out_recv_sh) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let out_recv_b = random_scalar(&mut rng);
+    let send_amt = 15 * MOTES_PER_VYLT;
+    let (out_recv_c, out_recv_r) = RangeProof64::prove(&mut rng, send_amt, out_recv_b);
+    let out_recv = ShieldedOutput::new(
+        out_recv_s,
+        out_recv_c,
+        out_recv_r,
+        encrypt_note_memo(out_recv_sh, &out_recv_s, send_amt, out_recv_b, "ring-pay"),
+    );
+
+    let chg_amt = 20 * MOTES_PER_VYLT - send_amt - fee;
+    let (out_chg_s, out_chg_sh) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 1).unwrap();
+    let out_chg_b = random_scalar(&mut rng);
+    let (out_chg_c, out_chg_r) = RangeProof64::prove(&mut rng, chg_amt, out_chg_b);
+    let out_chg = ShieldedOutput::new(
+        out_chg_s,
+        out_chg_c,
+        out_chg_r,
+        encrypt_note_memo(out_chg_sh, &out_chg_s, chg_amt, out_chg_b, "ring-chg"),
+    );
+
+    let pseudo_b_vylt = random_scalar(&mut rng);
+    let out_cms = [out_recv.commitment_hash, out_chg.commitment_hash];
+    let mut dummy_ring_spend = RingSpend {
+        ring_indices: ring_indices.clone(),
+        nullifier: derive_key_image_nullifier(sk_vylt, &in_vylt.commitment_hash),
+        pseudo_commit: ValueCommitment::commit(20 * MOTES_PER_VYLT, pseudo_b_vylt),
+        proof: RingSpendProof {
+            m: 6,
+            a_commit: [0; 32],
+            b_commit: [0; 32],
+            c_commit: [0; 32],
+            d_commit: [0; 32],
+            x_commits: vec![[0; 32]; 6],
+            y_commits: vec![[0; 32]; 6],
+            z_commits: vec![[0; 32]; 6],
+            f_scalars: vec![[0; 32]; 6],
+            z1: [0; 32],
+            z2: [0; 32],
+            z_a: [0; 32],
+            z_b: [0; 32],
+        },
+    };
+    let binding = compute_ring_tx_binding(anchor, fee, &[dummy_ring_spend.clone()], &out_cms);
+    let (ki_vylt, pc_vylt, ring_proof) = RingSpendProof::prove(
+        &mut rng,
+        &ring,
+        17,
+        sk_vylt,
+        alice_vylt_blind,
+        pseudo_b_vylt,
+        &binding,
+    )
+    .unwrap();
+    dummy_ring_spend.nullifier = ki_vylt;
+    dummy_ring_spend.pseudo_commit = pc_vylt;
+    dummy_ring_spend.proof = ring_proof;
+
+    let excess_proof =
+        prove_blinding_excess(&mut rng, (out_recv_b + out_chg_b) - pseudo_b_vylt, &binding);
+    let ring_tx = VeyTx::RingShielded {
+        anchor_root: anchor,
+        inputs: vec![dummy_ring_spend.clone()],
+        outputs: vec![out_recv, out_chg],
+        fee_motes: fee,
+        excess_proof,
+    };
+
+    // Check compact binary roundtrip + size expectations (< 3,500 B for 1-of-64 1-in-2-out).
+    let encoded = ring_tx.encode_binary();
+    assert!(
+        encoded.len() < 3_500,
+        "1-of-64 1-in-2-out RingShielded encoded size {} exceeds 3,500 B",
+        encoded.len()
+    );
+    assert_eq!(VeyTx::decode_binary(&encoded).unwrap(), ring_tx);
+    assert!(VeyTx::decode_binary(&encoded[..encoded.len() - 1]).is_err());
+
+    // Reject unsorted/duplicate ring indices before state mutation.
+    let mut dup_tx = ring_tx.clone();
+    if let VeyTx::RingShielded { inputs, .. } = &mut dup_tx {
+        inputs[0].ring_indices[1] = inputs[0].ring_indices[0];
+    }
+    assert_eq!(
+        ledger.apply_tx(&dup_tx),
+        Err(LedgerError::InvalidMembershipProof)
+    );
+
+    // Apply valid RingShielded tx via parallel verified path too.
+    let vtx = VerifiedCryptoTx::verify(ring_tx.clone()).unwrap();
+    let mut ledger_clone = ledger.clone();
+    ledger_clone.apply_verified_tx(&vtx).unwrap();
+    ledger.apply_tx(&ring_tx).unwrap();
+    assert_eq!(ledger.accumulator.root(), ledger_clone.accumulator.root());
+
+    // Cross-mode double spend #1: spending the already RingShielded note via VeyTx::Shielded must fail.
+    let mem_vylt = ledger.accumulator.prove(17).unwrap();
+    let (out_ds, sh_ds) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_ds = random_scalar(&mut rng);
+    let (c_ds, r_ds) = RangeProof64::prove(&mut rng, 20 * MOTES_PER_VYLT - fee, b_ds);
+    let n_ds = ShieldedOutput::new(
+        out_ds,
+        c_ds,
+        r_ds,
+        encrypt_note_memo(sh_ds, &out_ds, 20 * MOTES_PER_VYLT - fee, b_ds, "ds"),
+    );
+    let nf_legacy = derive_key_image_nullifier(sk_vylt, &in_vylt.commitment_hash);
+    let bind_ds = compute_tx_binding(
+        0,
+        anchor,
+        0,
+        0,
+        fee,
+        &[(in_vylt.commitment_hash, nf_legacy)],
+        &[n_ds.commitment_hash],
+    );
+    let (_, auth_ds) = prove_spend_auth(&mut rng, sk_vylt, &in_vylt.commitment_hash, &bind_ds);
+    let ds_shielded_tx = VeyTx::Shielded {
+        anchor_root: anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: in_vylt.asset_id,
+            stealth: in_vylt.stealth,
+            value_commit: in_vylt.value_commit,
+            memo_digest: in_vylt.memo.digest(),
+            nullifier: nf_legacy,
+            membership_proof: mem_vylt,
+            spend_auth: auth_ds,
+        }],
+        outputs: vec![n_ds],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b_ds - alice_vylt_blind, &bind_ds),
+    };
+    assert_eq!(
+        ledger.apply_tx(&ds_shielded_tx),
+        Err(LedgerError::DuplicateNullifier)
+    );
+
+    // Cross-mode double spend #2: spend BTC note via VeyTx::Shielded, then reject RingShielded replay.
+    let (btc_out_s, btc_out_sh) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let btc_out_b = random_scalar(&mut rng);
+    let (btc_out_c, btc_out_r) = RangeProof64::prove_asset(&mut rng, btc, 500_000, btc_out_b);
+    let btc_out = ShieldedOutput::new_asset(
+        btc,
+        btc_out_s,
+        btc_out_c,
+        btc_out_r,
+        encrypt_asset_note_memo(btc_out_sh, &btc_out_s, btc, 500_000, btc_out_b, "btc-1"),
+    );
+    let anchor_after_ring = ledger.accumulator.root();
+    let nf_btc = derive_key_image_nullifier(sk_btc, &in_btc.commitment_hash);
+    let mem_btc = ledger.accumulator.prove(51).unwrap();
+    let bind_btc = compute_tx_binding(
+        0,
+        anchor_after_ring,
+        0,
+        0,
+        0,
+        &[(in_btc.commitment_hash, nf_btc)],
+        &[btc_out.commitment_hash],
+    );
+    let (_, auth_btc) = prove_spend_auth(&mut rng, sk_btc, &in_btc.commitment_hash, &bind_btc);
+    let spend_btc_shielded = VeyTx::Shielded {
+        anchor_root: anchor_after_ring,
+        inputs: vec![ShieldedSpend {
+            asset_id: in_btc.asset_id,
+            stealth: in_btc.stealth,
+            value_commit: in_btc.value_commit,
+            memo_digest: in_btc.memo.digest(),
+            nullifier: nf_btc,
+            membership_proof: mem_btc,
+            spend_auth: auth_btc,
+        }],
+        outputs: vec![btc_out],
+        fee_motes: 0,
+        excess_proof: prove_blinding_excess(&mut rng, btc_out_b - alice_btc_blind, &bind_btc),
+    };
+    ledger.apply_tx(&spend_btc_shielded).unwrap();
+
+    let (btc_ds_s, btc_ds_sh) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let btc_ds_b = random_scalar(&mut rng);
+    let (btc_ds_c, btc_ds_r) = RangeProof64::prove_asset(&mut rng, btc, 500_000, btc_ds_b);
+    let btc_ds_out = ShieldedOutput::new_asset(
+        btc,
+        btc_ds_s,
+        btc_ds_c,
+        btc_ds_r,
+        encrypt_asset_note_memo(btc_ds_sh, &btc_ds_s, btc, 500_000, btc_ds_b, "btc-ds"),
+    );
+    let pb_btc = random_scalar(&mut rng);
+    let mut btc_ring_spend = RingSpend {
+        ring_indices: ring_indices.clone(),
+        nullifier: nf_btc,
+        pseudo_commit: ValueCommitment::commit_asset(btc, 500_000, pb_btc),
+        proof: ring_tx.encode_binary()[..1]
+            .first()
+            .map(|_| dummy_ring_spend.proof.clone())
+            .unwrap(),
+    };
+    let bind_btc_ring = compute_ring_tx_binding(
+        anchor,
+        0,
+        &[btc_ring_spend.clone()],
+        &[btc_ds_out.commitment_hash],
+    );
+    let (ki2, pc2, p2) = RingSpendProof::prove(
+        &mut rng,
+        &ring,
+        51,
+        sk_btc,
+        alice_btc_blind,
+        pb_btc,
+        &bind_btc_ring,
+    )
+    .unwrap();
+    btc_ring_spend.nullifier = ki2;
+    btc_ring_spend.pseudo_commit = pc2;
+    btc_ring_spend.proof = p2;
+    let ds_ring_tx = VeyTx::RingShielded {
+        anchor_root: anchor,
+        inputs: vec![btc_ring_spend],
+        outputs: vec![btc_ds_out],
+        fee_motes: 0,
+        excess_proof: prove_blinding_excess(&mut rng, btc_ds_b - pb_btc, &bind_btc_ring),
+    };
+    assert_eq!(
+        ledger.apply_tx(&ds_ring_tx),
+        Err(LedgerError::DuplicateNullifier)
+    );
+}
+
+#[test]
+fn emission_schedule_matches_decay_and_flat_tail() {
+    assert_eq!(
+        EpochEmissionSchedule::annual_emission_motes(0),
+        4_000_000 * MOTES_PER_VYLT
+    );
+    assert_eq!(
+        EpochEmissionSchedule::annual_emission_motes(1),
+        3_000_000 * MOTES_PER_VYLT
+    );
+    assert_eq!(
+        EpochEmissionSchedule::annual_emission_motes(2),
+        2_250_000 * MOTES_PER_VYLT
+    );
+    assert_eq!(
+        EpochEmissionSchedule::annual_emission_motes(3),
+        1_500_000 * MOTES_PER_VYLT
+    );
+    for yr in 4..12 {
+        assert_eq!(
+            EpochEmissionSchedule::annual_emission_motes(yr),
+            1_000_000 * MOTES_PER_VYLT
+        );
+    }
+    assert_eq!(
+        EpochEmissionSchedule::epoch_emission_motes(0),
+        (4_000_000 * MOTES_PER_VYLT) / EPOCHS_PER_YEAR
+    );
+    assert_eq!(
+        EpochEmissionSchedule::epoch_emission_motes(EPOCHS_PER_YEAR * 4),
+        (1_000_000 * MOTES_PER_VYLT) / EPOCHS_PER_YEAR
+    );
+}
+
+#[test]
+fn epoch_rewards_gate_on_liveness_and_prevent_double_settlement() {
+    let mut ledger = LedgerState::bootstrap(100_000_000, [1u8; 32]).unwrap();
+    let val_a = RistrettoPoint::mul_base(&Scalar::from(11u64))
+        .compress()
+        .to_bytes();
+    let val_b = RistrettoPoint::mul_base(&Scalar::from(22u64))
+        .compress()
+        .to_bytes();
+    let val_c = RistrettoPoint::mul_base(&Scalar::from(33u64))
+        .compress()
+        .to_bytes();
+
+    // Validator stakes: A = 50k (90% live), B = 50k (80% live -> exact pass), C = 100k (79% live -> forfeit).
+    ledger
+        .register_stake(0, 100, val_a, [1u8; 32], 50_000 * MOTES_PER_VYLT)
+        .unwrap();
+    ledger
+        .register_stake(0, 100, val_b, [2u8; 32], 50_000 * MOTES_PER_VYLT)
+        .unwrap();
+    ledger
+        .register_stake(0, 100, val_c, [3u8; 32], 100_000 * MOTES_PER_VYLT)
+        .unwrap();
+    ledger.validator_tips_motes = 2_000;
+
+    let bad_part = [
+        ValidatorEpochParticipation {
+            burn_commitment: val_a,
+            participated_rounds: 90,
+        },
+        ValidatorEpochParticipation {
+            burn_commitment: val_a,
+            participated_rounds: 90,
+        },
+    ];
+    assert_eq!(
+        ledger.settle_epoch_rewards(0, &bad_part),
+        Err(LedgerError::DuplicateParticipationEntry)
+    );
+
+    let too_high = [ValidatorEpochParticipation {
+        burn_commitment: val_a,
+        participated_rounds: 101,
+    }];
+    assert_eq!(
+        ledger.settle_epoch_rewards(0, &too_high),
+        Err(LedgerError::InvalidParticipationRounds)
+    );
+
+    let participation = [
+        ValidatorEpochParticipation {
+            burn_commitment: val_a,
+            participated_rounds: 90,
+        },
+        ValidatorEpochParticipation {
+            burn_commitment: val_b,
+            participated_rounds: 80,
+        },
+        ValidatorEpochParticipation {
+            burn_commitment: val_c,
+            participated_rounds: 79,
+        },
+    ];
+    let summary = ledger.settle_epoch_rewards(0, &participation).unwrap();
+    assert_eq!(summary.payouts.len(), 2);
+
+    let scheduled = EpochEmissionSchedule::epoch_emission_motes(0);
+    // Active total stake = 200k; A and B each hold 25% of total stake -> each gets 25% of scheduled emission.
+    let expected_each_emission = (u128::from(scheduled) * u128::from(50_000 * MOTES_PER_VYLT)
+        / u128::from(200_000 * MOTES_PER_VYLT)) as u64;
+    assert_eq!(summary.payouts[0].emission_motes, expected_each_emission);
+    assert_eq!(summary.payouts[1].emission_motes, expected_each_emission);
+    assert_eq!(summary.payouts[0].tip_motes, 1_000);
+    assert_eq!(summary.payouts[1].tip_motes, 1_000);
+    assert_eq!(summary.minted_emission_motes, expected_each_emission * 2);
+    assert_eq!(
+        summary.forfeited_emission_motes,
+        scheduled - summary.minted_emission_motes
+    );
+    assert_eq!(summary.distributed_tips_motes, 2_000);
+    assert_eq!(ledger.validator_tips_motes, 0);
+    assert_eq!(
+        ledger.total_minted_rewards_motes,
+        expected_each_emission * 2
+    );
+    assert_eq!(
+        ledger.validator_rewards_pool_motes,
+        expected_each_emission * 2 + 2_000
+    );
+    assert!(!ledger.validator_rewards_motes.contains_key(&val_c));
+
+    assert_eq!(
+        ledger.settle_epoch_rewards(0, &participation),
+        Err(LedgerError::EpochAlreadySettled)
+    );
+}
+
+#[test]
+fn eip1559_fee_market_scales_with_congestion_and_splits_tips() {
+    let mut fm = FeeMarketState::default();
+    assert_eq!(fm.base_fee_motes, DEFAULT_MIN_BASE_FEE_MOTES);
+    assert_eq!(fm.split_fee(15_000), (10_000, 5_000));
+
+    // 256 tx (200% of 128 target) rises by exact +12.5% per wave.
+    assert_eq!(fm.update_after_block(256), 11_250);
+    // Exact target leaves base fee unchanged.
+    assert_eq!(fm.update_after_block(128), 11_250);
+    // Second full wave rises +12.5% again: 11_250 + 1_406 = 12_656.
+    assert_eq!(fm.update_after_block(256), 12_656);
+    // 0 tx decays by exact -12.5%: 12_656 - (12_656 / 8) = 11_074.
+    assert_eq!(fm.update_after_block(0), 12_656 - (12_656 / 8));
+    // Second 0-tx wave decays below 10_000 and clamps at min_base_fee_motes.
+    assert_eq!(fm.update_after_block(0), DEFAULT_MIN_BASE_FEE_MOTES);
+    assert_eq!(fm.update_after_block(0), DEFAULT_MIN_BASE_FEE_MOTES);
+
+    // Apply tx paying tip above base fee and check base/tip ledger split + underpay check.
+    let mut rng = DeterministicRng::from_seed(303);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [4u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let (out, shared) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind = random_scalar(&mut rng);
+    let amt = 50 * MOTES_PER_VYLT;
+    let fee = 17_500u64;
+    let (cm, rp) = RangeProof64::prove(&mut rng, amt, blind);
+    let memo = encrypt_note_memo(shared, &out, amt, blind, "tip-test");
+    let note = ShieldedOutput::new(out, cm, rp, memo);
+    let anchor = ledger.accumulator.root();
+
+    // Check fee validation rejects underpaid txs.
+    let low_bind = compute_tx_binding(
+        1,
+        anchor,
+        amt + 9_999,
+        0,
+        9_999,
+        &[],
+        &[note.commitment_hash],
+    );
+    let low_tx = VeyTx::Mixed {
+        anchor_root: anchor,
+        transparent_in_motes: amt + 9_999,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note.clone()],
+        fee_motes: 9_999,
+        excess_proof: prove_blinding_excess(&mut rng, blind, &low_bind),
+    };
+    assert_eq!(
+        ledger.validate_tx_fee(&low_tx),
+        Err(LedgerError::FeeBelowBaseFee {
+            paid_motes: 9_999,
+            required_base_fee_motes: DEFAULT_MIN_BASE_FEE_MOTES
+        })
+    );
+
+    let bind = compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[note.commitment_hash]);
+    let tx = VeyTx::Mixed {
+        anchor_root: anchor,
+        transparent_in_motes: amt + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+    };
+    ledger.validate_tx_fee(&tx).unwrap();
+    ledger.apply_tx(&tx).unwrap();
+    assert_eq!(ledger.burned_fees_motes, 10_000);
+    assert_eq!(ledger.validator_tips_motes, 7_500);
+}
+
+#[test]
+fn slash_splits_90_percent_burn_and_10_percent_bounty() {
+    use veylith_crypto::TrapdoorValidatorKey;
+
+    let mut rng = DeterministicRng::from_seed(404);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [5u8; 32]).unwrap();
+    let val = TrapdoorValidatorKey::generate(&mut rng);
+    let sched = val.prepare_epoch(1, 8).unwrap();
+    let stake_motes = 50_000 * MOTES_PER_VYLT;
+    ledger
+        .register_stake(
+            1,
+            8,
+            val.burn_commitment,
+            sched.epoch_slope_root,
+            stake_motes,
+        )
+        .unwrap();
+
+    let d1 = [0x11u8; 32];
+    let d2 = [0x22u8; 32];
+    let sig1 = val.sign_round_header(&sched, 2, d1).unwrap();
+    let sig2 = val.sign_round_header(&sched, 2, d2).unwrap();
+    let slash_tx = VeyTx::Slash {
+        burn_commitment: val.burn_commitment,
+        digest_a: d1,
+        sig_a: Box::new(sig1),
+        digest_b: d2,
+        sig_b: Box::new(sig2),
+    };
+    ledger.validate_tx_fee(&slash_tx).unwrap();
+    ledger.apply_tx(&slash_tx).unwrap();
+
+    assert_eq!(ledger.total_slashed_motes, 50_000 * MOTES_PER_VYLT);
+    assert_eq!(ledger.slash_burned_motes, 45_000 * MOTES_PER_VYLT);
+    assert_eq!(ledger.slash_bounty_motes, 5_000 * MOTES_PER_VYLT);
+}
+
+#[test]
+fn restitution_claim_enforces_10_90_linear_vesting_and_full_stakeability() {
+    let mut tree = MerkleAccumulator::default();
+    let amt = 10_000 * MOTES_PER_VYLT;
+    let leaf = RestitutionVault::victim_claim_leaf(b"0xVictimVest", amt);
+    tree.append(leaf);
+
+    let mut ledger = LedgerState::bootstrap(100_000_000, tree.root()).unwrap();
+    let proof = tree.prove(0).unwrap();
+    ledger
+        .restitution
+        .record_claim(10, b"0xVictimVest", amt, &proof)
+        .unwrap();
+
+    let vc = ledger.restitution.vesting_claim(&leaf).unwrap();
+    assert_eq!(vc.immediate_liquid_motes, 1_000 * MOTES_PER_VYLT);
+    assert_eq!(vc.vesting_motes, 9_000 * MOTES_PER_VYLT);
+    assert_eq!(vc.stakeable_motes(), amt);
+    assert_eq!(vc.unlocked_motes_at(10), 1_000 * MOTES_PER_VYLT);
+    assert_eq!(vc.locked_motes_at(10), 9_000 * MOTES_PER_VYLT);
+    // Halfway through 720-day vesting window (day 10 + 360 = 370): 10% + 45% = 55%.
+    assert_eq!(vc.unlocked_motes_at(370), 5_500 * MOTES_PER_VYLT);
+    assert_eq!(vc.locked_motes_at(370), 4_500 * MOTES_PER_VYLT);
+    // Full unlock at day 10 + 720 = 730.
+    assert_eq!(vc.unlocked_motes_at(730), amt);
+    assert_eq!(vc.locked_motes_at(730), 0);
+    assert_eq!(
+        ledger.restitution.total_unlocked_motes_at(370),
+        5_500 * MOTES_PER_VYLT
+    );
+}
+
+#[test]
+fn snapshot_roundtrip_and_tamper_checks_monetary_state() {
+    let mut tree = MerkleAccumulator::default();
+    let claim_amt = 10_000 * MOTES_PER_VYLT;
+    tree.append(RestitutionVault::victim_claim_leaf(
+        b"0xVictimSnap",
+        claim_amt,
+    ));
+    let mut ledger = LedgerState::bootstrap(100_000_000, tree.root()).unwrap();
+    let proof = tree.prove(0).unwrap();
+    ledger
+        .restitution
+        .record_claim(5, b"0xVictimSnap", claim_amt, &proof)
+        .unwrap();
+
+    let val = RistrettoPoint::mul_base(&Scalar::from(77u64))
+        .compress()
+        .to_bytes();
+    ledger
+        .register_stake(0, 10, val, [9u8; 32], 50_000 * MOTES_PER_VYLT)
+        .unwrap();
+    ledger.fee_market.update_after_block(256);
+    ledger.validator_tips_motes = 500;
+    ledger
+        .settle_epoch_rewards(
+            0,
+            &[ValidatorEpochParticipation {
+                burn_commitment: val,
+                participated_rounds: 10,
+            }],
+        )
+        .unwrap();
+
+    let snap = ledger.to_snapshot();
+    let restored = LedgerState::from_snapshot(snap.clone()).expect("valid monetary snapshot");
+    assert_eq!(restored.fee_market, ledger.fee_market);
+    assert_eq!(
+        restored.total_minted_rewards_motes,
+        ledger.total_minted_rewards_motes
+    );
+    assert_eq!(
+        restored.validator_rewards_pool_motes,
+        ledger.validator_rewards_pool_motes
+    );
+
+    let mut bad_slash = snap.clone();
+    bad_slash.slash_burned_motes = 1;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_slash),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    let mut bad_rewards = snap.clone();
+    bad_rewards.validator_rewards_pool_motes += 1;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_rewards),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    let mut bad_fee = snap;
+    bad_fee.fee_market.base_fee_motes = 1;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_fee),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+}
+
+#[test]
+fn transparent_exchange_unshield_transfer_and_reshield_enforce_nonces_sigs_and_conservation() {
+    use veylith_crypto::TransparentKeypair;
+
+    let mut rng = DeterministicRng::from_seed(2026);
+    let (mut ledger, _, bob, _, _, priv_tx) = build_valid_shield_and_spend(&mut rng);
+    ledger.apply_tx(&priv_tx).unwrap();
+
+    // Bob now holds note #1 (1_000 VYLT - fee = 999_999_990_000 motes).
+    let bob_indexed = &ledger.committed_outputs[1];
+    let (bob_spend_sk, shared_b) = bob.recover_output(&bob_indexed.output.stealth).unwrap();
+    let plain_b = decrypt_note_memo(
+        shared_b,
+        &bob_indexed.output.stealth,
+        &bob_indexed.output.memo,
+    )
+    .unwrap();
+    let fee = DEFAULT_MIN_BASE_FEE_MOTES;
+
+    let bob_t = TransparentKeypair::derive_from_spend_key(&bob.spend_sk);
+    let exchange_hot = TransparentKeypair::generate(&mut rng);
+    let unshield_amt = 600 * MOTES_PER_VYLT;
+    let change_amt = plain_b.value_motes - unshield_amt - fee;
+
+    // 1. Bob unshields 600 VYLT to his vylt_t... address with deposit tag 99123, keeping shielded change.
+    let (chg_st, chg_sh) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let chg_blind = random_scalar(&mut rng);
+    let (chg_cm, chg_rp) = RangeProof64::prove(&mut rng, change_amt, chg_blind);
+    let chg_out = ShieldedOutput::new(
+        chg_st,
+        chg_cm,
+        chg_rp,
+        encrypt_note_memo(chg_sh, &chg_st, change_amt, chg_blind, "unshield-chg"),
+    );
+
+    let anchor1 = ledger.accumulator.root();
+    let nf1 = derive_key_image_nullifier(bob_spend_sk, &bob_indexed.output.commitment_hash);
+    let mem1 = ledger.accumulator.prove(1).unwrap();
+    let t_out = TransparentOutput {
+        to_pubkey: bob_t.public_key(),
+        amount_motes: unshield_amt,
+        memo_tag: Some(99_123),
+    };
+    let u_bind = compute_unshield_tx_binding(
+        anchor1,
+        &[(bob_indexed.output.commitment_hash, nf1)],
+        &[chg_out.commitment_hash],
+        &[t_out],
+        fee,
+    );
+    let (_, auth1) = prove_spend_auth(
+        &mut rng,
+        bob_spend_sk,
+        &bob_indexed.output.commitment_hash,
+        &u_bind,
+    );
+    let unshield_tx = VeyTx::Unshield {
+        anchor_root: anchor1,
+        inputs: vec![ShieldedSpend {
+            asset_id: bob_indexed.output.asset_id,
+            stealth: bob_indexed.output.stealth,
+            value_commit: bob_indexed.output.value_commit,
+            memo_digest: bob_indexed.output.memo.digest(),
+            nullifier: nf1,
+            membership_proof: mem1,
+            spend_auth: auth1,
+        }],
+        shielded_change: vec![chg_out],
+        transparent_outputs: vec![t_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, chg_blind - plain_b.blinding, &u_bind),
+    };
+
+    let bin_unshield = unshield_tx.encode_binary();
+    assert_eq!(VeyTx::decode_binary(&bin_unshield).unwrap(), unshield_tx);
+    ledger.apply_tx(&unshield_tx).expect("unshield must pass");
+    assert_eq!(
+        ledger.transparent_accounts[&bob_t.public_key()],
+        TransparentAccount {
+            balance_motes: unshield_amt,
+            nonce: 0
+        }
+    );
+
+    // 2. Transparent transfer from Bob's public address -> Exchange hot wallet with memo_tag.
+    let send_t_amt = 250 * MOTES_PER_VYLT;
+    let dep_out = TransparentOutput {
+        to_pubkey: exchange_hot.public_key(),
+        amount_motes: send_t_amt,
+        memo_tag: Some(777_888),
+    };
+    let t_bind = compute_transparent_tx_binding(&bob_t.public_key(), 0, &[dep_out], fee);
+    let (tr_r, tr_s) = bob_t.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &t_bind);
+    let mut t_tx = VeyTx::Transparent {
+        from_pubkey: bob_t.public_key(),
+        nonce: 0,
+        outputs: vec![dep_out],
+        fee_motes: fee,
+        sig_r: tr_r,
+        sig_s: tr_s,
+    };
+    assert_eq!(VeyTx::decode_binary(&t_tx.encode_binary()).unwrap(), t_tx);
+
+    // Tampered memo_tag breaks Schnorr signature.
+    if let VeyTx::Transparent { outputs, .. } = &mut t_tx {
+        outputs[0].memo_tag = Some(777_889);
+    }
+    assert_eq!(
+        ledger.apply_tx(&t_tx),
+        Err(LedgerError::InvalidTransparentSignature)
+    );
+    if let VeyTx::Transparent { outputs, .. } = &mut t_tx {
+        outputs[0].memo_tag = Some(777_888);
+    }
+
+    ledger.apply_tx(&t_tx).expect("transparent send passes");
+    // Replay with nonce 0 must fail.
+    assert_eq!(
+        ledger.apply_tx(&t_tx),
+        Err(LedgerError::InvalidTransparentNonce {
+            expected: 1,
+            got: 0
+        })
+    );
+    assert_eq!(
+        ledger.transparent_accounts[&exchange_hot.public_key()].balance_motes,
+        send_t_amt
+    );
+    assert_eq!(
+        ledger.transparent_accounts[&bob_t.public_key()],
+        TransparentAccount {
+            balance_motes: unshield_amt - send_t_amt - fee,
+            nonce: 1
+        }
+    );
+
+    // 3. Exchange/Bob re-shields remaining 100 VYLT back into a randomized-blinding shielded note.
+    let reshield_gross = 100 * MOTES_PER_VYLT;
+    let reshield_net = reshield_gross - fee;
+    let (rs_st, rs_sh) = derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let rs_blind = random_scalar(&mut rng);
+    let (rs_cm, rs_rp) = RangeProof64::prove(&mut rng, reshield_net, rs_blind);
+    let rs_out = ShieldedOutput::new(
+        rs_st,
+        rs_cm,
+        rs_rp,
+        encrypt_note_memo(rs_sh, &rs_st, reshield_net, rs_blind, "re-shield"),
+    );
+    let anchor2 = ledger.accumulator.root();
+    let s_bind = compute_shield_tx_binding(
+        anchor2,
+        &bob_t.public_key(),
+        1,
+        reshield_gross,
+        &[rs_out.commitment_hash],
+        fee,
+    );
+    let (sr, ss) = bob_t.sign(&mut rng, SHIELD_TX_SIG_DOMAIN, &s_bind);
+    let shield_tx = VeyTx::Shield {
+        anchor_root: anchor2,
+        from_pubkey: bob_t.public_key(),
+        nonce: 1,
+        transparent_in_motes: reshield_gross,
+        outputs: vec![rs_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, rs_blind, &s_bind),
+        sig_r: sr,
+        sig_s: ss,
+    };
+    assert_eq!(
+        VeyTx::decode_binary(&shield_tx.encode_binary()).unwrap(),
+        shield_tx
+    );
+    ledger.apply_tx(&shield_tx).expect("reshield must pass");
+
+    // Snapshot roundtrip & inflation tamper detection across transparent_accounts.
+    let snap = ledger.to_snapshot();
+    let restored = LedgerState::from_snapshot(snap.clone()).unwrap();
+    assert_eq!(
+        restored.transparent_accounts_total_motes(),
+        ledger.transparent_accounts_total_motes()
+    );
+    let mut tampered = snap;
+    tampered.transparent_accounts[0].1.balance_motes = tampered.genesis.total_motes;
+    assert!(matches!(
+        LedgerState::from_snapshot(tampered),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+}

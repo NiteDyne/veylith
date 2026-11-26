@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/veylith-crypto",
     "crates/veylith-prover",
+    "crates/veylith-ledger",
+    "crates/veylith-consensus",
+    "crates/veylith-storage",
 ]
 
 [workspace.package]
@@ -39,6 +42,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util"
 webpki-roots = "1.0"
 zeroize = "1.9"
 veylith-crypto = { path = "crates/veylith-crypto" }
+veylith-ledger = { path = "crates/veylith-ledger" }
+veylith-consensus = { path = "crates/veylith-consensus" }
+veylith-storage = { path = "crates/veylith-storage" }
 veylith-prover = { path = "crates/veylith-prover" }
 
 # Optimize constant-time curve arithmetic, BLAKE3, and Plonky3 arithmetic/LDE in dev/test builds so test suites stay responsive.

@@ -1,0 +1,603 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use serde::{Deserialize, Serialize};
+use veylith_crypto::{hash32, AssetId, DomainHasher};
+use veylith_ledger::{
+    ConfidentialStake, FeeMarketState, GenesisAllocation, IndexedOutput, LedgerSnapshot,
+    LedgerState, RestitutionVault, ShieldedOutput, TransparentAccount, VeyTx, BPS_DENOMINATOR,
+    SLASH_BOUNTY_BPS,
+};
+
+use crate::{LedgerStore, StorageError};
+
+const REDB_FILE_NAME: &str = "ledger.redb";
+pub(crate) const REDB_HEADER_KEY: &str = "header";
+const REDB_HEADER_VERSION: u32 = 3;
+pub(crate) const REDB_HEADER_VERSION_V2: u32 = 2;
+pub(crate) const REDB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const REDB_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("outputs");
+pub(crate) const REDB_NULLIFIERS: TableDefinition<&[u8], u8> = TableDefinition::new("nullifiers");
+pub(crate) const REDB_VALID_ROOTS: TableDefinition<&[u8], u8> = TableDefinition::new("valid_roots");
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GenesisAllocationV2 {
+    pub(crate) total_motes: u64,
+    pub(crate) victim_vault_motes: u64,
+    pub(crate) post_mainnet_bootstrap_motes: u64,
+    pub(crate) dev_stream_motes: u64,
+    pub(crate) ops_gas_float_motes: u64,
+    pub(crate) security_audit_vault_motes: u64,
+}
+
+impl From<GenesisAllocationV2> for GenesisAllocation {
+    fn from(v2: GenesisAllocationV2) -> Self {
+        Self {
+            total_motes: v2.total_motes,
+            victim_vault_motes: v2.victim_vault_motes,
+            post_mainnet_bootstrap_motes: v2.post_mainnet_bootstrap_motes,
+            dev_stream_motes: v2.dev_stream_motes,
+            ecosystem_infra_motes: 0,
+            ops_gas_float_motes: v2.ops_gas_float_motes,
+            security_audit_vault_motes: v2.security_audit_vault_motes,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RestitutionVaultV2 {
+    pub(crate) merkle_root: [u8; 32],
+    pub(crate) remaining_motes: u64,
+    pub(crate) claimed_motes: u64,
+    pub(crate) burned_motes: u64,
+    pub(crate) closed: bool,
+    pub(crate) claimed_leaves: HashSet<[u8; 32]>,
+}
+
+impl From<RestitutionVaultV2> for RestitutionVault {
+    fn from(v2: RestitutionVaultV2) -> Self {
+        Self {
+            merkle_root: v2.merkle_root,
+            remaining_motes: v2.remaining_motes,
+            claimed_motes: v2.claimed_motes,
+            burned_motes: v2.burned_motes,
+            closed: v2.closed,
+            claimed_leaves: v2.claimed_leaves,
+            vesting_claims: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RedbHeaderBodyV2 {
+    pub(crate) version: u32,
+    pub(crate) genesis: GenesisAllocationV2,
+    pub(crate) restitution: RestitutionVaultV2,
+    pub(crate) transparent_pool_motes: u64,
+    pub(crate) shielded_pool_motes: u64,
+    pub(crate) burned_fees_motes: u64,
+    pub(crate) shielded_asset_pools: Vec<(AssetId, u64)>,
+    pub(crate) stakes: Vec<ConfidentialStake>,
+    pub(crate) total_slashed_motes: u64,
+    pub(crate) accumulator_root: [u8; 32],
+    pub(crate) poseidon2_root: [u8; 32],
+    pub(crate) output_count: u64,
+    pub(crate) nullifier_count: u64,
+    pub(crate) root_count: u64,
+    pub(crate) nullifiers_hash: [u8; 32],
+    pub(crate) valid_roots_hash: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RedbSignedHeaderV2 {
+    pub(crate) body: RedbHeaderBodyV2,
+    pub(crate) mac: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct RedbHeaderBody {
+    version: u32,
+    genesis: GenesisAllocation,
+    restitution: RestitutionVault,
+    transparent_pool_motes: u64,
+    shielded_pool_motes: u64,
+    burned_fees_motes: u64,
+    shielded_asset_pools: Vec<(AssetId, u64)>,
+    stakes: Vec<ConfidentialStake>,
+    total_slashed_motes: u64,
+    #[serde(default)]
+    slash_burned_motes: u64,
+    #[serde(default)]
+    slash_bounty_motes: u64,
+    #[serde(default)]
+    total_minted_rewards_motes: u64,
+    #[serde(default)]
+    validator_rewards_pool_motes: u64,
+    #[serde(default)]
+    validator_tips_motes: u64,
+    #[serde(default)]
+    fee_market: FeeMarketState,
+    #[serde(default)]
+    validator_rewards_motes: Vec<([u8; 32], u64)>,
+    #[serde(default)]
+    settled_reward_epochs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transparent_accounts: Vec<([u8; 32], TransparentAccount)>,
+    accumulator_root: [u8; 32],
+    poseidon2_root: [u8; 32],
+    output_count: u64,
+    nullifier_count: u64,
+    root_count: u64,
+    nullifiers_hash: [u8; 32],
+    valid_roots_hash: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct RedbSignedHeader {
+    body: RedbHeaderBody,
+    mac: [u8; 32],
+}
+
+fn map_redb_err<E: fmt::Display>(err: E) -> StorageError {
+    StorageError::Io(err.to_string())
+}
+
+pub(crate) fn hash_sorted_hashes(domain: &[u8], items: &HashSet<[u8; 32]>) -> [u8; 32] {
+    let mut sorted: Vec<[u8; 32]> = items.iter().copied().collect();
+    sorted.sort();
+    let count_le = (sorted.len() as u64).to_le_bytes();
+    let mut hasher = DomainHasher::new(domain, 1 + sorted.len());
+    hasher.update_part(&count_le);
+    for item in &sorted {
+        hasher.update_part(item);
+    }
+    hasher.finalize32()
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn compute_redb_header_mac(body: &RedbHeaderBody) -> Result<[u8; 32], StorageError> {
+    let body_bytes =
+        serde_json::to_vec(body).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok(hash32(b"veylith.storage.redb.header.v1", &[&body_bytes]))
+}
+
+pub(crate) fn compute_redb_header_mac_v2(
+    body: &RedbHeaderBodyV2,
+) -> Result<[u8; 32], StorageError> {
+    let body_bytes =
+        serde_json::to_vec(body).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok(hash32(b"veylith.storage.redb.header.v1", &[&body_bytes]))
+}
+
+fn build_signed_redb_header(ledger: &LedgerState) -> Result<Vec<u8>, StorageError> {
+    let asset_pools: Vec<(AssetId, u64)> = ledger
+        .shielded_asset_pools
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
+    let validator_rewards_motes: Vec<([u8; 32], u64)> = ledger
+        .validator_rewards_motes
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
+    let settled_reward_epochs: Vec<u64> = ledger.settled_reward_epochs.iter().copied().collect();
+    let transparent_accounts: Vec<([u8; 32], TransparentAccount)> = ledger
+        .transparent_accounts
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
+    let body = RedbHeaderBody {
+        version: REDB_HEADER_VERSION,
+        genesis: ledger.genesis.clone(),
+        restitution: ledger.restitution.clone(),
+        transparent_pool_motes: ledger.transparent_pool_motes,
+        shielded_pool_motes: ledger.shielded_pool_motes,
+        burned_fees_motes: ledger.burned_fees_motes,
+        shielded_asset_pools: asset_pools,
+        stakes: ledger.stakes.clone(),
+        total_slashed_motes: ledger.total_slashed_motes,
+        slash_burned_motes: ledger.slash_burned_motes,
+        slash_bounty_motes: ledger.slash_bounty_motes,
+        total_minted_rewards_motes: ledger.total_minted_rewards_motes,
+        validator_rewards_pool_motes: ledger.validator_rewards_pool_motes,
+        validator_tips_motes: ledger.validator_tips_motes,
+        fee_market: ledger.fee_market.clone(),
+        validator_rewards_motes,
+        settled_reward_epochs,
+        transparent_accounts,
+        accumulator_root: ledger.accumulator.root(),
+        poseidon2_root: ledger.poseidon2_accumulator.root(),
+        output_count: ledger.committed_outputs.len() as u64,
+        nullifier_count: ledger.spent_nullifiers.len() as u64,
+        root_count: ledger.valid_roots.len() as u64,
+        nullifiers_hash: hash_sorted_hashes(
+            b"veylith.storage.redb.nullifiers.v1",
+            &ledger.spent_nullifiers,
+        ),
+        valid_roots_hash: hash_sorted_hashes(
+            b"veylith.storage.redb.valid_roots.v1",
+            &ledger.valid_roots,
+        ),
+    };
+    let mac = compute_redb_header_mac(&body)?;
+    let signed = RedbSignedHeader { body, mac };
+    serde_json::to_vec(&signed).map_err(|e| StorageError::Serialization(e.to_string()))
+}
+
+fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError> {
+    let signed: RedbSignedHeader =
+        serde_json::from_slice(raw).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    if signed.body.version == REDB_HEADER_VERSION {
+        let expected_mac = compute_redb_header_mac(&signed.body)?;
+        if !ct_eq_32(&expected_mac, &signed.mac) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        return Ok(signed.body);
+    }
+    if signed.body.version == REDB_HEADER_VERSION_V2 {
+        let v2: RedbSignedHeaderV2 =
+            serde_json::from_slice(raw).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let expected_mac = compute_redb_header_mac_v2(&v2.body)?;
+        if !ct_eq_32(&expected_mac, &v2.mac) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        let slash_bounty_motes = ((u128::from(v2.body.total_slashed_motes)
+            * u128::from(SLASH_BOUNTY_BPS))
+            / u128::from(BPS_DENOMINATOR)) as u64;
+        let slash_burned_motes = v2
+            .body
+            .total_slashed_motes
+            .saturating_sub(slash_bounty_motes);
+        return Ok(RedbHeaderBody {
+            version: REDB_HEADER_VERSION,
+            genesis: v2.body.genesis.into(),
+            restitution: v2.body.restitution.into(),
+            transparent_pool_motes: v2.body.transparent_pool_motes,
+            shielded_pool_motes: v2.body.shielded_pool_motes,
+            burned_fees_motes: v2.body.burned_fees_motes,
+            shielded_asset_pools: v2.body.shielded_asset_pools,
+            stakes: v2.body.stakes,
+            total_slashed_motes: v2.body.total_slashed_motes,
+            slash_burned_motes,
+            slash_bounty_motes,
+            total_minted_rewards_motes: 0,
+            validator_rewards_pool_motes: 0,
+            validator_tips_motes: 0,
+            fee_market: FeeMarketState::default(),
+            validator_rewards_motes: Vec::new(),
+            settled_reward_epochs: Vec::new(),
+            transparent_accounts: Vec::new(),
+            accumulator_root: v2.body.accumulator_root,
+            poseidon2_root: v2.body.poseidon2_root,
+            output_count: v2.body.output_count,
+            nullifier_count: v2.body.nullifier_count,
+            root_count: v2.body.root_count,
+            nullifiers_hash: v2.body.nullifiers_hash,
+            valid_roots_hash: v2.body.valid_roots_hash,
+        });
+    }
+    Err(StorageError::InvalidSnapshot(format!(
+        "unsupported redb header version {}",
+        signed.body.version
+    )))
+}
+
+/// Pure-Rust ACID B-tree persistence backend (`redb`) supporting incremental commits.
+pub struct RedbLedgerStore {
+    dir: PathBuf,
+    pub(crate) db: Database,
+}
+
+impl RedbLedgerStore {
+    /// Opens or creates `<dir>/ledger.redb` and initializes all ledger tables cleanly.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let db_path = dir.join(REDB_FILE_NAME);
+        let db = Database::create(&db_path).map_err(map_redb_err)?;
+        {
+            let write_txn = db.begin_write().map_err(map_redb_err)?;
+            let _ = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
+            let _ = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
+            let _ = write_txn
+                .open_table(REDB_NULLIFIERS)
+                .map_err(map_redb_err)?;
+            let _ = write_txn
+                .open_table(REDB_VALID_ROOTS)
+                .map_err(map_redb_err)?;
+            write_txn.commit().map_err(map_redb_err)?;
+        }
+        Ok(Self { dir, db })
+    }
+
+    /// Returns the path to the underlying `ledger.redb` file.
+    pub fn db_file_path(&self) -> PathBuf {
+        self.dir.join(REDB_FILE_NAME)
+    }
+
+    /// Returns the root storage directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn write_full_state(&self, ledger: &LedgerState) -> Result<(), StorageError> {
+        let header_bytes = build_signed_redb_header(ledger)?;
+        let write_txn = self.db.begin_write().map_err(map_redb_err)?;
+        {
+            let mut outputs_tbl = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
+            outputs_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+            for item in &ledger.committed_outputs {
+                let encoded = item.output.encode_binary();
+                outputs_tbl
+                    .insert(item.leaf_index as u64, encoded.as_slice())
+                    .map_err(map_redb_err)?;
+            }
+
+            let mut nf_tbl = write_txn
+                .open_table(REDB_NULLIFIERS)
+                .map_err(map_redb_err)?;
+            nf_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+            for nf in &ledger.spent_nullifiers {
+                nf_tbl.insert(nf.as_slice(), 1u8).map_err(map_redb_err)?;
+            }
+
+            let mut roots_tbl = write_txn
+                .open_table(REDB_VALID_ROOTS)
+                .map_err(map_redb_err)?;
+            roots_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+            for root in &ledger.valid_roots {
+                roots_tbl
+                    .insert(root.as_slice(), 1u8)
+                    .map_err(map_redb_err)?;
+            }
+
+            let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
+            meta_tbl
+                .insert(REDB_HEADER_KEY, header_bytes.as_slice())
+                .map_err(map_redb_err)?;
+        }
+        write_txn.commit().map_err(map_redb_err)?;
+        Ok(())
+    }
+}
+
+impl LedgerStore for RedbLedgerStore {
+    fn save_ledger(&self, ledger: &LedgerState) -> Result<(), StorageError> {
+        self.write_full_state(ledger)
+    }
+
+    fn persist_batch(&self, ledger: &LedgerState, txs: &[VeyTx]) -> Result<(), StorageError> {
+        if txs.is_empty() {
+            return Ok(());
+        }
+        let header_bytes = build_signed_redb_header(ledger)?;
+        let write_txn = self.db.begin_write().map_err(map_redb_err)?;
+        let prev_header_opt = {
+            let meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
+            let raw = meta_tbl
+                .get(REDB_HEADER_KEY)
+                .map_err(map_redb_err)?
+                .map(|g| g.value().to_vec());
+            raw
+        };
+        let Some(prev_raw) = prev_header_opt else {
+            drop(write_txn);
+            return self.write_full_state(ledger);
+        };
+
+        let prev_header = verify_signed_redb_header(&prev_raw)?;
+        let prev_out_count = usize::try_from(prev_header.output_count)
+            .map_err(|_| StorageError::InvalidSnapshot(String::from("output count overflow")))?;
+        if ledger.committed_outputs.len() < prev_out_count {
+            return Err(StorageError::InvalidSnapshot(String::from(
+                "ledger output count regressed relative to persisted redb state",
+            )));
+        }
+
+        {
+            let mut outputs_tbl = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
+            for item in &ledger.committed_outputs[prev_out_count..] {
+                let encoded = item.output.encode_binary();
+                outputs_tbl
+                    .insert(item.leaf_index as u64, encoded.as_slice())
+                    .map_err(map_redb_err)?;
+            }
+
+            let mut nf_tbl = write_txn
+                .open_table(REDB_NULLIFIERS)
+                .map_err(map_redb_err)?;
+            for tx in txs {
+                match tx {
+                    VeyTx::Shielded { inputs, .. } | VeyTx::Unshield { inputs, .. } => {
+                        for sp in inputs {
+                            nf_tbl
+                                .insert(sp.nullifier.as_slice(), 1u8)
+                                .map_err(map_redb_err)?;
+                        }
+                    }
+                    VeyTx::Mixed {
+                        shielded_inputs, ..
+                    } => {
+                        for sp in shielded_inputs {
+                            nf_tbl
+                                .insert(sp.nullifier.as_slice(), 1u8)
+                                .map_err(map_redb_err)?;
+                        }
+                    }
+                    VeyTx::RingShielded { inputs, .. } => {
+                        for sp in inputs {
+                            nf_tbl
+                                .insert(sp.nullifier.as_slice(), 1u8)
+                                .map_err(map_redb_err)?;
+                        }
+                    }
+                    VeyTx::Transparent { .. } | VeyTx::Shield { .. } | VeyTx::Slash { .. } => {}
+                }
+            }
+            if nf_tbl.len().map_err(map_redb_err)? != ledger.spent_nullifiers.len() as u64 {
+                nf_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+                for nf in &ledger.spent_nullifiers {
+                    nf_tbl.insert(nf.as_slice(), 1u8).map_err(map_redb_err)?;
+                }
+            }
+
+            let mut roots_tbl = write_txn
+                .open_table(REDB_VALID_ROOTS)
+                .map_err(map_redb_err)?;
+            let cur_root = ledger.accumulator.root();
+            roots_tbl
+                .insert(cur_root.as_slice(), 1u8)
+                .map_err(map_redb_err)?;
+            if roots_tbl.len().map_err(map_redb_err)? != ledger.valid_roots.len() as u64 {
+                roots_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+                for root in &ledger.valid_roots {
+                    roots_tbl
+                        .insert(root.as_slice(), 1u8)
+                        .map_err(map_redb_err)?;
+                }
+            }
+
+            let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
+            meta_tbl
+                .insert(REDB_HEADER_KEY, header_bytes.as_slice())
+                .map_err(map_redb_err)?;
+        }
+        write_txn.commit().map_err(map_redb_err)?;
+        Ok(())
+    }
+
+    fn load_ledger(&self) -> Result<Option<LedgerState>, StorageError> {
+        let read_txn = self.db.begin_read().map_err(map_redb_err)?;
+        let meta_tbl = read_txn.open_table(REDB_META).map_err(map_redb_err)?;
+        let Some(header_guard) = meta_tbl.get(REDB_HEADER_KEY).map_err(map_redb_err)? else {
+            return Ok(None);
+        };
+        let header = verify_signed_redb_header(header_guard.value())?;
+
+        let out_count = usize::try_from(header.output_count)
+            .map_err(|_| StorageError::InvalidSnapshot(String::from("output count overflow")))?;
+        let nf_count = usize::try_from(header.nullifier_count)
+            .map_err(|_| StorageError::InvalidSnapshot(String::from("nullifier count overflow")))?;
+        let root_count = usize::try_from(header.root_count)
+            .map_err(|_| StorageError::InvalidSnapshot(String::from("root count overflow")))?;
+
+        let outputs_tbl = read_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
+        if outputs_tbl.len().map_err(map_redb_err)? != header.output_count {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        let mut committed_outputs = Vec::with_capacity(out_count);
+        for item_res in outputs_tbl.iter().map_err(map_redb_err)? {
+            let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
+            let idx = usize::try_from(k_guard.value())
+                .map_err(|_| StorageError::InvalidSnapshot(String::from("leaf index overflow")))?;
+            if idx != committed_outputs.len() {
+                return Err(StorageError::InvalidSnapshot(String::from(
+                    "non-contiguous leaf_index in redb outputs table",
+                )));
+            }
+            let output = ShieldedOutput::decode_binary(v_guard.value())
+                .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
+            committed_outputs.push(IndexedOutput {
+                leaf_index: idx,
+                output,
+            });
+        }
+        if committed_outputs.len() != out_count {
+            return Err(StorageError::ChecksumMismatch);
+        }
+
+        let nf_tbl = read_txn.open_table(REDB_NULLIFIERS).map_err(map_redb_err)?;
+        if nf_tbl.len().map_err(map_redb_err)? != header.nullifier_count {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        let mut spent_set: HashSet<[u8; 32]> = HashSet::with_capacity(nf_count);
+        for item_res in nf_tbl.iter().map_err(map_redb_err)? {
+            let (k_guard, _) = item_res.map_err(map_redb_err)?;
+            let slice = k_guard.value();
+            if slice.len() != 32 {
+                return Err(StorageError::InvalidSnapshot(String::from(
+                    "invalid nullifier key length in redb",
+                )));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(slice);
+            spent_set.insert(arr);
+        }
+        let mut spent_nullifiers: Vec<[u8; 32]> = spent_set.iter().copied().collect();
+        spent_nullifiers.sort();
+        let actual_nf_hash = hash_sorted_hashes(b"veylith.storage.redb.nullifiers.v1", &spent_set);
+        if !ct_eq_32(&actual_nf_hash, &header.nullifiers_hash) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+
+        let roots_tbl = read_txn
+            .open_table(REDB_VALID_ROOTS)
+            .map_err(map_redb_err)?;
+        if roots_tbl.len().map_err(map_redb_err)? != header.root_count {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        let mut root_set: HashSet<[u8; 32]> = HashSet::with_capacity(root_count);
+        for item_res in roots_tbl.iter().map_err(map_redb_err)? {
+            let (k_guard, _) = item_res.map_err(map_redb_err)?;
+            let slice = k_guard.value();
+            if slice.len() != 32 {
+                return Err(StorageError::InvalidSnapshot(String::from(
+                    "invalid root key length in redb",
+                )));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(slice);
+            root_set.insert(arr);
+        }
+        let mut valid_roots: Vec<[u8; 32]> = root_set.iter().copied().collect();
+        valid_roots.sort();
+        let actual_roots_hash =
+            hash_sorted_hashes(b"veylith.storage.redb.valid_roots.v1", &root_set);
+        if !ct_eq_32(&actual_roots_hash, &header.valid_roots_hash) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+
+        let snap = LedgerSnapshot {
+            genesis: header.genesis,
+            restitution: header.restitution,
+            committed_outputs,
+            valid_roots,
+            spent_nullifiers,
+            transparent_pool_motes: header.transparent_pool_motes,
+            shielded_pool_motes: header.shielded_pool_motes,
+            burned_fees_motes: header.burned_fees_motes,
+            shielded_asset_pools: header.shielded_asset_pools,
+            stakes: header.stakes,
+            total_slashed_motes: header.total_slashed_motes,
+            slash_burned_motes: header.slash_burned_motes,
+            slash_bounty_motes: header.slash_bounty_motes,
+            total_minted_rewards_motes: header.total_minted_rewards_motes,
+            validator_rewards_pool_motes: header.validator_rewards_pool_motes,
+            validator_tips_motes: header.validator_tips_motes,
+            fee_market: header.fee_market,
+            validator_rewards_motes: header.validator_rewards_motes,
+            settled_reward_epochs: header.settled_reward_epochs,
+            transparent_accounts: header.transparent_accounts,
+        };
+        let ledger = LedgerState::from_snapshot(snap)
+            .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
+        if ledger.accumulator.root() != header.accumulator_root
+            || ledger.poseidon2_accumulator.root() != header.poseidon2_root
+        {
+            return Err(StorageError::InvalidSnapshot(String::from(
+                "redb rebuilt accumulator root mismatch",
+            )));
+        }
+        Ok(Some(ledger))
+    }
+}

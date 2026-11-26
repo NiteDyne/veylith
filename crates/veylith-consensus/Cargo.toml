@@ -1,0 +1,16 @@
+[package]
+name = "veylith-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+veylith-crypto.workspace = true
+veylith-ledger.workspace = true
+
+[dev-dependencies]
+rand_core.workspace = true
+
+[lints]
+workspace = true

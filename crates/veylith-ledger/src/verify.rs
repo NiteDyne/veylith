@@ -1,0 +1,565 @@
+use std::collections::HashSet;
+
+use veylith_crypto::{
+    is_valid_non_identity_point, verify_mixed_pedersen_balance, verify_spend_auth,
+    verify_transparent_sig, AssetId, ExcessSchnorrProof, MerkleAccumulator, RangeProof64,
+    ValueCommitment,
+};
+
+use crate::{
+    LedgerError, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput, VeyTx, MAX_RING_SIZE,
+    MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
+};
+
+/// Statelessly verified transaction proof token ready for fast stateful commit under lock.
+///
+/// Constructing `VerifiedCryptoTx` proves all heavy cryptographic checks (Merkle membership,
+/// DLEQ spend auth, 64-bit Bulletproof range proofs, Pedersen balance excess, and intra-tx uniqueness)
+/// without holding any `LedgerState` lock.
+#[derive(Clone, Debug)]
+pub struct VerifiedCryptoTx {
+    tx: VeyTx,
+}
+
+impl VerifiedCryptoTx {
+    /// Verifies all stateless cryptographic invariants of `tx` without ledger state access.
+    pub fn verify(tx: VeyTx) -> Result<Self, LedgerError> {
+        verify_tx_stateless(&tx)?;
+        Ok(Self { tx })
+    }
+
+    /// Parallelizes stateless verification across worker threads while preserving input order.
+    pub fn verify_batch_parallel(txs: Vec<VeyTx>) -> Vec<Result<Self, LedgerError>> {
+        if txs.len() <= 1 {
+            return txs.into_iter().map(Self::verify).collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(txs.len())
+            .min(32);
+        let chunk_size = txs.len().div_ceil(workers);
+        let mut results: Vec<Option<Result<Self, LedgerError>>> = vec![None; txs.len()];
+        std::thread::scope(|scope| {
+            let mut tx_iter = txs.into_iter().enumerate();
+            let mut chunks: Vec<Vec<(usize, VeyTx)>> = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let mut chunk = Vec::with_capacity(chunk_size);
+                for _ in 0..chunk_size {
+                    if let Some(pair) = tx_iter.next() {
+                        chunk.push(pair);
+                    } else {
+                        break;
+                    }
+                }
+                if !chunk.is_empty() {
+                    chunks.push(chunk);
+                }
+            }
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| scope.spawn(move || verify_chunk_with_batch_msm(chunk)))
+                .collect();
+            for handle in handles {
+                if let Ok(done) = handle.join() {
+                    for (idx, res) in done {
+                        results[idx] = Some(res);
+                    }
+                }
+            }
+        });
+        results
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or(Err(LedgerError::CorruptSnapshot("parallel worker aborted")))
+            })
+            .collect()
+    }
+
+    /// Returns a shared reference to the verified inner transaction.
+    pub fn tx(&self) -> &VeyTx {
+        &self.tx
+    }
+
+    /// Consumes the token and returns the underlying `VeyTx`.
+    pub fn into_tx(self) -> VeyTx {
+        self.tx
+    }
+}
+
+pub(crate) fn verify_spend_stateless(
+    anchor_root: [u8; 32],
+    sp: &ShieldedSpend,
+    tx_binding: &[u8],
+) -> Result<(), LedgerError> {
+    if !is_valid_non_identity_point(&sp.stealth.tx_pubkey) {
+        return Err(LedgerError::InvalidStealthKeys);
+    }
+    let cm = sp.commitment_hash();
+    if !MerkleAccumulator::verify(anchor_root, cm, &sp.membership_proof) {
+        return Err(LedgerError::InvalidMembershipProof);
+    }
+    if !verify_spend_auth(
+        &sp.stealth.output_pubkey,
+        &cm,
+        &sp.nullifier,
+        tx_binding,
+        &sp.spend_auth,
+    ) {
+        return Err(LedgerError::InvalidSpendAuthorization);
+    }
+    Ok(())
+}
+
+pub(crate) fn sum_transparent_outputs(outputs: &[TransparentOutput]) -> Result<u64, LedgerError> {
+    let mut total = 0u64;
+    for out in outputs {
+        if out.amount_motes == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        if !is_valid_non_identity_point(&out.to_pubkey) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        total = total
+            .checked_add(out.amount_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+    }
+    Ok(total)
+}
+
+pub(crate) fn validate_ring_spend_shape(sp: &RingSpend) -> Result<usize, LedgerError> {
+    let n = sp.ring_indices.len();
+    if !(MIN_RING_SIZE..=MAX_RING_SIZE).contains(&n) || !n.is_power_of_two() {
+        return Err(LedgerError::InvalidMembershipProof);
+    }
+    let m = n.trailing_zeros() as usize;
+    if usize::from(sp.proof.m) != m
+        || sp.proof.x_commits.len() != m
+        || sp.proof.y_commits.len() != m
+        || sp.proof.z_commits.len() != m
+        || sp.proof.f_scalars.len() != m
+    {
+        return Err(LedgerError::InvalidMembershipProof);
+    }
+    for pair in sp.ring_indices.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(LedgerError::InvalidMembershipProof);
+        }
+    }
+    if !is_valid_non_identity_point(&sp.nullifier) {
+        return Err(LedgerError::InvalidSpendAuthorization);
+    }
+    if sp.pseudo_commit.to_point().is_none() {
+        return Err(LedgerError::InvalidBalanceProof);
+    }
+    Ok(n)
+}
+
+pub(crate) fn check_outputs_integrity_and_ranges(
+    outputs: &[ShieldedOutput],
+    verify_ranges: bool,
+) -> Result<(), LedgerError> {
+    let mut seen_cms = HashSet::with_capacity(outputs.len());
+    let mut seen_pks = HashSet::with_capacity(outputs.len());
+    for out in outputs {
+        if !seen_cms.insert(out.commitment_hash) || !seen_pks.insert(out.stealth.output_pubkey) {
+            return Err(LedgerError::DuplicateNoteOutput);
+        }
+        out.verify_integrity_without_range()?;
+    }
+    if verify_ranges && !outputs.is_empty() {
+        let items: Vec<(AssetId, ValueCommitment, &RangeProof64)> = outputs
+            .iter()
+            .map(|o| (o.asset_id, o.value_commit, &o.range_proof))
+            .collect();
+        if !RangeProof64::verify_batch(&items) {
+            return Err(LedgerError::InvalidRangeProof);
+        }
+    }
+    Ok(())
+}
+
+struct StatelessIoCheck<'a> {
+    anchor_root: [u8; 32],
+    transparent_in_motes: u64,
+    transparent_out_motes: u64,
+    inputs: &'a [ShieldedSpend],
+    outputs: &'a [ShieldedOutput],
+    fee_motes: u64,
+    binding: &'a [u8],
+    excess_proof: &'a ExcessSchnorrProof,
+}
+
+fn tx_range_proofs(tx: &VeyTx) -> &[ShieldedOutput] {
+    match tx {
+        VeyTx::Shielded { outputs, .. }
+        | VeyTx::Mixed {
+            shielded_outputs: outputs,
+            ..
+        }
+        | VeyTx::RingShielded { outputs, .. }
+        | VeyTx::Unshield {
+            shielded_change: outputs,
+            ..
+        }
+        | VeyTx::Shield { outputs, .. } => outputs,
+        VeyTx::Slash { .. } | VeyTx::Transparent { .. } => &[],
+    }
+}
+
+fn verify_chunk_with_batch_msm(
+    chunk: Vec<(usize, VeyTx)>,
+) -> Vec<(usize, Result<VerifiedCryptoTx, LedgerError>)> {
+    let mut outcomes: Vec<Option<(usize, Result<VerifiedCryptoTx, LedgerError>)>> =
+        vec![None; chunk.len()];
+    let mut candidates: Vec<(usize, usize, VeyTx)> = Vec::with_capacity(chunk.len());
+
+    for (pos, (idx, tx)) in chunk.into_iter().enumerate() {
+        if let Err(err) = verify_tx_stateless_inner(&tx, false) {
+            outcomes[pos] = Some((idx, Err(err)));
+        } else {
+            candidates.push((pos, idx, tx));
+        }
+    }
+
+    let total_proofs: usize = candidates
+        .iter()
+        .map(|(_, _, tx)| tx_range_proofs(tx).len())
+        .sum();
+    if total_proofs == 0 {
+        for (pos, idx, tx) in candidates {
+            outcomes[pos] = Some((idx, Ok(VerifiedCryptoTx { tx })));
+        }
+    } else {
+        let mut batch_items = Vec::with_capacity(total_proofs);
+        for (_, _, tx) in &candidates {
+            for out in tx_range_proofs(tx) {
+                batch_items.push((out.asset_id, out.value_commit, &out.range_proof));
+            }
+        }
+        if RangeProof64::verify_batch(&batch_items) {
+            for (pos, idx, tx) in candidates {
+                outcomes[pos] = Some((idx, Ok(VerifiedCryptoTx { tx })));
+            }
+        } else {
+            for (pos, idx, tx) in candidates {
+                let outs = tx_range_proofs(&tx);
+                let tx_ok = if outs.is_empty() {
+                    true
+                } else {
+                    let single: Vec<(AssetId, ValueCommitment, &RangeProof64)> = outs
+                        .iter()
+                        .map(|o| (o.asset_id, o.value_commit, &o.range_proof))
+                        .collect();
+                    RangeProof64::verify_batch(&single)
+                };
+                if tx_ok {
+                    outcomes[pos] = Some((idx, Ok(VerifiedCryptoTx { tx })));
+                } else {
+                    outcomes[pos] = Some((idx, Err(LedgerError::InvalidRangeProof)));
+                }
+            }
+        }
+    }
+
+    outcomes.into_iter().flatten().collect()
+}
+
+fn verify_io_and_balance_stateless(
+    chk: StatelessIoCheck<'_>,
+    verify_ranges: bool,
+) -> Result<(), LedgerError> {
+    let mut seen_nf = HashSet::with_capacity(chk.inputs.len());
+    for sp in chk.inputs {
+        if !seen_nf.insert(sp.nullifier) {
+            return Err(LedgerError::DuplicateNullifier);
+        }
+        verify_spend_stateless(chk.anchor_root, sp, chk.binding)?;
+    }
+    check_outputs_integrity_and_ranges(chk.outputs, verify_ranges)?;
+    let in_commits: Vec<ValueCommitment> = chk.inputs.iter().map(|i| i.value_commit).collect();
+    let out_commits: Vec<ValueCommitment> = chk.outputs.iter().map(|o| o.value_commit).collect();
+    if !verify_mixed_pedersen_balance(
+        chk.transparent_in_motes,
+        chk.transparent_out_motes,
+        &in_commits,
+        &out_commits,
+        chk.fee_motes,
+        chk.binding,
+        chk.excess_proof,
+    ) {
+        return Err(LedgerError::InvalidBalanceProof);
+    }
+    Ok(())
+}
+
+fn verify_tx_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    verify_tx_stateless_inner(tx, true)
+}
+
+fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    match tx {
+        VeyTx::Shielded { .. } => verify_shielded_stateless(tx, verify_ranges),
+        VeyTx::Mixed { .. } => verify_mixed_stateless(tx, verify_ranges),
+        VeyTx::RingShielded { .. } => verify_ring_shielded_stateless(tx, verify_ranges),
+        VeyTx::Slash { .. } => Ok(()),
+        VeyTx::Transparent { .. } => verify_transparent_stateless(tx),
+        VeyTx::Unshield { .. } => verify_unshield_stateless(tx, verify_ranges),
+        VeyTx::Shield { .. } => verify_shield_stateless(tx, verify_ranges),
+    }
+}
+
+fn verify_shielded_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    let VeyTx::Shielded {
+        anchor_root,
+        inputs,
+        outputs,
+        fee_motes,
+        excess_proof,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidBalanceProof);
+    };
+    if inputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidBalanceProof)?;
+    verify_io_and_balance_stateless(
+        StatelessIoCheck {
+            anchor_root: *anchor_root,
+            transparent_in_motes: 0,
+            transparent_out_motes: 0,
+            inputs,
+            outputs,
+            fee_motes: *fee_motes,
+            binding: &binding,
+            excess_proof,
+        },
+        verify_ranges,
+    )
+}
+
+fn verify_mixed_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    let VeyTx::Mixed {
+        anchor_root,
+        transparent_in_motes,
+        transparent_out_motes,
+        shielded_inputs,
+        shielded_outputs,
+        fee_motes,
+        excess_proof,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidBalanceProof);
+    };
+    if *transparent_in_motes > 0 && *transparent_out_motes > 0 {
+        return Err(LedgerError::MixedPassthroughForbidden);
+    }
+    if shielded_inputs.len() > MAX_TX_INPUTS || shielded_outputs.len() > MAX_TX_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    if *transparent_in_motes == 0
+        && *transparent_out_motes == 0
+        && shielded_inputs.is_empty()
+        && shielded_outputs.is_empty()
+        && *fee_motes == 0
+    {
+        return Err(LedgerError::EmptyInputs);
+    }
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidBalanceProof)?;
+    verify_io_and_balance_stateless(
+        StatelessIoCheck {
+            anchor_root: *anchor_root,
+            transparent_in_motes: *transparent_in_motes,
+            transparent_out_motes: *transparent_out_motes,
+            inputs: shielded_inputs,
+            outputs: shielded_outputs,
+            fee_motes: *fee_motes,
+            binding: &binding,
+            excess_proof,
+        },
+        verify_ranges,
+    )
+}
+
+fn verify_ring_shielded_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    let VeyTx::RingShielded {
+        inputs,
+        outputs,
+        fee_motes,
+        excess_proof,
+        ..
+    } = tx
+    else {
+        return Err(LedgerError::InvalidBalanceProof);
+    };
+    if inputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidBalanceProof)?;
+    let mut seen_nf = HashSet::with_capacity(inputs.len());
+    for sp in inputs {
+        if !seen_nf.insert(sp.nullifier) {
+            return Err(LedgerError::DuplicateNullifier);
+        }
+        validate_ring_spend_shape(sp)?;
+    }
+    check_outputs_integrity_and_ranges(outputs, verify_ranges)?;
+    let in_commits: Vec<ValueCommitment> = inputs.iter().map(|i| i.pseudo_commit).collect();
+    let out_commits: Vec<ValueCommitment> = outputs.iter().map(|o| o.value_commit).collect();
+    if !verify_mixed_pedersen_balance(
+        0,
+        0,
+        &in_commits,
+        &out_commits,
+        *fee_motes,
+        &binding,
+        excess_proof,
+    ) {
+        return Err(LedgerError::InvalidBalanceProof);
+    }
+    Ok(())
+}
+
+fn verify_transparent_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::Transparent {
+        from_pubkey,
+        outputs,
+        fee_motes,
+        sig_r,
+        sig_s,
+        ..
+    } = tx
+    else {
+        return Err(LedgerError::InvalidTransparentSignature);
+    };
+    if outputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if outputs.len() > MAX_TX_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    if !is_valid_non_identity_point(from_pubkey) {
+        return Err(LedgerError::InvalidTransparentAddress);
+    }
+    let total_out = sum_transparent_outputs(outputs)?;
+    let _ = total_out
+        .checked_add(*fee_motes)
+        .ok_or(LedgerError::ArithmeticOverflow)?;
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidTransparentSignature)?;
+    if !verify_transparent_sig(
+        from_pubkey,
+        TRANSPARENT_TX_SIG_DOMAIN,
+        &binding,
+        sig_r,
+        sig_s,
+    ) {
+        return Err(LedgerError::InvalidTransparentSignature);
+    }
+    Ok(())
+}
+
+fn verify_unshield_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    let VeyTx::Unshield {
+        anchor_root,
+        inputs,
+        shielded_change,
+        transparent_outputs,
+        fee_motes,
+        excess_proof,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidBalanceProof);
+    };
+    if inputs.is_empty() || transparent_outputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if inputs.len() > MAX_TX_INPUTS
+        || shielded_change.len() > MAX_TX_OUTPUTS
+        || transparent_outputs.len() > MAX_TX_OUTPUTS
+    {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    let total_t_out = sum_transparent_outputs(transparent_outputs)?;
+    let _ = total_t_out
+        .checked_add(*fee_motes)
+        .ok_or(LedgerError::ArithmeticOverflow)?;
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidBalanceProof)?;
+    verify_io_and_balance_stateless(
+        StatelessIoCheck {
+            anchor_root: *anchor_root,
+            transparent_in_motes: 0,
+            transparent_out_motes: total_t_out,
+            inputs,
+            outputs: shielded_change,
+            fee_motes: *fee_motes,
+            binding: &binding,
+            excess_proof,
+        },
+        verify_ranges,
+    )
+}
+
+fn verify_shield_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    let VeyTx::Shield {
+        anchor_root,
+        from_pubkey,
+        transparent_in_motes,
+        outputs,
+        fee_motes,
+        excess_proof,
+        sig_r,
+        sig_s,
+        ..
+    } = tx
+    else {
+        return Err(LedgerError::InvalidTransparentSignature);
+    };
+    if outputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if outputs.len() > MAX_TX_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    if !is_valid_non_identity_point(from_pubkey) {
+        return Err(LedgerError::InvalidTransparentAddress);
+    }
+    if *transparent_in_motes <= *fee_motes {
+        return Err(LedgerError::ZeroAmount);
+    }
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidTransparentSignature)?;
+    if !verify_transparent_sig(from_pubkey, SHIELD_TX_SIG_DOMAIN, &binding, sig_r, sig_s) {
+        return Err(LedgerError::InvalidTransparentSignature);
+    }
+    verify_io_and_balance_stateless(
+        StatelessIoCheck {
+            anchor_root: *anchor_root,
+            transparent_in_motes: *transparent_in_motes,
+            transparent_out_motes: 0,
+            inputs: &[],
+            outputs,
+            fee_motes: *fee_motes,
+            binding: &binding,
+            excess_proof,
+        },
+        verify_ranges,
+    )
+}

@@ -1,0 +1,639 @@
+use serde::{Deserialize, Serialize};
+use veylith_crypto::{
+    hash32, is_valid_non_identity_point, AssetId, DomainHasher, EncryptedMemo, ExcessSchnorrProof,
+    MerkleProof, OneTimeOutput, RangeProof64, RingSpendProof, RoundTrapdoorSig, SpendAuthProof,
+    ValueCommitment, MEMO_PLAINTEXT_LEN,
+};
+
+use crate::{codec, LedgerError};
+
+/// Shielded MASP output stored in the global accumulator.
+///
+/// Enforces asset-bound `RangeProof64` commitments and homomorphic multi-asset balance conservation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedOutput {
+    pub asset_id: AssetId,
+    pub stealth: OneTimeOutput,
+    pub value_commit: ValueCommitment,
+    pub range_proof: RangeProof64,
+    pub memo: EncryptedMemo,
+    pub commitment_hash: [u8; 32],
+}
+
+impl ShieldedOutput {
+    /// Computes the canonical BLAKE3 note commitment from a precomputed memo digest.
+    pub fn compute_commitment_from_digest(
+        asset_id: AssetId,
+        stealth: &OneTimeOutput,
+        value_commit: &ValueCommitment,
+        memo_digest: &[u8; 32],
+    ) -> [u8; 32] {
+        hash32(
+            b"veylith.note.commit.v3",
+            &[
+                &asset_id.0,
+                &stealth.tx_pubkey,
+                &stealth.output_pubkey,
+                &stealth.output_index.to_le_bytes(),
+                &value_commit.0,
+                memo_digest,
+            ],
+        )
+    }
+
+    /// Computes the canonical BLAKE3 commitment leaf hash binding asset, stealth keys, value, and memo.
+    pub fn compute_commitment(
+        asset_id: AssetId,
+        stealth: &OneTimeOutput,
+        value_commit: &ValueCommitment,
+        memo: &EncryptedMemo,
+    ) -> [u8; 32] {
+        Self::compute_commitment_from_digest(asset_id, stealth, value_commit, &memo.digest())
+    }
+
+    /// Constructs a MASP shielded output for `asset_id` with its canonical commitment hash.
+    pub fn new_asset(
+        asset_id: AssetId,
+        stealth: OneTimeOutput,
+        value_commit: ValueCommitment,
+        range_proof: RangeProof64,
+        memo: EncryptedMemo,
+    ) -> Self {
+        let commitment_hash = Self::compute_commitment(asset_id, &stealth, &value_commit, &memo);
+        Self {
+            asset_id,
+            stealth,
+            value_commit,
+            range_proof,
+            memo,
+            commitment_hash,
+        }
+    }
+
+    /// Constructs a native VYLT shielded output with its canonical commitment hash.
+    pub fn new(
+        stealth: OneTimeOutput,
+        value_commit: ValueCommitment,
+        range_proof: RangeProof64,
+        memo: EncryptedMemo,
+    ) -> Self {
+        Self::new_asset(
+            AssetId::NATIVE_VYLT,
+            stealth,
+            value_commit,
+            range_proof,
+            memo,
+        )
+    }
+
+    /// Verifies encrypted memo length, non-identity stealth keys, and commitment hash integrity without range verification.
+    pub fn verify_integrity_without_range(&self) -> Result<(), LedgerError> {
+        if self.memo.ciphertext.len() != MEMO_PLAINTEXT_LEN {
+            return Err(LedgerError::InvalidMemo);
+        }
+        if !is_valid_non_identity_point(&self.stealth.tx_pubkey)
+            || !is_valid_non_identity_point(&self.stealth.output_pubkey)
+        {
+            return Err(LedgerError::InvalidStealthKeys);
+        }
+        if self.commitment_hash
+            != Self::compute_commitment(
+                self.asset_id,
+                &self.stealth,
+                &self.value_commit,
+                &self.memo,
+            )
+        {
+            return Err(LedgerError::InvalidNoteCommitment);
+        }
+        Ok(())
+    }
+
+    /// Verifies encrypted memo length, non-identity stealth keys, commitment hash integrity, and asset-bound 64-bit range proof.
+    pub fn verify_integrity(&self) -> Result<(), LedgerError> {
+        self.verify_integrity_without_range()?;
+        if !self
+            .range_proof
+            .verify_asset(self.asset_id, &self.value_commit)
+        {
+            return Err(LedgerError::InvalidRangeProof);
+        }
+        Ok(())
+    }
+
+    /// Encodes this shielded output into canonical compact binary bytes.
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut w = codec::BinWriter::with_capacity(1_200);
+        codec::write_output(&mut w, self);
+        w.into_vec()
+    }
+
+    /// Decodes a canonical compact binary `ShieldedOutput`.
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, LedgerError> {
+        let mut r = codec::BinReader::new(bytes);
+        let out = codec::read_output(&mut r)?;
+        r.finish()?;
+        Ok(out)
+    }
+}
+
+/// Authorized spend over an existing shielded MASP output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedSpend {
+    pub asset_id: AssetId,
+    pub stealth: OneTimeOutput,
+    pub value_commit: ValueCommitment,
+    pub memo_digest: [u8; 32],
+    pub nullifier: [u8; 32],
+    pub membership_proof: MerkleProof,
+    pub spend_auth: SpendAuthProof,
+}
+
+impl ShieldedSpend {
+    /// Recomputes the exact note commitment hash bound to this spend's asset, stealth key, value, and memo.
+    pub fn commitment_hash(&self) -> [u8; 32] {
+        ShieldedOutput::compute_commitment_from_digest(
+            self.asset_id,
+            &self.stealth,
+            &self.value_commit,
+            &self.memo_digest,
+        )
+    }
+}
+
+/// On-chain output recorded along with its zero-based accumulator leaf index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedOutput {
+    pub leaf_index: usize,
+    pub output: ShieldedOutput,
+}
+
+/// Confidential validator stake entry locked under VeilStake for an epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfidentialStake {
+    pub epoch: u64,
+    pub epoch_rounds: u64,
+    pub burn_commitment: [u8; 32],
+    pub epoch_slope_root: [u8; 32],
+    pub staked_motes: u64,
+    pub slashed: bool,
+}
+
+/// Hidden-leaf-index MASP spend using a logarithmic 1-of-`2^m` Triptych ring proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingSpend {
+    pub ring_indices: Vec<u64>,
+    pub nullifier: [u8; 32],
+    pub pseudo_commit: ValueCommitment,
+    pub proof: RingSpendProof,
+}
+
+/// Computes the canonical transaction binding digest signed by `SpendAuthProof` and `ExcessSchnorrProof`.
+pub fn compute_tx_binding(
+    kind_tag: u8,
+    anchor_root: [u8; 32],
+    transparent_in_motes: u64,
+    transparent_out_motes: u64,
+    fee_motes: u64,
+    spend_pairs: &[([u8; 32], [u8; 32])],
+    output_commitments: &[[u8; 32]],
+) -> [u8; 32] {
+    let part_count = 7usize
+        .saturating_add(spend_pairs.len().saturating_mul(2))
+        .saturating_add(output_commitments.len());
+    let mut hasher = DomainHasher::new(b"veylith.tx.binding.v1", part_count);
+    let kind_arr = [kind_tag];
+    hasher.update_part(&kind_arr);
+    hasher.update_part(&anchor_root);
+    hasher.update_part(&transparent_in_motes.to_le_bytes());
+    hasher.update_part(&transparent_out_motes.to_le_bytes());
+    hasher.update_part(&fee_motes.to_le_bytes());
+    hasher.update_part(&(spend_pairs.len() as u64).to_le_bytes());
+    for (cm, nf) in spend_pairs {
+        hasher.update_part(cm);
+        hasher.update_part(nf);
+    }
+    hasher.update_part(&(output_commitments.len() as u64).to_le_bytes());
+    for cm in output_commitments {
+        hasher.update_part(cm);
+    }
+    hasher.finalize32()
+}
+
+/// Computes the canonical transaction binding digest for a hidden-index `VeyTx::RingShielded`
+/// from raw `(ring_indices, nullifier, pseudo_commit)` tuples prior to proof generation.
+pub fn compute_ring_inputs_binding(
+    anchor_root: [u8; 32],
+    fee_motes: u64,
+    inputs: &[(&[u64], [u8; 32], ValueCommitment)],
+    output_commitments: &[[u8; 32]],
+) -> [u8; 32] {
+    let mut part_count = 5usize.saturating_add(output_commitments.len());
+    for (ring_indices, _, _) in inputs {
+        part_count = part_count
+            .saturating_add(3)
+            .saturating_add(ring_indices.len());
+    }
+    let mut hasher = DomainHasher::new(b"veylith.tx.ring_binding.v1", part_count);
+    hasher.update_part(&[3u8]);
+    hasher.update_part(&anchor_root);
+    hasher.update_part(&fee_motes.to_le_bytes());
+    hasher.update_part(&(inputs.len() as u64).to_le_bytes());
+    for (ring_indices, nullifier, pseudo_commit) in inputs {
+        hasher.update_part(&(ring_indices.len() as u64).to_le_bytes());
+        for idx in *ring_indices {
+            hasher.update_part(&idx.to_le_bytes());
+        }
+        hasher.update_part(nullifier);
+        hasher.update_part(&pseudo_commit.0);
+    }
+    hasher.update_part(&(output_commitments.len() as u64).to_le_bytes());
+    for cm in output_commitments {
+        hasher.update_part(cm);
+    }
+    hasher.finalize32()
+}
+
+/// Computes the canonical transaction binding digest for a hidden-index `VeyTx::RingShielded`.
+pub fn compute_ring_tx_binding(
+    anchor_root: [u8; 32],
+    fee_motes: u64,
+    inputs: &[RingSpend],
+    output_commitments: &[[u8; 32]],
+) -> [u8; 32] {
+    let refs: Vec<(&[u64], [u8; 32], ValueCommitment)> = inputs
+        .iter()
+        .map(|sp| (sp.ring_indices.as_slice(), sp.nullifier, sp.pseudo_commit))
+        .collect();
+    compute_ring_inputs_binding(anchor_root, fee_motes, &refs, output_commitments)
+}
+
+/// Per-address transparent / exchange account state (`vylt_t...`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentAccount {
+    pub balance_motes: u64,
+    pub nonce: u64,
+}
+
+/// Public output targeting a `vylt_t...` transparent / exchange address with optional omnibus deposit tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentOutput {
+    pub to_pubkey: [u8; 32],
+    pub amount_motes: u64,
+    #[serde(default)]
+    pub memo_tag: Option<u64>,
+}
+
+/// Domain separator for Schnorr signatures authorizing `VeyTx::Transparent` transfers.
+pub const TRANSPARENT_TX_SIG_DOMAIN: &[u8] = b"veylith.sig.transparent.v1";
+/// Domain separator for Schnorr signatures authorizing `VeyTx::Shield` deposits.
+pub const SHIELD_TX_SIG_DOMAIN: &[u8] = b"veylith.sig.shield.v1";
+
+fn feed_transparent_outputs(hasher: &mut DomainHasher, outputs: &[TransparentOutput]) {
+    hasher.update_part(&(outputs.len() as u64).to_le_bytes());
+    for out in outputs {
+        hasher.update_part(&out.to_pubkey);
+        hasher.update_part(&out.amount_motes.to_le_bytes());
+        match out.memo_tag {
+            Some(tag) => {
+                hasher.update_part(&[1u8]);
+                hasher.update_part(&tag.to_le_bytes());
+            }
+            None => {
+                hasher.update_part(&[0u8]);
+                hasher.update_part(&0u64.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Computes the canonical binding digest signed by `VeyTx::Transparent` senders.
+pub fn compute_transparent_tx_binding(
+    from_pubkey: &[u8; 32],
+    nonce: u64,
+    outputs: &[TransparentOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 4usize.saturating_add(outputs.len().saturating_mul(4));
+    let mut hasher = DomainHasher::new(b"veylith.tx.transparent.v1", part_count);
+    hasher.update_part(from_pubkey);
+    hasher.update_part(&nonce.to_le_bytes());
+    hasher.update_part(&fee_motes.to_le_bytes());
+    feed_transparent_outputs(&mut hasher, outputs);
+    hasher.finalize32()
+}
+
+/// Computes the canonical binding digest for `VeyTx::Unshield` (`z -> t`) spends and excess proofs.
+pub fn compute_unshield_tx_binding(
+    anchor_root: [u8; 32],
+    spend_pairs: &[([u8; 32], [u8; 32])],
+    shielded_out_cms: &[[u8; 32]],
+    transparent_outputs: &[TransparentOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 6usize
+        .saturating_add(spend_pairs.len().saturating_mul(2))
+        .saturating_add(shielded_out_cms.len())
+        .saturating_add(transparent_outputs.len().saturating_mul(4));
+    let mut hasher = DomainHasher::new(b"veylith.tx.unshield.v1", part_count);
+    hasher.update_part(&[5u8]);
+    hasher.update_part(&anchor_root);
+    hasher.update_part(&fee_motes.to_le_bytes());
+    hasher.update_part(&(spend_pairs.len() as u64).to_le_bytes());
+    for (cm, nf) in spend_pairs {
+        hasher.update_part(cm);
+        hasher.update_part(nf);
+    }
+    hasher.update_part(&(shielded_out_cms.len() as u64).to_le_bytes());
+    for cm in shielded_out_cms {
+        hasher.update_part(cm);
+    }
+    feed_transparent_outputs(&mut hasher, transparent_outputs);
+    hasher.finalize32()
+}
+
+/// Computes the canonical binding digest for `VeyTx::Shield` (`t -> z`) deposits.
+pub fn compute_shield_tx_binding(
+    anchor_root: [u8; 32],
+    from_pubkey: &[u8; 32],
+    nonce: u64,
+    transparent_in_motes: u64,
+    shielded_out_cms: &[[u8; 32]],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 7usize.saturating_add(shielded_out_cms.len());
+    let mut hasher = DomainHasher::new(b"veylith.tx.shield.v1", part_count);
+    hasher.update_part(&[6u8]);
+    hasher.update_part(&anchor_root);
+    hasher.update_part(from_pubkey);
+    hasher.update_part(&nonce.to_le_bytes());
+    hasher.update_part(&transparent_in_motes.to_le_bytes());
+    hasher.update_part(&fee_motes.to_le_bytes());
+    hasher.update_part(&(shielded_out_cms.len() as u64).to_le_bytes());
+    for cm in shielded_out_cms {
+        hasher.update_part(cm);
+    }
+    hasher.finalize32()
+}
+
+/// Canonical VeyTx variants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VeyTx {
+    /// Fully private MASP transfer (supports atomic multi-asset swaps).
+    Shielded {
+        anchor_root: [u8; 32],
+        inputs: Vec<ShieldedSpend>,
+        outputs: Vec<ShieldedOutput>,
+        fee_motes: u64,
+        excess_proof: ExcessSchnorrProof,
+    },
+    /// Atomic mixed transaction (e.g., transparent OpsGasFloat -> shielded or unshielded exit).
+    Mixed {
+        anchor_root: [u8; 32],
+        transparent_in_motes: u64,
+        transparent_out_motes: u64,
+        shielded_inputs: Vec<ShieldedSpend>,
+        shielded_outputs: Vec<ShieldedOutput>,
+        fee_motes: u64,
+        excess_proof: ExcessSchnorrProof,
+    },
+    /// Hidden-leaf-index 1-of-`2^m` Triptych ring MASP transfer hiding spent note identity & asset.
+    RingShielded {
+        anchor_root: [u8; 32],
+        inputs: Vec<RingSpend>,
+        outputs: Vec<ShieldedOutput>,
+        fee_motes: u64,
+        excess_proof: ExcessSchnorrProof,
+    },
+    /// Accountable blind-slashing tx recovering `nf_burn_secret` from equivocation.
+    Slash {
+        burn_commitment: [u8; 32],
+        digest_a: [u8; 32],
+        sig_a: Box<RoundTrapdoorSig>,
+        digest_b: [u8; 32],
+        sig_b: Box<RoundTrapdoorSig>,
+    },
+    /// Public / exchange account transfer (`t -> t`, `vylt_t...`) with replay nonce and optional deposit tag.
+    Transparent {
+        from_pubkey: [u8; 32],
+        nonce: u64,
+        outputs: Vec<TransparentOutput>,
+        fee_motes: u64,
+        sig_r: [u8; 32],
+        sig_s: [u8; 32],
+    },
+    /// Withdrawal from shielded MASP notes directly to public / exchange `vylt_t...` accounts (`z -> t`).
+    Unshield {
+        anchor_root: [u8; 32],
+        inputs: Vec<ShieldedSpend>,
+        shielded_change: Vec<ShieldedOutput>,
+        transparent_outputs: Vec<TransparentOutput>,
+        fee_motes: u64,
+        excess_proof: ExcessSchnorrProof,
+    },
+    /// Deposit from a signed `vylt_t...` transparent account into randomized-blinding shielded notes (`t -> z`).
+    Shield {
+        anchor_root: [u8; 32],
+        from_pubkey: [u8; 32],
+        nonce: u64,
+        transparent_in_motes: u64,
+        outputs: Vec<ShieldedOutput>,
+        fee_motes: u64,
+        excess_proof: ExcessSchnorrProof,
+        sig_r: [u8; 32],
+        sig_s: [u8; 32],
+    },
+}
+
+impl VeyTx {
+    /// Returns the canonical transaction binding digest for shielded/mixed/transparent transactions.
+    pub fn binding_digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Shielded {
+                anchor_root,
+                inputs,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                let spend_pairs: Vec<([u8; 32], [u8; 32])> = inputs
+                    .iter()
+                    .map(|sp| (sp.commitment_hash(), sp.nullifier))
+                    .collect();
+                let out_cms: Vec<[u8; 32]> = outputs.iter().map(|o| o.commitment_hash).collect();
+                Some(compute_tx_binding(
+                    0,
+                    *anchor_root,
+                    0,
+                    0,
+                    *fee_motes,
+                    &spend_pairs,
+                    &out_cms,
+                ))
+            }
+            Self::Mixed {
+                anchor_root,
+                transparent_in_motes,
+                transparent_out_motes,
+                shielded_inputs,
+                shielded_outputs,
+                fee_motes,
+                ..
+            } => {
+                let spend_pairs: Vec<([u8; 32], [u8; 32])> = shielded_inputs
+                    .iter()
+                    .map(|sp| (sp.commitment_hash(), sp.nullifier))
+                    .collect();
+                let out_cms: Vec<[u8; 32]> =
+                    shielded_outputs.iter().map(|o| o.commitment_hash).collect();
+                Some(compute_tx_binding(
+                    1,
+                    *anchor_root,
+                    *transparent_in_motes,
+                    *transparent_out_motes,
+                    *fee_motes,
+                    &spend_pairs,
+                    &out_cms,
+                ))
+            }
+            Self::RingShielded {
+                anchor_root,
+                inputs,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                let out_cms: Vec<[u8; 32]> = outputs.iter().map(|o| o.commitment_hash).collect();
+                Some(compute_ring_tx_binding(
+                    *anchor_root,
+                    *fee_motes,
+                    inputs,
+                    &out_cms,
+                ))
+            }
+            Self::Slash { .. } => None,
+            Self::Transparent {
+                from_pubkey,
+                nonce,
+                outputs,
+                fee_motes,
+                ..
+            } => Some(compute_transparent_tx_binding(
+                from_pubkey,
+                *nonce,
+                outputs,
+                *fee_motes,
+            )),
+            Self::Unshield {
+                anchor_root,
+                inputs,
+                shielded_change,
+                transparent_outputs,
+                fee_motes,
+                ..
+            } => {
+                let spend_pairs: Vec<([u8; 32], [u8; 32])> = inputs
+                    .iter()
+                    .map(|sp| (sp.commitment_hash(), sp.nullifier))
+                    .collect();
+                let out_cms: Vec<[u8; 32]> =
+                    shielded_change.iter().map(|o| o.commitment_hash).collect();
+                Some(compute_unshield_tx_binding(
+                    *anchor_root,
+                    &spend_pairs,
+                    &out_cms,
+                    transparent_outputs,
+                    *fee_motes,
+                ))
+            }
+            Self::Shield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                transparent_in_motes,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                let out_cms: Vec<[u8; 32]> = outputs.iter().map(|o| o.commitment_hash).collect();
+                Some(compute_shield_tx_binding(
+                    *anchor_root,
+                    from_pubkey,
+                    *nonce,
+                    *transparent_in_motes,
+                    &out_cms,
+                    *fee_motes,
+                ))
+            }
+        }
+    }
+
+    /// Encodes `self` into the canonical compact binary wire format.
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut w = codec::BinWriter::with_capacity(256);
+        codec::write_tx(&mut w, self);
+        w.into_vec()
+    }
+
+    /// Decodes a canonical compact binary `VeyTx`, rejecting oversized counts or trailing bytes.
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, LedgerError> {
+        let mut r = codec::BinReader::new(bytes);
+        let tx = codec::read_tx(&mut r)?;
+        r.finish()?;
+        Ok(tx)
+    }
+
+    /// Encodes a bounded slice of transactions (`[u32::be count][u32::be len || tx_bytes]*`).
+    pub fn encode_batch_binary(txs: &[Self]) -> Result<Vec<u8>, LedgerError> {
+        let count = u32::try_from(txs.len()).map_err(|_| LedgerError::TxBatchTooLarge)?;
+        let mut out = Vec::with_capacity(4 + txs.len().saturating_mul(512));
+        out.extend_from_slice(&count.to_be_bytes());
+        for tx in txs {
+            let encoded = tx.encode_binary();
+            let len = u32::try_from(encoded.len()).map_err(|_| LedgerError::TxBatchTooLarge)?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&encoded);
+        }
+        Ok(out)
+    }
+
+    /// Decodes a binary batch of up to `max_txs` transactions.
+    pub fn decode_batch_binary(bytes: &[u8], max_txs: usize) -> Result<Vec<Self>, LedgerError> {
+        let mut pos = 0usize;
+        if bytes.len() < 4 {
+            return Err(LedgerError::CorruptSnapshot(
+                "truncated binary tx batch header",
+            ));
+        }
+        let count = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        pos += 4;
+        if count > max_txs {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 4 > bytes.len() {
+                return Err(LedgerError::CorruptSnapshot(
+                    "truncated binary tx length prefix",
+                ));
+            }
+            let len =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            pos += 4;
+            if len == 0 || pos + len > bytes.len() {
+                return Err(LedgerError::CorruptSnapshot(
+                    "invalid binary tx payload slice",
+                ));
+            }
+            out.push(Self::decode_binary(&bytes[pos..pos + len])?);
+            pos += len;
+        }
+        if pos != bytes.len() {
+            return Err(LedgerError::CorruptSnapshot(
+                "trailing bytes in binary tx batch",
+            ));
+        }
+        Ok(out)
+    }
+}

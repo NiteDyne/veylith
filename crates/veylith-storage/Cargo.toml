@@ -1,0 +1,15 @@
+[package]
+name = "veylith-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+veylith-crypto.workspace = true
+veylith-ledger.workspace = true
+
+[lints]
+workspace = true
