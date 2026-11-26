@@ -1,0 +1,550 @@
+//! Terminal wallet CLI for Veylith connecting to a `veylith-node`.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use rand_core::OsRng;
+use veylith_crypto::{encode_hex, AssetId, PaymentDisclosureProof};
+use veylith_node::DEFAULT_FEE_MOTES;
+use veylith_wallet::{
+    build_local_accumulator, build_shield_from_public_tx, build_shielded_send_tx,
+    build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
+    scan_notes, shield_to_address_motes, verify_disclosure_via_node, RpcClient, WalletStore,
+};
+use zeroize::Zeroizing;
+
+const MAX_PROOF_FILE_BYTES: u64 = 1024 * 1024;
+
+fn print_usage() {
+    println!(
+        "Veylith Wallet CLI\n\
+         \n\
+         USAGE:\n\
+         \tcargo run -p veylith-wallet -- [GLOBAL OPTIONS] <COMMAND> [ARGS]\n\
+         \n\
+         GLOBAL OPTIONS:\n\
+         \t--node <url|host:port> Node RPC URL (http://, https://, ws://, wss://; default: 127.0.0.1:8787)\n\
+         \t--socks5 <host:port>   Optional RFC 1928 SOCKS5/Tor proxy (e.g. 127.0.0.1:9050; or VEYLITH_SOCKS5_PROXY)\n\
+         \t--front-domain <host>  Optional CDN/fronting dial target (or VEYLITH_FRONT_DOMAIN)\n\
+         \t--tls-ca <path>        Optional custom PEM CA bundle for self-signed HTTPS/WSS nodes (or VEYLITH_TLS_CA)\n\
+         \t--file <path>          Wallet JSON file (default: veylith-wallet.json)\n\
+         \t--password-stdin       Read keystore passphrase safely from stdin (first line)\n\
+         \t--password <pass>      Keystore passphrase (insecure in ps/history; prefer --password-stdin or VEYLITH_WALLET_PASSWORD)\n\
+         \t-h, --help             Print this help message\n\
+         \n\
+         COMMANDS:\n\
+         \tkeygen --name <label>\n\
+         \taddress --name <label>\n\
+         \tpublic-address --name <label>\n\
+         \tpublic-balance (--name <label> | --address <vylt_t...>)\n\
+         \tfaucet --to <label|addr> [--amount <vylt>]\n\
+         \tshield --to <label|addr> --amount <vylt> [--memo <text>]\n\
+         \tshield-public --from <label> [--to <label|addr>] --amount <vylt> [--memo <text>]\n\
+         \tunshield --from <label> --to <label|vylt_t...> --amount <vylt> [--memo-tag <u64>]\n\
+         \tsend-public --from <label> --to <label|vylt_t...> --amount <vylt> [--memo-tag <u64>]\n\
+         \tbalance --name <label>\n\
+         \tsend --from <label> --to <label|addr> --amount <vylt> [--memo <text>]\n\
+         \tdisclose --name <label> --leaf <index> --auditor <text> [--out <file>]\n\
+         \tverify-disclosure --leaf <index> --auditor <text> --proof <file>"
+    );
+}
+
+fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    if let Some(pos) = args.iter().position(|a| a == flag) {
+        args.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn read_password_from_stdin() -> Result<Zeroizing<String>, String> {
+    let stdin = io::stdin();
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading passphrase from stdin: {e}"))?;
+    let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+    if trimmed.is_empty() {
+        return Err(String::from("passphrase read from stdin cannot be empty"));
+    }
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn write_restricted_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed creating proof file '{path}': {e}"))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("failed writing proof to '{path}': {e}"))
+}
+
+fn take_flag_value(args: &mut Vec<String>, flag: &str) -> Result<String, String> {
+    let pos = args
+        .iter()
+        .position(|a| a == flag)
+        .ok_or_else(|| format!("missing required flag {flag}"))?;
+    if pos + 1 >= args.len() {
+        return Err(format!("{flag} requires a value"));
+    }
+    let val = args.remove(pos + 1);
+    args.remove(pos);
+    Ok(val)
+}
+
+fn take_opt_flag(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, String> {
+    let Some(pos) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    if pos + 1 >= args.len() {
+        return Err(format!("{flag} requires a value"));
+    }
+    let val = args.remove(pos + 1);
+    args.remove(pos);
+    Ok(Some(val))
+}
+
+fn load_store_with_password(path: &Path, password: Option<&str>) -> Result<WalletStore, String> {
+    if WalletStore::is_encrypted_file(path) {
+        let pass = password.ok_or_else(|| {
+            String::from(
+                "wallet file is encrypted; pass --password <pass> or set VEYLITH_WALLET_PASSWORD",
+            )
+        })?;
+        return WalletStore::load_encrypted(path, pass);
+    }
+    if path.exists() {
+        return WalletStore::load(path);
+    }
+    Ok(WalletStore::default())
+}
+
+fn save_store_with_password(
+    store: &WalletStore,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<(), String> {
+    match password {
+        Some(pass) => store.save_encrypted(&mut OsRng, path, pass),
+        None => store.save(path),
+    }
+}
+
+fn run_cli() -> Result<(), String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Ok(());
+    }
+
+    let node_addr =
+        take_opt_flag(&mut args, "--node")?.unwrap_or_else(|| String::from("127.0.0.1:8787"));
+    let cli_socks5 = take_opt_flag(&mut args, "--socks5")?;
+    let env_socks5 = std::env::var("VEYLITH_SOCKS5_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let socks5_proxy = cli_socks5.or(env_socks5);
+    let cli_front = take_opt_flag(&mut args, "--front-domain")?;
+    let env_front = std::env::var("VEYLITH_FRONT_DOMAIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let front_domain = cli_front.or(env_front);
+    let cli_tls_ca = take_opt_flag(&mut args, "--tls-ca")?;
+    let env_tls_ca = std::env::var("VEYLITH_TLS_CA")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let tls_ca = cli_tls_ca.or(env_tls_ca);
+    let wallet_path = PathBuf::from(
+        take_opt_flag(&mut args, "--file")?.unwrap_or_else(|| String::from("veylith-wallet.json")),
+    );
+    let pass_stdin = take_bool_flag(&mut args, "--password-stdin");
+    let cli_pass = take_opt_flag(&mut args, "--password")?.map(Zeroizing::new);
+    if pass_stdin && cli_pass.is_some() {
+        return Err(String::from(
+            "use either --password-stdin or --password, not both",
+        ));
+    }
+    if cli_pass.is_some() {
+        eprintln!(
+            "warning: --password exposes your passphrase in process arguments; prefer --password-stdin or VEYLITH_WALLET_PASSWORD"
+        );
+    }
+    let env_pass = std::env::var("VEYLITH_WALLET_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(Zeroizing::new);
+    let password = if pass_stdin {
+        Some(read_password_from_stdin()?)
+    } else {
+        cli_pass.or(env_pass)
+    };
+
+    if args.is_empty() {
+        return Err(String::from("missing subcommand"));
+    }
+    let cmd = args.remove(0);
+
+    let mut store =
+        load_store_with_password(&wallet_path, password.as_deref().map(|s| s.as_str()))?;
+    let mut client = RpcClient::with_socks5_proxy(node_addr, socks5_proxy);
+    client.set_front_domain(front_domain);
+    if let Some(ca_path) = tls_ca {
+        client.set_custom_ca_file(Some(Path::new(&ca_path)))?;
+    }
+    if !client.is_loopback()
+        && !client.is_transport_encrypted()
+        && !matches!(cmd.as_str(), "keygen" | "address" | "public-address")
+    {
+        eprintln!(
+            "warning: connecting over unencrypted HTTP without https://, wss://, or a SOCKS5/Tor proxy to a non-loopback node"
+        );
+    }
+
+    match cmd.as_str() {
+        "keygen" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let addr = {
+                let entry = store.create_wallet(&mut OsRng, &name)?;
+                entry.formatted_address()
+            };
+            save_store_with_password(
+                &store,
+                &wallet_path,
+                password.as_deref().map(|s| s.as_str()),
+            )?;
+            println!("Created wallet '{name}' in {}", wallet_path.display());
+            println!("Stealth address: {addr}");
+        }
+        "address" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let entry = store.get_entry(&name)?;
+            println!("{}", entry.formatted_address());
+        }
+        "public-address" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let addr = store.get_entry(&name)?.public_address()?;
+            println!("{addr}");
+        }
+        "public-balance" => {
+            let addr = match take_opt_flag(&mut args, "--address")? {
+                Some(raw) => raw,
+                None => {
+                    let name = take_flag_value(&mut args, "--name")?;
+                    store.get_entry(&name)?.public_address()?
+                }
+            };
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let acct = client.fetch_transparent_account(&addr)?;
+            println!(
+                "Public address {} | balance: {} | nonce: {}",
+                acct.address,
+                format_vylt(acct.balance_motes),
+                acct.nonce
+            );
+            for tx in acct.recent_txs {
+                println!(
+                    "  round #{:<4} | {:<15} | {:<20} | tag={:?} | tx={}",
+                    tx.committed_round,
+                    tx.kind,
+                    format_vylt(tx.amount_motes),
+                    tx.memo_tag,
+                    &tx.digest[..12.min(tx.digest.len())]
+                );
+            }
+        }
+        "unshield" => {
+            let from = take_flag_value(&mut args, "--from")?;
+            let to = take_flag_value(&mut args, "--to")?;
+            let amount_raw = take_flag_value(&mut args, "--amount")?;
+            let amount_motes = parse_vylt_motes(&amount_raw)?;
+            let memo_tag = match take_opt_flag(&mut args, "--memo-tag")? {
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --memo-tag '{raw}': expected u64"))?,
+                ),
+                None => None,
+            };
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let sender = store.get_keypair(&from)?;
+            let to_pk = store.resolve_transparent_pubkey(&to)?;
+            let tx = build_unshield_tx(
+                &mut OsRng,
+                &client,
+                &sender,
+                to_pk,
+                amount_motes,
+                memo_tag,
+                DEFAULT_FEE_MOTES,
+            )?;
+            let resp = client.submit_tx(&tx)?;
+            println!(
+                "Unshielded {} from '{from}' -> finalized at epoch {} round {} (tx {})",
+                format_vylt(amount_motes),
+                resp.epoch,
+                resp.committed_round,
+                resp.tx_digest
+            );
+        }
+        "send-public" => {
+            let from = take_flag_value(&mut args, "--from")?;
+            let to = take_flag_value(&mut args, "--to")?;
+            let amount_raw = take_flag_value(&mut args, "--amount")?;
+            let amount_motes = parse_vylt_motes(&amount_raw)?;
+            let memo_tag = match take_opt_flag(&mut args, "--memo-tag")? {
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --memo-tag '{raw}': expected u64"))?,
+                ),
+                None => None,
+            };
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let sender = store.get_entry(&from)?.transparent_keypair()?;
+            let to_pk = store.resolve_transparent_pubkey(&to)?;
+            let tx = build_transparent_send_tx(
+                &mut OsRng,
+                &client,
+                &sender,
+                to_pk,
+                amount_motes,
+                memo_tag,
+                DEFAULT_FEE_MOTES,
+            )?;
+            let resp = client.submit_tx(&tx)?;
+            println!(
+                "Sent {} publicly from '{from}' -> finalized at epoch {} round {} (tx {})",
+                format_vylt(amount_motes),
+                resp.epoch,
+                resp.committed_round,
+                resp.tx_digest
+            );
+        }
+        "shield-public" => {
+            let from = take_flag_value(&mut args, "--from")?;
+            let to = take_opt_flag(&mut args, "--to")?.unwrap_or_else(|| from.clone());
+            let amount_raw = take_flag_value(&mut args, "--amount")?;
+            let amount_motes = parse_vylt_motes(&amount_raw)?;
+            let memo = take_opt_flag(&mut args, "--memo")?.unwrap_or_default();
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let sender = store.get_entry(&from)?.transparent_keypair()?;
+            let recipient = store.resolve_address(&to)?;
+            let tx = build_shield_from_public_tx(
+                &mut OsRng,
+                &client,
+                &sender,
+                &recipient,
+                amount_motes,
+                DEFAULT_FEE_MOTES,
+                &memo,
+            )?;
+            let resp = client.submit_tx(&tx)?;
+            println!(
+                "Shielded {} from public '{from}' -> finalized at epoch {} round {} (tx {})",
+                format_vylt(amount_motes),
+                resp.epoch,
+                resp.committed_round,
+                resp.tx_digest
+            );
+        }
+        "faucet" => {
+            let to = take_flag_value(&mut args, "--to")?;
+            let amount_vylt = match take_opt_flag(&mut args, "--amount")? {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --amount '{raw}': expected u64"))?,
+                None => 100,
+            };
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let recipient = store.resolve_address(&to)?;
+            let addr_str = format!(
+                "{}:{}",
+                encode_hex(&recipient.view_pk),
+                encode_hex(&recipient.spend_pk)
+            );
+            let resp = client.request_faucet(&addr_str, amount_vylt)?;
+            println!(
+                "Faucet shielded {amount_vylt} test VYLT -> finalized at epoch {} round {} (tx {})",
+                resp.epoch, resp.committed_round, resp.tx_digest
+            );
+        }
+        "shield" => {
+            let to = take_flag_value(&mut args, "--to")?;
+            let amount_raw = take_flag_value(&mut args, "--amount")?;
+            let amount_motes = parse_vylt_motes(&amount_raw)?;
+            let memo = take_opt_flag(&mut args, "--memo")?
+                .unwrap_or_else(|| String::from("ops-float-shield"));
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let recipient = store.resolve_address(&to)?;
+            let resp =
+                shield_to_address_motes(&mut OsRng, &client, &recipient, amount_motes, &memo)?;
+            println!(
+                "Shielded {} -> finalized at epoch {} round {} (tx {})",
+                format_vylt(amount_motes),
+                resp.epoch,
+                resp.committed_round,
+                resp.tx_digest
+            );
+        }
+        "balance" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let kp = store.get_keypair(&name)?;
+            let notes = client.fetch_notes()?;
+            let _acc = build_local_accumulator(&notes)?;
+            let scanned = scan_notes(&kp, &notes);
+            let unspent_total: u64 = scanned
+                .iter()
+                .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
+                .map(|n| n.value_motes)
+                .sum();
+            println!(
+                "Wallet '{name}' unspent balance: {}",
+                format_vylt(unspent_total)
+            );
+            for note in scanned {
+                let status = if note.spent { "spent" } else { "unspent" };
+                let amount_display = if note.asset_id == AssetId::NATIVE_VYLT {
+                    format_vylt(note.value_motes)
+                } else {
+                    format!(
+                        "{} units (asset {}..)",
+                        note.value_motes,
+                        &encode_hex(&note.asset_id.0)[..8]
+                    )
+                };
+                println!(
+                    "  leaf #{:<3} | {:<7} | {:<22} | memo='{}'",
+                    note.leaf_index, status, amount_display, note.memo_text
+                );
+            }
+        }
+        "send" => {
+            let from = take_flag_value(&mut args, "--from")?;
+            let to = take_flag_value(&mut args, "--to")?;
+            let amount_raw = take_flag_value(&mut args, "--amount")?;
+            let amount_motes = parse_vylt_motes(&amount_raw)?;
+            let memo = take_opt_flag(&mut args, "--memo")?.unwrap_or_default();
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let sender = store.get_keypair(&from)?;
+            let recipient = store.resolve_address(&to)?;
+            let tx = build_shielded_send_tx(
+                &mut OsRng,
+                &client,
+                &sender,
+                &recipient,
+                amount_motes,
+                DEFAULT_FEE_MOTES,
+                &memo,
+            )?;
+            let resp = client.submit_tx(&tx)?;
+            println!(
+                "Sent {} from '{from}' -> finalized at epoch {} round {} (tx {})",
+                format_vylt(amount_motes),
+                resp.epoch,
+                resp.committed_round,
+                resp.tx_digest
+            );
+        }
+        "disclose" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            let leaf_raw = take_flag_value(&mut args, "--leaf")?;
+            let leaf_index = leaf_raw
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --leaf '{leaf_raw}': expected usize"))?;
+            let auditor = take_flag_value(&mut args, "--auditor")?;
+            let out_file = take_opt_flag(&mut args, "--out")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let owner = store.get_keypair(&name)?;
+            let proof = create_disclosure(&mut OsRng, &client, &owner, leaf_index, &auditor)?;
+            let json = serde_json::to_string_pretty(&proof)
+                .map_err(|e| format!("failed serializing proof: {e}"))?;
+            if let Some(path) = out_file {
+                write_restricted_file(&path, json.as_bytes())?;
+                println!("Wrote scoped payment disclosure proof for leaf #{leaf_index} to {path}");
+            } else {
+                println!("{json}");
+            }
+        }
+        "verify-disclosure" => {
+            let leaf_raw = take_flag_value(&mut args, "--leaf")?;
+            let leaf_index = leaf_raw
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --leaf '{leaf_raw}': expected usize"))?;
+            let auditor = take_flag_value(&mut args, "--auditor")?;
+            let proof_file = take_flag_value(&mut args, "--proof")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let meta = fs::metadata(&proof_file)
+                .map_err(|e| format!("failed reading proof file metadata '{proof_file}': {e}"))?;
+            if meta.len() > MAX_PROOF_FILE_BYTES {
+                return Err(format!(
+                    "proof file '{proof_file}' exceeds {MAX_PROOF_FILE_BYTES} bytes"
+                ));
+            }
+            let raw = fs::read_to_string(&proof_file)
+                .map_err(|e| format!("failed reading proof file '{proof_file}': {e}"))?;
+            let proof: PaymentDisclosureProof = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid disclosure proof JSON: {e}"))?;
+            let resp = verify_disclosure_via_node(&client, leaf_index, &auditor, &proof)?;
+            println!(
+                "Disclosure verified={} | leaf #{} | amount={} | recipient_view_pk={}",
+                resp.verified,
+                resp.leaf_index,
+                format_vylt(resp.amount_motes),
+                resp.recipient_view_pk
+            );
+            if !resp.verified {
+                return Err(String::from("disclosure proof verification failed"));
+            }
+        }
+        other => return Err(format!("unknown command '{other}'")),
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(err) = run_cli() {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

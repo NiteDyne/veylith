@@ -2,12 +2,17 @@
 resolver = "2"
 members = [
     "crates/veylith-crypto",
-    "crates/veylith-prover",
     "crates/veylith-ledger",
     "crates/veylith-consensus",
     "crates/veylith-storage",
     "crates/veylith-net",
     "crates/veylith-node",
+    "crates/veylith-wallet",
+    "crates/veylith-explorer",
+    "crates/veylith-desktop",
+    "crates/veylith-prover",
+    "crates/veylith-sim",
+    "tools/bsc-forensics",
 ]
 
 [workspace.package]
@@ -50,6 +55,7 @@ veylith-storage = { path = "crates/veylith-storage" }
 veylith-net = { path = "crates/veylith-net" }
 veylith-node = { path = "crates/veylith-node" }
 veylith-prover = { path = "crates/veylith-prover" }
+veylith-wallet = { path = "crates/veylith-wallet" }
 
 # Optimize constant-time curve arithmetic, BLAKE3, and Plonky3 arithmetic/LDE in dev/test builds so test suites stay responsive.
 [profile.dev.package.curve25519-dalek]

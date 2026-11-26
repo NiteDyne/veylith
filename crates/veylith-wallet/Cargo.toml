@@ -1,0 +1,27 @@
+[package]
+name = "veylith-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+curve25519-dalek.workspace = true
+rand_core.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+veylith-crypto.workspace = true
+veylith-ledger.workspace = true
+veylith-net.workspace = true
+veylith-node.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

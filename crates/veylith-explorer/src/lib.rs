@@ -1,0 +1,460 @@
+//! Minimal hosted read-only block explorer for Veylith.
+//!
+//! Proxies strictly read-only network state and public payment-disclosure verification from an
+//! upstream archival `veylith-node` with bounded TTL caching and zero private keys on the host.
+
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use veylith_crypto::{
+    decode_hex32, encode_hex, format_transparent_address, parse_transparent_address,
+};
+use veylith_node::http;
+use veylith_node::{
+    FinalizedTxRecord, HealthResponse, NodeStateResponse, NotesResponse,
+    TransparentAccountResponse, VerifyDisclosureRequest,
+};
+use veylith_wallet::{verify_disclosure_via_node, RpcClient};
+
+const EMBEDDED_EXPLORER_HTML: &str = include_str!("explorer.html");
+const MAX_EXPLORER_BODY_BYTES: usize = 256 * 1024;
+
+/// TTL-cached read-only proxy state backed by an upstream `veylith-node`.
+pub struct ExplorerProxy {
+    client: RpcClient,
+    cache_ttl: Duration,
+    state_cache: Mutex<Option<(Instant, NodeStateResponse)>>,
+    notes_cache: Mutex<Option<(Instant, NotesResponse)>>,
+    health_cache: Mutex<Option<(Instant, HealthResponse)>>,
+}
+
+impl ExplorerProxy {
+    /// Creates a new read-only explorer targeting `node_addr` with response caching of `cache_ttl`.
+    pub fn new(node_addr: impl Into<String>, cache_ttl: Duration) -> Self {
+        Self::from_client(RpcClient::new(node_addr), cache_ttl)
+    }
+
+    /// Creates a new read-only explorer from a preconfigured `RpcClient` (supports HTTPS, WSS, SOCKS5, custom CA, fronting).
+    pub fn from_client(client: RpcClient, cache_ttl: Duration) -> Self {
+        Self {
+            client,
+            cache_ttl,
+            state_cache: Mutex::new(None),
+            notes_cache: Mutex::new(None),
+            health_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_fetch<T: Clone>(
+        cache: &Mutex<Option<(Instant, T)>>,
+        ttl: Duration,
+        fetch: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !ttl.is_zero() {
+            if let Ok(guard) = cache.lock() {
+                if let Some((ts, ref val)) = *guard {
+                    if ts.elapsed() < ttl {
+                        return Ok(val.clone());
+                    }
+                }
+            }
+        }
+        let fresh = fetch()?;
+        if !ttl.is_zero() {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((Instant::now(), fresh.clone()));
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// Returns cached or fresh `GET /api/state` from the upstream node.
+    pub fn fetch_state(&self) -> Result<NodeStateResponse, String> {
+        Self::cached_fetch(&self.state_cache, self.cache_ttl, || {
+            self.client.fetch_state()
+        })
+    }
+
+    /// Returns cached or fresh `GET /api/notes` from the upstream node.
+    pub fn fetch_notes(&self) -> Result<NotesResponse, String> {
+        Self::cached_fetch(&self.notes_cache, self.cache_ttl, || {
+            self.client.fetch_notes()
+        })
+    }
+
+    /// Returns cached or fresh `GET /api/health` from the upstream node.
+    pub fn fetch_health(&self) -> Result<HealthResponse, String> {
+        Self::cached_fetch(&self.health_cache, self.cache_ttl, || {
+            self.client.fetch_health()
+        })
+    }
+
+    /// Forwards a public `VerifyDisclosureRequest` without modifying upstream ledger state.
+    pub fn verify_disclosure(
+        &self,
+        req: &VerifyDisclosureRequest,
+    ) -> Result<veylith_node::VerifyDisclosureResponse, String> {
+        verify_disclosure_via_node(&self.client, req.leaf_index, &req.auditor, &req.proof)
+    }
+
+    /// Reads an unshielded public/exchange account snapshot from the upstream node.
+    pub fn fetch_transparent_account(
+        &self,
+        address: &str,
+    ) -> Result<TransparentAccountResponse, String> {
+        let pk = parse_transparent_address(address).map_err(str::to_owned)?;
+        let canonical = format_transparent_address(&pk);
+        self.client.fetch_transparent_account(&canonical)
+    }
+
+    /// Reads a finalized transaction summary by digest from the upstream node.
+    pub fn fetch_tx(&self, digest: &str) -> Result<FinalizedTxRecord, String> {
+        let parsed = decode_hex32(digest).ok_or_else(|| String::from("invalid tx digest hex"))?;
+        self.client.fetch_tx(&encode_hex(&parsed))
+    }
+}
+
+fn handle_explorer_request(
+    req: http::HttpRequest,
+    stream: &mut http::ServerStream,
+    proxy: &Arc<ExplorerProxy>,
+) -> std::io::Result<()> {
+    if let Err((status, msg)) = http::validate_post_security(&req) {
+        return http::json_err(stream, status, msg);
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => http::write_http_response(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            EMBEDDED_EXPLORER_HTML.as_bytes(),
+        ),
+        ("GET", "/api/health") => match proxy.fetch_health() {
+            Ok(h) => http::json_ok(stream, &h),
+            Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
+        },
+        ("GET", "/api/state") => match proxy.fetch_state() {
+            Ok(s) => http::json_ok(stream, &s),
+            Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
+        },
+        ("GET", "/api/notes") => match proxy.fetch_notes() {
+            Ok(n) => http::json_ok(stream, &n),
+            Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
+        },
+        ("GET", "/api/account") => {
+            let addr = req
+                .query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("address="))
+                .unwrap_or("")
+                .trim();
+            if parse_transparent_address(addr).is_err() {
+                return http::json_err(
+                    stream,
+                    "400 Bad Request",
+                    "missing or invalid vylt_t transparent address",
+                );
+            }
+            match proxy.fetch_transparent_account(addr) {
+                Ok(acct) => http::json_ok(stream, &acct),
+                Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
+            }
+        }
+        ("GET", "/api/tx") => {
+            let digest = req
+                .query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("digest="))
+                .unwrap_or("")
+                .trim();
+            if decode_hex32(digest).is_none() {
+                return http::json_err(
+                    stream,
+                    "400 Bad Request",
+                    "missing or invalid 64-hex tx digest",
+                );
+            }
+            match proxy.fetch_tx(digest) {
+                Ok(rec) => http::json_ok(stream, &rec),
+                Err(e) if e.contains("404") => http::json_err(stream, "404 Not Found", &e),
+                Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
+            }
+        }
+        ("POST", "/api/verify_disclosure") => {
+            let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(&req.body) else {
+                return http::json_err(stream, "400 Bad Request", "invalid verify_disclosure JSON");
+            };
+            match proxy.verify_disclosure(&vreq) {
+                Ok(resp) => http::json_ok(stream, &resp),
+                Err(e) => http::json_err(stream, "400 Bad Request", &e),
+            }
+        }
+        _ => http::json_err(stream, "404 Not Found", "unknown read-only explorer route"),
+    }
+}
+
+/// Runs the blocking read-only hosted explorer HTTP/HTTPS server on `bind_addr` with custom `options`.
+pub fn run_explorer_server_with_options(
+    bind_addr: &str,
+    options: http::HttpServerOptions,
+    proxy: Arc<ExplorerProxy>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    http::serve_http_with_options(
+        listener,
+        MAX_EXPLORER_BODY_BYTES,
+        options,
+        move |req, stream| handle_explorer_request(req, stream, &proxy),
+    )
+}
+
+/// Spawns the read-only hosted explorer server with custom `options` on a background thread.
+pub fn spawn_explorer_server_with_options(
+    bind_addr: &str,
+    options: http::HttpServerOptions,
+    proxy: Arc<ExplorerProxy>,
+) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    http::spawn_http_with_options(
+        bind_addr,
+        MAX_EXPLORER_BODY_BYTES,
+        options,
+        move |req, stream| handle_explorer_request(req, stream, &proxy),
+    )
+}
+
+/// Runs the blocking read-only hosted explorer HTTP server on `bind_addr`.
+pub fn run_explorer_server(bind_addr: &str, proxy: Arc<ExplorerProxy>) -> std::io::Result<()> {
+    run_explorer_server_with_options(bind_addr, http::HttpServerOptions::default(), proxy)
+}
+
+/// Spawns the read-only hosted explorer server on a background thread and returns its address.
+pub fn spawn_explorer_server(
+    bind_addr: &str,
+    proxy: Arc<ExplorerProxy>,
+) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    spawn_explorer_server_with_options(bind_addr, http::HttpServerOptions::default(), proxy)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use super::*;
+    use veylith_crypto::DeterministicRng;
+    use veylith_node::{
+        spawn_http_server, spawn_http_server_with_options, NodeConfig, NodeEngine, NodeMode,
+    };
+    use veylith_wallet::{create_disclosure, scan_notes, WalletStore};
+
+    fn http_raw(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let payload = body.unwrap_or("");
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = String::new();
+        let _ = stream.read_to_string(&mut raw);
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, raw)
+    }
+
+    #[test]
+    fn explorer_proxies_testnet_state_verifies_disclosure_and_blocks_mutations() {
+        let engine = Arc::new(Mutex::new(
+            NodeEngine::new_with_config(
+                NodeConfig {
+                    seed: 20261125,
+                    mode: NodeMode::Testnet,
+                    enable_faucet: true,
+                    faucet_cooldown_secs: 0,
+                    max_faucet_vylt: 100,
+                    validator_slots: None,
+                },
+                None,
+            )
+            .expect("boot testnet node"),
+        ));
+        let (node_addr, _nh) = spawn_http_server("127.0.0.1:0", engine).expect("bind node");
+
+        let mut rng = DeterministicRng::from_seed(404);
+        let mut wstore = WalletStore::default();
+        wstore.create_wallet(&mut rng, "alice").unwrap();
+        let alice_kp = wstore.get_keypair("alice").unwrap();
+        let alice_addr = wstore.get_entry("alice").unwrap().formatted_address();
+
+        let client = RpcClient::new(node_addr.to_string());
+        client
+            .request_faucet(&alice_addr, 50)
+            .expect("faucet claim");
+        let notes = client.fetch_notes().unwrap();
+        let owned = scan_notes(&alice_kp, &notes);
+        let proof = create_disclosure(
+            &mut rng,
+            &client,
+            &alice_kp,
+            owned[0].leaf_index,
+            "public-explorer-check",
+        )
+        .unwrap();
+
+        let proxy = Arc::new(ExplorerProxy::new(
+            node_addr.to_string(),
+            Duration::from_millis(500),
+        ));
+        let (exp_addr, _eh) = spawn_explorer_server("127.0.0.1:0", proxy).expect("bind explorer");
+
+        let (s_html, html_resp) = http_raw(exp_addr, "GET", "/", None);
+        assert_eq!(s_html, 200);
+        assert!(html_resp.contains("Veylith Explorer"));
+
+        let (s_state, state_resp) = http_raw(exp_addr, "GET", "/api/state", None);
+        assert_eq!(s_state, 200);
+        assert!(state_resp.contains("shielded_pool_motes"));
+
+        let (s_notes, notes_resp) = http_raw(exp_addr, "GET", "/api/notes", None);
+        assert_eq!(s_notes, 200);
+        assert!(notes_resp.contains("commitment_hash"));
+
+        let verify_body = serde_json::to_string(&VerifyDisclosureRequest {
+            leaf_index: owned[0].leaf_index,
+            auditor: String::from("public-explorer-check"),
+            proof,
+        })
+        .unwrap();
+        let (s_ver, ver_resp) = http_raw(
+            exp_addr,
+            "POST",
+            "/api/verify_disclosure",
+            Some(&verify_body),
+        );
+        assert_eq!(s_ver, 200);
+        assert!(ver_resp.contains("\"verified\":true"));
+
+        // Hosted explorer rejects any mutation or demo route.
+        let (s_mut, _) = http_raw(exp_addr, "POST", "/api/demo/equivocate", Some("{}"));
+        assert_eq!(s_mut, 404);
+        let (s_tx, _) = http_raw(exp_addr, "POST", "/api/tx", Some("{}"));
+        assert_eq!(s_tx, 404);
+
+        // Hosted explorer exposes read-only /api/account and /api/tx lookups cleanly.
+        let kp = veylith_crypto::TransparentKeypair::derive_from_spend_key(&alice_kp.spend_sk);
+        let alice_pub = kp.address();
+        let (s_acct, acct_resp) = http_raw(
+            exp_addr,
+            "GET",
+            &format!("/api/account?address={alice_pub}"),
+            None,
+        );
+        assert_eq!(s_acct, 200, "acct resp: {acct_resp}");
+        assert!(acct_resp.contains(&alice_pub));
+        let (s_bad, _) = http_raw(exp_addr, "GET", "/api/account?address=bad", None);
+        assert_eq!(s_bad, 400);
+        let (s_tx_nf, _) = http_raw(
+            exp_addr,
+            "GET",
+            "/api/tx?digest=0000000000000000000000000000000000000000000000000000000000000000",
+            None,
+        );
+        assert_eq!(s_tx_nf, 404);
+    }
+
+    #[test]
+    fn explorer_serves_native_https_and_proxies_https_node() {
+        let engine = Arc::new(Mutex::new(
+            NodeEngine::new_with_config(
+                NodeConfig {
+                    seed: 20261125,
+                    mode: NodeMode::Testnet,
+                    enable_faucet: true,
+                    faucet_cooldown_secs: 0,
+                    max_faucet_vylt: 100,
+                    validator_slots: None,
+                },
+                None,
+            )
+            .expect("boot testnet node"),
+        ));
+        let (node_tls, node_cert_pem) = http::TlsServerConfig::generate_self_signed(&[]).unwrap();
+        let (node_addr, _nh) = spawn_http_server_with_options(
+            "127.0.0.1:0",
+            http::HttpServerOptions {
+                tls: Some(node_tls),
+                allowed_hosts: Vec::new(),
+            },
+            engine,
+        )
+        .unwrap();
+
+        let mut rng = DeterministicRng::from_seed(818);
+        let mut wstore = WalletStore::default();
+        wstore.create_wallet(&mut rng, "alice").unwrap();
+        let alice_kp = wstore.get_keypair("alice").unwrap();
+        let alice_addr = wstore.get_entry("alice").unwrap().formatted_address();
+
+        let node_client = RpcClient::new(format!("https://{node_addr}"))
+            .with_custom_ca_pem(&node_cert_pem)
+            .unwrap();
+        node_client.request_faucet(&alice_addr, 30).unwrap();
+        let notes = node_client.fetch_notes().unwrap();
+        let owned = scan_notes(&alice_kp, &notes);
+        let proof = create_disclosure(
+            &mut rng,
+            &node_client,
+            &alice_kp,
+            owned[0].leaf_index,
+            "https-explorer-audit",
+        )
+        .unwrap();
+
+        let proxy = Arc::new(ExplorerProxy::from_client(
+            node_client,
+            Duration::from_millis(250),
+        ));
+        let (exp_tls, exp_cert_pem) = http::TlsServerConfig::generate_self_signed(&[]).unwrap();
+        let (exp_addr, _eh) = spawn_explorer_server_with_options(
+            "127.0.0.1:0",
+            http::HttpServerOptions {
+                tls: Some(exp_tls),
+                allowed_hosts: Vec::new(),
+            },
+            proxy,
+        )
+        .unwrap();
+
+        assert!(
+            RpcClient::new(format!("https://{exp_addr}"))
+                .fetch_health()
+                .is_err(),
+            "unpinned client must reject self-signed explorer"
+        );
+        let exp_client = RpcClient::new(format!("https://{exp_addr}"))
+            .with_custom_ca_pem(&exp_cert_pem)
+            .unwrap();
+        assert_eq!(exp_client.fetch_health().unwrap().status, "ok");
+        let st = exp_client.fetch_state().unwrap();
+        assert_eq!(st.shielded_pool_motes, 30_000_000_000);
+        let ver = verify_disclosure_via_node(
+            &exp_client,
+            owned[0].leaf_index,
+            "https-explorer-audit",
+            &proof,
+        )
+        .unwrap();
+        assert!(ver.verified);
+    }
+}

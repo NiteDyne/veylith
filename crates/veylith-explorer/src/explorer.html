@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Veylith Explorer</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --subtle: #f1f5f9;
+      --border: #dce3ec;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --on-accent: #ffffff;
+      --success: #16a34a;
+      --danger: #dc2626;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b0f17;
+      --surface: #141a24;
+      --subtle: #1e2634;
+      --border: #2c3648;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --on-accent: #ffffff;
+      --success: #34d399;
+      --danger: #f87171;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 940px;
+      margin: 0 auto;
+      padding: 26px 20px 56px;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+
+    .brand {
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .header-right {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      background: var(--subtle);
+      padding: 3px;
+      border-radius: 9px;
+    }
+
+    .tab-btn, button {
+      padding: 7px 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 6px 13px;
+    }
+
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active {
+      color: var(--text);
+      background: var(--surface);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--on-accent);
+      font-weight: 600;
+    }
+    button.primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button.small { padding: 6px 11px; font-size: 12.5px; }
+
+    .status-line {
+      min-height: 20px;
+      margin-bottom: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .status-line:empty { display: none; }
+    .status-line.error { color: var(--danger); }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px;
+      margin-bottom: 18px;
+    }
+
+    .card h2 {
+      margin: 0 0 14px 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+
+    .sub { color: var(--muted); font-size: 13px; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+
+    @media (max-width: 720px) {
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .stat-tile {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 18px;
+      font-weight: 600;
+      margin-top: 4px;
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    th { color: var(--muted); font-size: 12px; font-weight: 500; }
+    tr:last-child td { border-bottom: none; }
+    tbody tr.selectable { cursor: pointer; }
+    tbody tr.selectable:hover, tbody tr.selected { background: var(--subtle); }
+
+    .pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--subtle);
+      color: var(--text);
+    }
+    .pill.ok { color: var(--success); }
+    .pill.bad { color: var(--danger); }
+
+    .detail-box {
+      margin-top: 14px;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+    }
+
+    .kv-list {
+      display: grid;
+      grid-template-columns: 160px 1fr;
+      gap: 8px 12px;
+      font-size: 13px;
+    }
+    .kv-k { color: var(--muted); }
+    .kv-v { word-break: break-all; }
+
+    details {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    summary {
+      cursor: pointer;
+      user-select: none;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    summary:hover { color: var(--text); }
+
+    label {
+      display: block;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    input, textarea {
+      width: 100%;
+      padding: 9px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      margin-bottom: 12px;
+    }
+
+    textarea {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      min-height: 140px;
+      resize: vertical;
+    }
+
+    .form-two {
+      display: grid;
+      grid-template-columns: 160px 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 560px) {
+      .form-two { grid-template-columns: 1fr; }
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">Veylith Explorer</div>
+      <div class="header-right">
+        <nav class="tabs" aria-label="Sections">
+          <button class="tab-btn active" data-tab="overview">Overview</button>
+          <button class="tab-btn" data-tab="records">Activity & Validators</button>
+          <button class="tab-btn" data-tab="verify">Check Receipt</button>
+        </nav>
+        <button class="small" id="btn-refresh">Refresh</button>
+        <button class="small" id="btn-theme">Light Theme</button>
+      </div>
+    </header>
+
+    <div class="status-line" id="status-line"></div>
+
+    <section id="tab-overview">
+      <div class="card">
+        <h2>Network Summary</h2>
+        <div class="stats-grid" id="net-stats"></div>
+        <details>
+          <summary>Technical details</summary>
+          <div class="kv-list" id="root-kvs" style="margin-top: 10px;"></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2>Recent Transfers</h2>
+        <div id="tx-empty" class="sub">No transactions recorded yet.</div>
+        <div class="table-wrap">
+          <table id="tx-table" class="hidden">
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Block</th>
+                <th>Summary</th>
+                <th>Reference</th>
+              </tr>
+            </thead>
+            <tbody id="tx-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-records" class="hidden">
+      <div class="card">
+        <h2>Public &amp; Exchange Lookup</h2>
+        <p class="sub" style="margin: 0 0 12px 0;">
+          Look up any unshielded exchange/public address (<code>vylt_t...</code>) or finalized transaction digest.
+        </p>
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;">
+          <input id="acct-query" type="text" placeholder="vylt_t..." style="margin-bottom:0;flex:1;">
+          <button class="primary" id="btn-acct-lookup">Look Up Address</button>
+        </div>
+        <div id="acct-result" class="detail-box hidden"></div>
+        <div style="display:flex;gap:10px;align-items:center;margin-top:12px;">
+          <input id="tx-query" type="text" placeholder="64-hex finalized transaction digest..." style="margin-bottom:0;flex:1;">
+          <button class="small" id="btn-tx-lookup">Check Tx Finality</button>
+        </div>
+        <div id="tx-result" class="detail-box hidden"></div>
+      </div>
+
+      <div class="card">
+        <h2>Private Payment Ledger</h2>
+        <p class="sub" style="margin: 0 0 12px 0;">
+          Amounts, recipients, and notes stay private to the people involved. Click any row for more details.
+        </p>
+        <div id="rec-empty" class="sub">No payment records yet.</div>
+        <div class="table-wrap">
+          <table id="rec-table" class="hidden">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Amount</th>
+                <th>Recipient</th>
+                <th>Note</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="rec-body"></tbody>
+          </table>
+        </div>
+        <div id="rec-detail" class="detail-box hidden"></div>
+      </div>
+
+      <div class="card">
+        <h2>Validators</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Validator</th>
+                <th>Security Deposit</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="val-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-verify" class="hidden">
+      <div class="card">
+        <h2>Check a Payment Receipt</h2>
+        <p class="sub" style="margin: 0 0 14px 0;">
+          Confirm that a shared payment receipt matches the public network ledger.
+        </p>
+        <div class="form-two">
+          <div>
+            <label for="vp-leaf">Payment ID (#)</label>
+            <input id="vp-leaf" type="number" min="0" value="0">
+          </div>
+          <div>
+            <label for="vp-auditor">Shared With</label>
+            <input id="vp-auditor" type="text" placeholder="e.g. Support Desk">
+          </div>
+        </div>
+        <label for="vp-proof">Receipt Details</label>
+        <textarea id="vp-proof" placeholder="Paste the payment receipt text you were given..."></textarea>
+        <button class="primary" id="btn-verify-proof">Verify Receipt</button>
+        <div id="vp-result" class="detail-box hidden"></div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let state = null;
+    let notes = [];
+    let selectedLeaf = null;
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function shortHex(h) {
+      if (!h || h.length < 18) return h || "";
+      return h.slice(0, 8) + "..." + h.slice(-6);
+    }
+
+    function friendlyKind(kind) {
+      if (kind === "Shielded" || kind === "RingShielded") return "Private Transfer";
+      if (kind === "Mixed") return "Deposit to Private";
+      if (kind === "Transparent" || kind === "Public Transfer") return "Public Transfer";
+      if (kind === "Unshield") return "Unshield (Private -> Public)";
+      if (kind === "Shield") return "Shield (Public -> Private)";
+      if (kind === "Slash") return "Penalty";
+      return kind || "Transfer";
+    }
+
+    function fmtVylt(motes) {
+      const whole = Math.floor(motes / 1e9);
+      const frac = motes % 1e9;
+      if (frac === 0) return whole.toLocaleString() + " VYLT";
+      const fracStr = String(frac).padStart(9, "0").replace(/0+$/, "");
+      return whole.toLocaleString() + "." + fracStr + " VYLT";
+    }
+
+    function setStatus(msg, isErr) {
+      const el = document.getElementById("status-line");
+      el.textContent = msg || "";
+      el.className = isErr ? "status-line error" : "status-line";
+    }
+
+    async function api(path, method, body) {
+      const opts = { method: method || "GET", headers: {} };
+      if (body !== undefined) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    async function loadAll() {
+      const [st, nt] = await Promise.all([api("/api/state"), api("/api/notes")]);
+      state = st;
+      notes = nt.outputs || [];
+      render();
+    }
+
+    function render() {
+      if (!state) return;
+      const activeValidators = (state.validators || []).filter(v => !v.slashed).length;
+      document.getElementById("net-stats").innerHTML =
+        `<div class="stat-tile"><div class="stat-label">Block Height</div><div class="stat-val">#${esc(state.next_round)}</div></div>` +
+        `<div class="stat-tile"><div class="stat-label">Private Total</div><div class="stat-val">${esc(fmtVylt(state.shielded_pool_motes))}</div></div>` +
+        `<div class="stat-tile"><div class="stat-label">Public Accounts (${esc(state.transparent_account_count || 0)})</div><div class="stat-val">${esc(fmtVylt(state.transparent_accounts_total_motes || 0))}</div></div>` +
+        `<div class="stat-tile"><div class="stat-label">Active Validators</div><div class="stat-val">${esc(activeValidators)} / ${esc((state.validators || []).length)}</div></div>`;
+
+      document.getElementById("root-kvs").innerHTML =
+        `<div class="kv-k">Quorum</div><div class="kv-v mono">${esc(state.quorum)} / ${esc(state.committee_size)} (Epoch ${esc(state.epoch)})</div>` +
+        `<div class="kv-k">Operations Pool</div><div class="kv-v mono">${esc(fmtVylt(state.transparent_pool_motes))}</div>` +
+        `<div class="kv-k">Fees Burned</div><div class="kv-v mono">${esc(fmtVylt(state.burned_fees_motes))}</div>` +
+        `<div class="kv-k">State Fingerprint A</div><div class="kv-v mono">${esc(state.accumulator_root)}</div>` +
+        `<div class="kv-k">State Fingerprint B</div><div class="kv-v mono">${esc(state.poseidon2_root)}</div>`;
+
+      const txs = (state.tx_log || []).slice().reverse();
+      const txEmpty = document.getElementById("tx-empty");
+      const txTable = document.getElementById("tx-table");
+      const txBody = document.getElementById("tx-body");
+      if (txs.length === 0) {
+        txEmpty.classList.remove("hidden");
+        txTable.classList.add("hidden");
+      } else {
+        txEmpty.classList.add("hidden");
+        txTable.classList.remove("hidden");
+        txBody.innerHTML = txs.map(tx =>
+          `<tr><td><span class="pill">${esc(friendlyKind(tx.kind))}</span></td><td class="mono">#${esc(tx.committed_round)}</td><td>${esc(tx.summary)}</td><td class="mono">${esc(shortHex(tx.digest))}</td></tr>`
+        ).join("");
+      }
+
+      const recs = notes.slice().reverse();
+      const recEmpty = document.getElementById("rec-empty");
+      const recTable = document.getElementById("rec-table");
+      const recBody = document.getElementById("rec-body");
+      const recDetail = document.getElementById("rec-detail");
+      if (recs.length === 0) {
+        recEmpty.classList.remove("hidden");
+        recTable.classList.add("hidden");
+        recDetail.classList.add("hidden");
+      } else {
+        recEmpty.classList.add("hidden");
+        recTable.classList.remove("hidden");
+        recBody.innerHTML = "";
+        for (const n of recs) {
+          const tr = document.createElement("tr");
+          tr.className = "selectable" + (n.leaf_index === selectedLeaf ? " selected" : "");
+          tr.innerHTML =
+            `<td class="mono">#${esc(n.leaf_index)}</td>` +
+            `<td>Private</td><td>Private</td><td>Private</td>` +
+            `<td><span class="pill ${n.spent ? "" : "ok"}">${n.spent ? "Used" : "Available"}</span></td>`;
+          tr.onclick = () => {
+            selectedLeaf = selectedLeaf === n.leaf_index ? null : n.leaf_index;
+            render();
+          };
+          recBody.appendChild(tr);
+        }
+        const sel = recs.find(r => r.leaf_index === selectedLeaf);
+        if (sel) {
+          recDetail.classList.remove("hidden");
+          recDetail.innerHTML =
+            `<div class="sub">Confirmed on the ledger without revealing sender, recipient, or amount.</div>` +
+            `<details>` +
+            `<summary>Technical details (Record #${esc(sel.leaf_index)})</summary>` +
+            `<div class="kv-list" style="margin-top:10px">` +
+            `<div class="kv-k">Commitment</div><div class="kv-v mono">${esc(sel.commitment_hash)}</div>` +
+            `<div class="kv-k">Destination</div><div class="kv-v mono">${esc(sel.output_pubkey)}</div>` +
+            `<div class="kv-k">Amount Lock</div><div class="kv-v mono">${esc(sel.value_commit)}</div>` +
+            `</div>` +
+            `</details>`;
+        } else {
+          recDetail.classList.add("hidden");
+        }
+      }
+
+      document.getElementById("val-body").innerHTML = (state.validators || []).map(v =>
+        `<tr><td>Validator ${esc(Number(v.index) + 1)}</td><td class="mono">${esc(fmtVylt(v.staked_motes))}</td><td><span class="pill ${v.slashed ? "bad" : "ok"}">${v.slashed ? "Penalized" : "Active"}</span></td></tr>`
+      ).join("");
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.onclick = () => {
+        const target = btn.getAttribute("data-tab");
+        document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+        ["overview", "records", "verify"].forEach(id => {
+          document.getElementById("tab-" + id).classList.toggle("hidden", id !== target);
+        });
+      };
+    });
+
+    const THEME_KEY = "veylith_explorer_theme";
+    function applyTheme(t) {
+      document.documentElement.setAttribute("data-theme", t);
+      document.getElementById("btn-theme").textContent = t === "dark" ? "Light Theme" : "Dark Theme";
+    }
+    applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+    document.getElementById("btn-theme").onclick = () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      localStorage.setItem(THEME_KEY, next);
+      applyTheme(next);
+    };
+
+    document.getElementById("btn-refresh").onclick = () => {
+      loadAll()
+        .then(() => setStatus("Updated."))
+        .catch(e => setStatus(e.message, true));
+    };
+
+    document.getElementById("btn-verify-proof").onclick = async () => {
+      const leaf = Number(document.getElementById("vp-leaf").value);
+      const auditor = document.getElementById("vp-auditor").value.trim();
+      const rawProof = document.getElementById("vp-proof").value.trim();
+      const box = document.getElementById("vp-result");
+      try {
+        const proof = JSON.parse(rawProof);
+        const res = await api("/api/verify_disclosure", "POST", {
+          leaf_index: leaf,
+          auditor,
+          proof
+        });
+        box.classList.remove("hidden");
+        box.innerHTML =
+          `<div class="kv-list">` +
+          `<div class="kv-k">Result</div><div class="kv-v"><span class="pill ${res.verified ? "ok" : "bad"}">${res.verified ? "Valid Receipt" : "Not Valid"}</span></div>` +
+          `<div class="kv-k">Payment ID</div><div class="kv-v mono">#${esc(res.leaf_index)}</div>` +
+          `<div class="kv-k">Amount</div><div class="kv-v mono">${esc(fmtVylt(res.amount_motes))}</div>` +
+          `</div>`;
+        setStatus(res.verified ? "Receipt verified." : "Receipt could not be verified.", !res.verified);
+      } catch (e) {
+        setStatus("Could not verify receipt: " + e.message, true);
+      }
+    };
+
+    document.getElementById("btn-acct-lookup").onclick = async () => {
+      const addr = document.getElementById("acct-query").value.trim();
+      const box = document.getElementById("acct-result");
+      try {
+        const res = await api("/api/account?address=" + encodeURIComponent(addr));
+        const rows = (res.recent_txs || []).slice().reverse().map(tx =>
+          `<tr><td><span class="pill">${esc(friendlyKind(tx.kind))}</span></td><td class="mono">#${esc(tx.committed_round)}</td><td class="mono">${esc(fmtVylt(tx.amount_motes))}</td><td class="mono">${esc(tx.memo_tag ?? "-")}</td><td class="mono">${esc(shortHex(tx.digest))}</td></tr>`
+        ).join("");
+        box.classList.remove("hidden");
+        box.innerHTML =
+          `<div class="kv-list">` +
+          `<div class="kv-k">Address</div><div class="kv-v mono">${esc(res.address)}</div>` +
+          `<div class="kv-k">Balance</div><div class="kv-v mono">${esc(fmtVylt(res.balance_motes))}</div>` +
+          `<div class="kv-k">Nonce</div><div class="kv-v mono">${esc(res.nonce)}</div>` +
+          `</div>` +
+          (rows ? `<div class="table-wrap" style="margin-top:10px;"><table><thead><tr><th>Kind</th><th>Block</th><th>Amount</th><th>Memo Tag</th><th>Digest</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="sub" style="margin-top:8px;">No public transfers for this address yet.</div>`);
+        setStatus("Loaded public account.", false);
+      } catch (e) {
+        box.classList.add("hidden");
+        setStatus("Address lookup failed: " + e.message, true);
+      }
+    };
+
+    document.getElementById("btn-tx-lookup").onclick = async () => {
+      const digest = document.getElementById("tx-query").value.trim();
+      const box = document.getElementById("tx-result");
+      try {
+        const res = await api("/api/tx?digest=" + encodeURIComponent(digest));
+        box.classList.remove("hidden");
+        box.innerHTML =
+          `<div class="kv-list">` +
+          `<div class="kv-k">Type</div><div class="kv-v"><span class="pill ok">${esc(friendlyKind(res.kind))}</span></div>` +
+          `<div class="kv-k">Block</div><div class="kv-v mono">#${esc(res.committed_round)} (Epoch ${esc(res.epoch)})</div>` +
+          `<div class="kv-k">Summary</div><div class="kv-v">${esc(res.summary)}</div>` +
+          `<div class="kv-k">Digest</div><div class="kv-v mono">${esc(res.digest)}</div>` +
+          `</div>`;
+        setStatus("Transaction finalized.", false);
+      } catch (e) {
+        box.classList.add("hidden");
+        setStatus("Transaction lookup failed: " + e.message, true);
+      }
+    };
+
+    loadAll().catch(e => setStatus("Cannot connect to node: " + e.message, true));
+  </script>
+</body>
+</html>

@@ -1,0 +1,997 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::keystore::{
+    apply_keystore_stream, derive_keystore_keys_legacy_v1, keystore_mac, LEGACY_WALLET_VERSION,
+};
+use crate::*;
+use veylith_crypto::onion::OnionHop;
+use veylith_crypto::{
+    decode_hex32, derive_stealth_output, encode_hex, encrypt_note_memo, random_scalar, AssetId,
+    DeterministicRng, MerkleAccumulator, RangeProof64, StealthKeypair, TransparentKeypair,
+};
+use veylith_ledger::{ShieldedOutput, VeyTx, MOTES_PER_VYLT};
+use veylith_net::{current_unix_secs, BridgeTicket};
+use veylith_node::{
+    spawn_http_server, NodeEngine, NotesResponse, OnionSubmitResponse, DEFAULT_FEE_MOTES,
+};
+
+#[test]
+fn live_loopback_wallet_shield_send_scan_and_disclosure_e2e() {
+    let engine = Arc::new(Mutex::new(NodeEngine::new(20261125).expect("boot node")));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut rng = DeterministicRng::from_seed(999);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    store.create_wallet(&mut rng, "bob").unwrap();
+
+    let alice_kp = store.get_keypair("alice").unwrap();
+    let bob_kp = store.get_keypair("bob").unwrap();
+
+    // 1. Alice shields 500 VYLT from OpsGasFloat over live TCP HTTP RPC.
+    let shield_res = shield_to_address(&mut rng, &client, &alice_kp.address(), 500, "cli-shield")
+        .expect("shield tx accepted");
+    assert!(!shield_res.tx_digest.is_empty());
+
+    let notes_after_shield = client.fetch_notes().unwrap();
+    let alice_notes_1 = scan_notes(&alice_kp, &notes_after_shield);
+    assert_eq!(alice_notes_1.len(), 1);
+    assert_eq!(alice_notes_1[0].value_motes, 500 * MOTES_PER_VYLT);
+
+    // 2. Alice privately sends 175 VYLT to Bob (with change back to Alice).
+    let send_tx = build_shielded_send_tx(
+        &mut rng,
+        &client,
+        &alice_kp,
+        &bob_kp.address(),
+        175 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "wallet-cli-e2e",
+    )
+    .expect("build shielded send");
+    client.submit_tx(&send_tx).expect("submit shielded send");
+
+    let notes_after_send = client.fetch_notes().unwrap();
+    let alice_unspent: u64 = scan_notes(&alice_kp, &notes_after_send)
+        .into_iter()
+        .filter(|n| !n.spent)
+        .map(|n| n.value_motes)
+        .sum();
+    let bob_notes = scan_notes(&bob_kp, &notes_after_send);
+
+    assert_eq!(alice_unspent, 325 * MOTES_PER_VYLT - DEFAULT_FEE_MOTES);
+    assert_eq!(bob_notes.len(), 1);
+    assert_eq!(bob_notes[0].value_motes, 175 * MOTES_PER_VYLT);
+    assert_eq!(bob_notes[0].memo_text, "wallet-cli-e2e");
+
+    // 3. Bob generates a Scoped Payment Disclosure Proof and verifies via node public endpoint.
+    let disc_proof = create_disclosure(
+        &mut rng,
+        &client,
+        &bob_kp,
+        bob_notes[0].leaf_index,
+        "audit-check",
+    )
+    .expect("create disclosure");
+
+    let verify_resp =
+        verify_disclosure_via_node(&client, bob_notes[0].leaf_index, "audit-check", &disc_proof)
+            .expect("verify disclosure");
+    assert!(verify_resp.verified);
+    assert_eq!(verify_resp.amount_motes, 175 * MOTES_PER_VYLT);
+
+    // 4. Exact-balance drain from Bob (change_motes == 0) still emits canonical 2 outputs,
+    //    computes Merkle witnesses 100% locally, and hides dummy notes from wallet scans.
+    let bob_drain_amount = bob_notes[0].value_motes - DEFAULT_FEE_MOTES;
+    let drain_tx = build_shielded_send_tx(
+        &mut rng,
+        &client,
+        &bob_kp,
+        &alice_kp.address(),
+        bob_drain_amount,
+        DEFAULT_FEE_MOTES,
+        "exact-drain",
+    )
+    .expect("build exact-drain shielded tx");
+    if let VeyTx::Shielded { outputs, .. } = &drain_tx {
+        assert_eq!(outputs.len(), 2, "must pad exact spends to 2 outputs");
+    } else {
+        panic!("expected Shielded tx");
+    }
+    client.submit_tx(&drain_tx).expect("submit exact-drain tx");
+
+    let final_notes = client.fetch_notes().unwrap();
+    let bob_unspent = scan_notes(&bob_kp, &final_notes)
+        .into_iter()
+        .filter(|n| !n.spent)
+        .count();
+    assert_eq!(
+        bob_unspent, 0,
+        "0-mote dummy padding must not pollute wallet"
+    );
+
+    let alice_final_unspent: u64 = scan_notes(&alice_kp, &final_notes)
+        .into_iter()
+        .filter(|n| !n.spent)
+        .map(|n| n.value_motes)
+        .sum();
+    assert_eq!(
+        alice_final_unspent,
+        (500 * MOTES_PER_VYLT) - (2 * DEFAULT_FEE_MOTES)
+    );
+}
+
+#[test]
+fn scan_notes_ignores_fake_memo_and_separates_masp_assets() {
+    use veylith_crypto::encrypt_asset_note_memo;
+    use veylith_node::CommittedOutputDto;
+
+    let mut rng = DeterministicRng::from_seed(303);
+    let alice = StealthKeypair::generate(&mut rng);
+    let btc = AssetId::derive(b"bridged:btc");
+
+    let (s_v, sh_v) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_v = random_scalar(&mut rng);
+    let (c_v, r_v) = RangeProof64::prove(&mut rng, 100 * MOTES_PER_VYLT, b_v);
+    let valid_vylt = ShieldedOutput::new(
+        s_v,
+        c_v,
+        r_v,
+        encrypt_note_memo(sh_v, &s_v, 100 * MOTES_PER_VYLT, b_v, "real-vylt"),
+    );
+
+    let (s_b, sh_b) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 1).unwrap();
+    let b_b = random_scalar(&mut rng);
+    let (c_b, r_b) = RangeProof64::prove_asset(&mut rng, btc, 777, b_b);
+    let valid_btc = ShieldedOutput::new_asset(
+        btc,
+        s_b,
+        c_b,
+        r_b,
+        encrypt_asset_note_memo(sh_b, &s_b, btc, 777, b_b, "real-btc"),
+    );
+
+    // Spoofed memo claiming 5000 VYLT inside a zero-value commitment.
+    let (s_f, sh_f) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 2).unwrap();
+    let b_f = random_scalar(&mut rng);
+    let (c_f, r_f) = RangeProof64::prove(&mut rng, 0, b_f);
+    let spoofed = ShieldedOutput::new(
+        s_f,
+        c_f,
+        r_f,
+        encrypt_note_memo(sh_f, &s_f, 5_000 * MOTES_PER_VYLT, b_f, "fake"),
+    );
+
+    let dto = |leaf_index: usize, output: ShieldedOutput| CommittedOutputDto {
+        leaf_index,
+        commitment_hash: encode_hex(&output.commitment_hash),
+        output_pubkey: encode_hex(&output.stealth.output_pubkey),
+        tx_pubkey: encode_hex(&output.stealth.tx_pubkey),
+        value_commit: encode_hex(&output.value_commit.0),
+        range_proof_bits: veylith_crypto::bulletproof::BITS,
+        memo_ciphertext_hex: encode_hex(&output.memo.ciphertext),
+        spent: false,
+        demo_owner: None,
+        demo_value_motes: None,
+        demo_memo: None,
+        output,
+    };
+
+    let mut acc = MerkleAccumulator::default();
+    acc.append(valid_vylt.commitment_hash);
+    acc.append(valid_btc.commitment_hash);
+    acc.append(spoofed.commitment_hash);
+    let resp = NotesResponse {
+        anchor_root: encode_hex(&acc.root()),
+        spent_nullifiers: vec![],
+        outputs: vec![dto(0, valid_vylt), dto(1, valid_btc), dto(2, spoofed)],
+    };
+
+    let scanned = scan_notes(&alice, &resp);
+    assert_eq!(scanned.len(), 2, "spoofed commitment note must be ignored");
+    let vylt_sum: u64 = scanned
+        .iter()
+        .filter(|n| n.asset_id == AssetId::NATIVE_VYLT)
+        .map(|n| n.value_motes)
+        .sum();
+    assert_eq!(vylt_sum, 100 * MOTES_PER_VYLT);
+}
+
+#[test]
+fn wallet_store_atomic_save_and_backup_recovery() {
+    let dir = std::env::temp_dir().join(format!("veylith_wallet_bak_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("wallet.json");
+    let bak_path = dir.join("wallet.json.bak");
+
+    let mut rng = DeterministicRng::from_seed(304);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    store.save(&path).unwrap();
+
+    fs::rename(&path, &bak_path).unwrap();
+    assert!(!path.exists());
+    assert!(bak_path.exists());
+
+    let recovered = WalletStore::load(&path).expect("recover wallet from bak");
+    assert!(recovered.get_entry("alice").is_ok());
+    assert!(path.exists());
+    assert!(!bak_path.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encrypted_wallet_store_roundtrip_wrong_password_and_tamper_rejection() {
+    let dir = std::env::temp_dir().join(format!("veylith_wallet_enc_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("wallet.enc.json");
+
+    let mut rng = DeterministicRng::from_seed(305);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    let expected_addr = store.get_entry("alice").unwrap().formatted_address();
+
+    store
+        .save_encrypted(&mut rng, &path, "correct-horse-battery")
+        .expect("save encrypted");
+    assert!(WalletStore::is_encrypted_file(&path));
+    assert!(
+        WalletStore::load(&path).is_err(),
+        "plaintext loader must refuse encrypted keystore"
+    );
+    assert!(
+        WalletStore::load_encrypted(&path, "wrong-password").is_err(),
+        "wrong passphrase must fail MAC verification"
+    );
+
+    let unlocked =
+        WalletStore::load_encrypted(&path, "correct-horse-battery").expect("unlock keystore");
+    assert_eq!(
+        unlocked.get_entry("alice").unwrap().formatted_address(),
+        expected_addr
+    );
+
+    // Tamper a single hex character in ciphertext -> MAC must reject before decrypting.
+    let mut raw = fs::read_to_string(&path).unwrap();
+    let flipped = if raw.contains("\"mac_hex\": \"0") {
+        raw.replacen("\"mac_hex\": \"0", "\"mac_hex\": \"1", 1)
+    } else {
+        raw.replacen("\"mac_hex\": \"", "\"mac_hex\": \"ff", 1)
+    };
+    raw = flipped;
+    // Ensure exact length by flipping one char inside ciphertext_hex instead:
+    let orig = fs::read_to_string(&path).unwrap();
+    let needle = "\"ciphertext_hex\": \"";
+    if let Some(pos) = orig.find(needle) {
+        let mut bytes = orig.into_bytes();
+        let idx = pos + needle.len();
+        bytes[idx] = if bytes[idx] == b'0' { b'1' } else { b'0' };
+        raw = String::from_utf8(bytes).unwrap();
+    }
+    fs::write(&path, raw).unwrap();
+    assert!(
+        WalletStore::load_encrypted(&path, "correct-horse-battery").is_err(),
+        "tampered ciphertext must fail MAC verification"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_vylt_motes_handles_exact_decimals_and_rejects_invalid_inputs() {
+    assert_eq!(parse_vylt_motes("10").unwrap(), 10 * MOTES_PER_VYLT);
+    assert_eq!(parse_vylt_motes("1.5").unwrap(), 1_500_000_000);
+    assert_eq!(parse_vylt_motes("0.000000001").unwrap(), 1);
+    assert_eq!(parse_vylt_motes(".25").unwrap(), 250_000_000);
+    assert_eq!(parse_vylt_motes("42.").unwrap(), 42 * MOTES_PER_VYLT);
+
+    assert!(parse_vylt_motes("0").is_err());
+    assert!(parse_vylt_motes("0.000").is_err());
+    assert!(parse_vylt_motes("-1.5").is_err());
+    assert!(parse_vylt_motes("1.2.3").is_err());
+    assert!(parse_vylt_motes("0.0000000001").is_err());
+    assert!(parse_vylt_motes("abc").is_err());
+}
+
+#[test]
+fn keystore_v2_balloon_legacy_v1_compat_and_entry_key_validation() {
+    let dir = std::env::temp_dir().join(format!("veylith_wallet_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut rng = DeterministicRng::from_seed(306);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+
+    // 1. Keypair verification rejects corrupted public key mismatch and zero scalar.
+    let mut tampered_entry = store.get_entry("alice").unwrap().clone();
+    tampered_entry.view_pk_hex = encode_hex(&[0x42; 32]);
+    assert!(tampered_entry.to_keypair().is_err());
+    let mut zero_entry = store.get_entry("alice").unwrap().clone();
+    zero_entry.spend_sk_hex = encode_hex(&[0u8; 32]);
+    assert!(zero_entry.to_keypair().is_err());
+
+    // 2. Encrypted v2 keystore uses memory-hard Balloon parameters and rejects invalid KDF bounds.
+    let v2_path = dir.join("v2.enc.json");
+    store.save_encrypted(&mut rng, &v2_path, "pw-v2").unwrap();
+    let raw_v2 = fs::read_to_string(&v2_path).unwrap();
+    assert!(raw_v2.contains("\"version\": 2"));
+    assert!(raw_v2.contains("\"kdf_mem_blocks\": 262144"));
+
+    let downgrade_path = dir.join("downgrade.enc.json");
+    fs::write(
+        &downgrade_path,
+        raw_v2.replace("\"kdf_mem_blocks\": 262144", "\"kdf_mem_blocks\": 8"),
+    )
+    .unwrap();
+    assert!(WalletStore::load_encrypted(&downgrade_path, "pw-v2").is_err());
+
+    // 3. Legacy v1 keystore decrypts cleanly for seamless migration.
+    let legacy_path = dir.join("v1.enc.json");
+    let salt = [7u8; 32];
+    let plain = serde_json::to_vec(&store).unwrap();
+    let (enc_key, mac_key) = derive_keystore_keys_legacy_v1("pw-v1", &salt, 100);
+    let ct = apply_keystore_stream(&enc_key, &salt, &plain);
+    let mac = keystore_mac(&mac_key, LEGACY_WALLET_VERSION, 100, 0, &salt, &ct);
+    let legacy_json = serde_json::json!({
+        "encrypted": true,
+        "version": 1,
+        "kdf_rounds": 100,
+        "salt_hex": encode_hex(&salt),
+        "ciphertext_hex": encode_hex(&ct),
+        "mac_hex": encode_hex(&mac),
+    });
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_v1 = WalletStore::load_encrypted(&legacy_path, "pw-v1").expect("legacy v1 unlocks");
+    assert!(loaded_v1.get_entry("alice").is_ok());
+
+    // 4. Unsupported URL scheme, CRLF injection, and transport metadata checks.
+    assert!(RpcClient::new("ftp://127.0.0.1:8787")
+        .fetch_health()
+        .is_err());
+    assert!(RpcClient::new("127.0.0.1:8787\r\nX-Injected: 1")
+        .fetch_health()
+        .is_err());
+    assert!(RpcClient::new("127.0.0.1:8787").is_loopback());
+    assert!(RpcClient::new("https://localhost:8787").is_loopback());
+    assert!(RpcClient::new("wss://127.0.0.1:8787/api/ws").is_tls());
+    assert!(RpcClient::new("https://localhost:8787").is_transport_encrypted());
+    assert!(!RpcClient::new("10.0.0.5:8787").is_loopback());
+    assert!(!RpcClient::new("10.0.0.5:8787").is_transport_encrypted());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rpc_client_routes_onion_host_through_rfc1928_socks5_without_local_dns() {
+    use std::net::TcpListener;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let upstream_thread = std::thread::spawn(move || {
+        let (mut s, _) = upstream.accept().unwrap();
+        let mut req_buf = [0u8; 512];
+        let n = s.read(&mut req_buf).unwrap();
+        let req_str = std::str::from_utf8(&req_buf[..n]).unwrap();
+        assert!(req_str.contains("GET /api/health HTTP/1.1"));
+        assert!(req_str.contains("Host: example-hidden.onion:8787"));
+        let body = r#"{"status":"ok","mode":"testnet","epoch":1,"next_round":3,"p2p_peers":4,"faucet_enabled":false}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(resp.as_bytes()).unwrap();
+        s.flush().unwrap();
+    });
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let seen_domain = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_domain_ref = std::sync::Arc::clone(&seen_domain);
+    let proxy_thread = std::thread::spawn(move || {
+        let (mut cli, _) = proxy.accept().unwrap();
+        let mut greet = [0u8; 3];
+        cli.read_exact(&mut greet).unwrap();
+        assert_eq!(greet, [0x05, 0x01, 0x00]);
+        cli.write_all(&[0x05, 0x00]).unwrap();
+
+        let mut hdr = [0u8; 4];
+        cli.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 0x05);
+        assert_eq!(hdr[1], 0x01); // CONNECT
+        assert_eq!(
+            hdr[3], 0x03,
+            "domain names/.onion must use ATYP=0x03 remote DNS"
+        );
+        let mut len_b = [0u8; 1];
+        cli.read_exact(&mut len_b).unwrap();
+        let mut dom = vec![0u8; usize::from(len_b[0])];
+        cli.read_exact(&mut dom).unwrap();
+        *seen_domain_ref.lock().unwrap() = String::from_utf8(dom).unwrap();
+        let mut port_b = [0u8; 2];
+        cli.read_exact(&mut port_b).unwrap();
+        assert_eq!(u16::from_be_bytes(port_b), 8787);
+
+        cli.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .unwrap();
+
+        let mut dst = TcpStream::connect(upstream_addr).unwrap();
+        let mut cli_r = cli.try_clone().unwrap();
+        let mut dst_w = dst.try_clone().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok(n) = cli_r.read(&mut buf) {
+                if n > 0 {
+                    let _ = dst_w.write_all(&buf[..n]);
+                    let _ = dst_w.flush();
+                }
+            }
+        });
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = dst.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = cli.write_all(&buf[..n]);
+        }
+        let _ = cli.flush();
+        let _ = t.join();
+    });
+
+    let client =
+        RpcClient::with_socks5_proxy("example-hidden.onion:8787", Some(proxy_addr.to_string()));
+    let health = client
+        .fetch_health()
+        .expect("SOCKS5 routed fetch_health succeeds");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.p2p_peers, 4);
+    assert_eq!(seen_domain.lock().unwrap().as_str(), "example-hidden.onion");
+
+    proxy_thread.join().unwrap();
+    upstream_thread.join().unwrap();
+}
+
+#[test]
+fn rfc6455_accept_vector_and_https_over_socks5_proxy() {
+    use std::net::TcpListener;
+    use veylith_node::http::{ws, HttpServerOptions, TlsServerConfig};
+    use veylith_node::{spawn_http_server_with_options, NodeConfig, NodeEngine, NodeMode};
+
+    // RFC 6455 Section 1.3 normative Sec-WebSocket-Accept vector.
+    assert_eq!(
+        ws::compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+
+    let engine = Arc::new(Mutex::new(
+        NodeEngine::new_with_config(
+            NodeConfig {
+                seed: 20261125,
+                mode: NodeMode::Testnet,
+                enable_faucet: true,
+                faucet_cooldown_secs: 0,
+                max_faucet_vylt: 100,
+                validator_slots: None,
+            },
+            None,
+        )
+        .expect("boot node"),
+    ));
+    let allowed = vec![String::from("origin.veylith.test")];
+    let (tls, cert_pem) = TlsServerConfig::generate_self_signed(&allowed).unwrap();
+    let (node_addr, _nh) = spawn_http_server_with_options(
+        "127.0.0.1:0",
+        HttpServerOptions {
+            tls: Some(tls),
+            allowed_hosts: allowed,
+        },
+        engine,
+    )
+    .unwrap();
+
+    // Untrusted HTTPS client without pinned custom CA must fail TLS handshake cleanly.
+    assert!(
+        RpcClient::new(format!("https://{node_addr}"))
+            .fetch_health()
+            .is_err(),
+        "self-signed node without pinned CA must be rejected"
+    );
+
+    // Domain-fronted WSS client (dialing 127.0.0.1:port edge while sending Host: origin.veylith.test) works end-to-end.
+    let fronted = RpcClient::new("wss://origin.veylith.test")
+        .with_front_domain(Some(node_addr.to_string()))
+        .with_custom_ca_pem(&cert_pem)
+        .unwrap();
+    assert_eq!(fronted.fetch_health().unwrap().status, "ok");
+
+    // Route two sequential RPCs (HTTPS + WSS) through a mock RFC 1928 SOCKS5 proxy to the TLS node.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let proxy_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut cli, _) = proxy.accept().unwrap();
+            let mut greet = [0u8; 3];
+            cli.read_exact(&mut greet).unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x00]);
+            cli.write_all(&[0x05, 0x00]).unwrap();
+
+            let mut hdr = [0u8; 4];
+            cli.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x05);
+            assert_eq!(hdr[1], 0x01);
+            match hdr[3] {
+                0x01 => {
+                    let mut b = [0u8; 6];
+                    cli.read_exact(&mut b).unwrap();
+                }
+                0x03 => {
+                    let mut l = [0u8; 1];
+                    cli.read_exact(&mut l).unwrap();
+                    let mut b = vec![0u8; usize::from(l[0]) + 2];
+                    cli.read_exact(&mut b).unwrap();
+                }
+                _ => panic!("unexpected ATYP"),
+            }
+            cli.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .unwrap();
+
+            let mut dst = TcpStream::connect(node_addr).unwrap();
+            let mut cli_r = cli.try_clone().unwrap();
+            let mut dst_w = dst.try_clone().unwrap();
+            let c2s = std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = cli_r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if dst_w.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = dst_w.flush();
+                }
+                let _ = dst_w.shutdown(std::net::Shutdown::Write);
+            });
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = dst.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if cli.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = cli.flush();
+            }
+            let _ = cli.shutdown(std::net::Shutdown::Write);
+            let _ = c2s.join();
+        }
+    });
+
+    let mut rng = DeterministicRng::from_seed(777);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    let alice_addr = store.get_entry("alice").unwrap().formatted_address();
+
+    let https_socks = RpcClient::with_socks5_proxy(
+        format!("https://localhost:{}", node_addr.port()),
+        Some(proxy_addr.to_string()),
+    )
+    .with_custom_ca_pem(&cert_pem)
+    .unwrap();
+    let faucet_resp = https_socks.request_faucet(&alice_addr, 25).unwrap();
+    assert!(!faucet_resp.tx_digest.is_empty());
+
+    let wss_socks = RpcClient::with_socks5_proxy(
+        format!("wss://localhost:{}", node_addr.port()),
+        Some(proxy_addr.to_string()),
+    )
+    .with_custom_ca_pem(&cert_pem)
+    .unwrap();
+    let state = wss_socks.fetch_state().unwrap();
+    assert_eq!(state.shielded_pool_motes, 25 * MOTES_PER_VYLT);
+
+    proxy_thread.join().unwrap();
+}
+
+#[test]
+fn wallet_submits_shielded_tx_via_two_hop_onion_rpc() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use veylith_net::{DandelionConfig, P2pNode, P2pTransport};
+    use veylith_node::{spawn_http_server, spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode};
+
+    let test_cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+    };
+    let entry_engine = Arc::new(Mutex::new(
+        NodeEngine::new_with_config(test_cfg.clone(), None).expect("boot entry engine"),
+    ));
+    let exit_engine = Arc::new(Mutex::new(
+        NodeEngine::new_with_config(test_cfg, None).expect("boot exit engine"),
+    ));
+
+    let entry_p2p = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::ObfsBridge,
+        301,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .expect("boot entry P2P");
+    let exit_p2p = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::ObfsBridge,
+        302,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .expect("boot exit P2P");
+    let exit_p2p_addr = exit_p2p.local_addr();
+    let exit_pk = exit_p2p.onion_pubkey();
+    entry_p2p
+        .add_bridge_peer(exit_p2p_addr, exit_pk)
+        .expect("register exit bridge peer on entry");
+
+    entry_engine.lock().unwrap().attach_p2p(Arc::new(entry_p2p));
+    exit_engine.lock().unwrap().attach_p2p(Arc::new(exit_p2p));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sync_handle = spawn_p2p_sync_loop(Arc::clone(&exit_engine), Arc::clone(&shutdown));
+
+    let (entry_http_addr, _entry_h) =
+        spawn_http_server("127.0.0.1:0", Arc::clone(&entry_engine)).expect("entry http");
+    let (exit_http_addr, _exit_h) =
+        spawn_http_server("127.0.0.1:0", Arc::clone(&exit_engine)).expect("exit http");
+
+    let entry_client = RpcClient::new(format!("http://{entry_http_addr}"));
+    let exit_client = RpcClient::new(format!("http://{exit_http_addr}"));
+
+    let entry_health = entry_client.fetch_health().expect("entry health");
+    let exit_health = exit_client.fetch_health().expect("exit health");
+    let entry_pk = decode_hex32(
+        entry_health
+            .onion_pubkey
+            .as_deref()
+            .expect("entry advertises onion_pubkey"),
+    )
+    .expect("valid entry onion pubkey");
+    let exit_pk_from_health = decode_hex32(
+        exit_health
+            .onion_pubkey
+            .as_deref()
+            .expect("exit advertises onion_pubkey"),
+    )
+    .expect("valid exit onion pubkey");
+    assert_eq!(exit_pk_from_health, exit_pk);
+
+    let mut rng = DeterministicRng::from_seed(9494);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    store.create_wallet(&mut rng, "bob").unwrap();
+    let alice_kp = store.get_keypair("alice").unwrap();
+    let bob_kp = store.get_keypair("bob").unwrap();
+    let alice_addr = store.get_entry("alice").unwrap().formatted_address();
+
+    exit_client
+        .request_faucet(&alice_addr, 30)
+        .expect("fund alice on exit");
+
+    let tx1 = build_shielded_send_tx(
+        &mut rng,
+        &exit_client,
+        &alice_kp,
+        &bob_kp.address(),
+        10 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "onion-2hop",
+    )
+    .expect("build tx1");
+
+    let route2 = vec![
+        OnionHop {
+            node_pubkey: entry_pk,
+            next_addr: Some(exit_p2p_addr.to_string()),
+        },
+        OnionHop {
+            node_pubkey: exit_pk,
+            next_addr: None,
+        },
+    ];
+    let resp1 = entry_client
+        .submit_tx_via_onion(&route2, &tx1)
+        .expect("submit 2-hop onion tx");
+    assert_eq!(resp1, OnionSubmitResponse::Relayed);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut bob_received = 0u64;
+    while Instant::now() < deadline {
+        let notes = exit_client.fetch_notes().expect("fetch exit notes");
+        bob_received = scan_notes(&bob_kp, &notes)
+            .into_iter()
+            .filter(|n| !n.spent)
+            .map(|n| n.value_motes)
+            .sum();
+        if bob_received == 10 * MOTES_PER_VYLT && !notes.spent_nullifiers.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        bob_received,
+        10 * MOTES_PER_VYLT,
+        "2-hop onion tx must settle on exit ledger"
+    );
+    assert!(
+        entry_engine
+            .lock()
+            .unwrap()
+            .ledger
+            .spent_nullifiers
+            .is_empty(),
+        "entry relay must not see or apply inner tx"
+    );
+
+    // Also verify single-hop direct onion exit via POST /api/onion returns Committed(resp).
+    let tx2 = build_shielded_send_tx(
+        &mut rng,
+        &exit_client,
+        &alice_kp,
+        &bob_kp.address(),
+        5 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "onion-1hop",
+    )
+    .expect("build tx2");
+    let resp2 = exit_client
+        .submit_tx_via_onion(
+            &[OnionHop {
+                node_pubkey: exit_pk,
+                next_addr: None,
+            }],
+            &tx2,
+        )
+        .expect("submit 1-hop onion tx");
+    match resp2 {
+        OnionSubmitResponse::Committed(sub) => {
+            assert!(!sub.tx_digest.is_empty());
+        }
+        OnionSubmitResponse::Relayed => panic!("expected Committed response on exit hop"),
+    }
+    let notes2 = exit_client.fetch_notes().expect("fetch exit notes 2");
+    let bob_total: u64 = scan_notes(&bob_kp, &notes2)
+        .into_iter()
+        .filter(|n| !n.spent)
+        .map(|n| n.value_motes)
+        .sum();
+    assert_eq!(bob_total, 15 * MOTES_PER_VYLT);
+
+    shutdown.store(true, Ordering::Release);
+    let _ = sync_handle.join();
+}
+
+#[test]
+fn live_wallet_ring_shielded_and_bridge_rendezvous_e2e() {
+    use veylith_crypto::onion::OnionKeypair;
+    use veylith_net::BridgeKeypair;
+    use veylith_node::{NodeConfig, NodeMode};
+
+    let engine = Arc::new(Mutex::new(
+        NodeEngine::new_with_config(
+            NodeConfig {
+                seed: 6161,
+                mode: NodeMode::Testnet,
+                enable_faucet: true,
+                faucet_cooldown_secs: 0,
+                max_faucet_vylt: 100,
+                validator_slots: None,
+            },
+            None,
+        )
+        .expect("boot node"),
+    ));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind http");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut rng = DeterministicRng::from_seed(7171);
+    let bridge_kp = BridgeKeypair::generate(&mut rng);
+    let onion_kp = OnionKeypair::generate(&mut rng);
+    let ticket = BridgeTicket::sign(
+        &mut rng,
+        &bridge_kp,
+        onion_kp.public(),
+        String::from("bridge-relay.example:9443"),
+        String::from("obfs-bridge"),
+        current_unix_secs(),
+        3_600,
+    )
+    .unwrap();
+    let ann = client.announce_bridge(&ticket).expect("announce bridge");
+    assert!(ann.accepted);
+    let listed = client.fetch_bridges().expect("fetch verified bridges");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].endpoint, "bridge-relay.example:9443");
+
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    store.create_wallet(&mut rng, "bob").unwrap();
+    let alice = store.get_keypair("alice").unwrap();
+    let bob = store.get_keypair("bob").unwrap();
+    let alice_addr = store.get_entry("alice").unwrap().formatted_address();
+
+    // Mint 10 decoy/faucet notes on-chain so ring_size = 8 is available.
+    client.request_faucet(&alice_addr, 50).unwrap();
+    for _ in 0..9 {
+        let decoy = StealthKeypair::generate(&mut rng);
+        let decoy_addr = format!(
+            "{}:{}",
+            encode_hex(&decoy.address().view_pk),
+            encode_hex(&decoy.address().spend_pk)
+        );
+        client.request_faucet(&decoy_addr, 5).unwrap();
+    }
+
+    let ring_tx = build_ring_shielded_send_tx(
+        &mut rng,
+        &client,
+        &alice,
+        &bob.address(),
+        12 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "hidden-leaf-e2e",
+        8,
+    )
+    .expect("build RingShielded tx");
+    match &ring_tx {
+        VeyTx::RingShielded { inputs, .. } => assert_eq!(inputs[0].ring_indices.len(), 8),
+        _ => panic!("expected RingShielded variant"),
+    }
+    client.submit_tx(&ring_tx).expect("commit RingShielded tx");
+
+    let notes = client.fetch_notes().unwrap();
+    let bob_notes = scan_notes(&bob, &notes);
+    assert_eq!(bob_notes.len(), 1);
+    assert_eq!(bob_notes[0].value_motes, 12 * MOTES_PER_VYLT);
+    assert_eq!(bob_notes[0].memo_text, "hidden-leaf-e2e");
+}
+
+#[test]
+fn live_wallet_unshield_transparent_transfer_and_reshield_e2e() {
+    let engine = Arc::new(Mutex::new(NodeEngine::new(424242).expect("boot node")));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut rng = DeterministicRng::from_seed(5555);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    store.create_wallet(&mut rng, "exchange").unwrap();
+
+    let alice = store.get_keypair("alice").unwrap();
+    let alice_stealth_addr = store.get_entry("alice").unwrap().formatted_address();
+    let alice_pub = store
+        .get_entry("alice")
+        .unwrap()
+        .transparent_keypair()
+        .unwrap();
+    let exch_pub_addr = store
+        .get_entry("exchange")
+        .unwrap()
+        .public_address()
+        .unwrap();
+    let exch_pk = store.resolve_transparent_pubkey(&exch_pub_addr).unwrap();
+    let bob_custody = TransparentKeypair::generate(&mut rng);
+
+    client
+        .request_faucet(&alice_stealth_addr, 80)
+        .expect("faucet");
+
+    // 1) Alice unshields 50 VYLT to exchange deposit address with memo_tag 90001.
+    let unshield_amt = 50 * MOTES_PER_VYLT;
+    let tx_u = build_unshield_tx(
+        &mut rng,
+        &client,
+        &alice,
+        exch_pk,
+        unshield_amt,
+        Some(90_001),
+        DEFAULT_FEE_MOTES,
+    )
+    .expect("build_unshield_tx");
+    let resp_u = client.submit_tx(&tx_u).expect("submit unshield");
+    let rec_u = client.fetch_tx(&resp_u.tx_digest).expect("fetch_tx");
+    assert_eq!(rec_u.kind, "Unshield");
+
+    let exch_acct = client
+        .fetch_transparent_account(&exch_pub_addr)
+        .expect("fetch exchange account");
+    assert_eq!(exch_acct.balance_motes, unshield_amt);
+    assert_eq!(exch_acct.nonce, 0);
+    assert_eq!(exch_acct.recent_txs.len(), 1);
+    assert_eq!(exch_acct.recent_txs[0].memo_tag, Some(90_001));
+
+    // 2) Exchange transfers 30 VYLT to Alice's public address and 5 VYLT to cold custody.
+    let exch_kp = store
+        .get_entry("exchange")
+        .unwrap()
+        .transparent_keypair()
+        .unwrap();
+    let tx_t = build_transparent_send_tx(
+        &mut rng,
+        &client,
+        &exch_kp,
+        alice_pub.public_key(),
+        30 * MOTES_PER_VYLT,
+        Some(7),
+        DEFAULT_FEE_MOTES,
+    )
+    .expect("build_transparent_send_tx");
+    client.submit_tx(&tx_t).expect("submit transparent send");
+
+    let tx_cold = build_transparent_send_tx(
+        &mut rng,
+        &client,
+        &exch_kp,
+        bob_custody.public_key(),
+        5 * MOTES_PER_VYLT,
+        None,
+        DEFAULT_FEE_MOTES,
+    )
+    .expect("build cold sweep");
+    client.submit_tx(&tx_cold).expect("submit cold sweep");
+
+    let exch_after = client.fetch_transparent_account(&exch_pub_addr).unwrap();
+    assert_eq!(exch_after.nonce, 2);
+    assert_eq!(
+        exch_after.balance_motes,
+        unshield_amt - 35 * MOTES_PER_VYLT - 2 * DEFAULT_FEE_MOTES
+    );
+
+    // 3) Alice shields 20 VYLT from her public address back into shielded notes.
+    let shield_amt = 20 * MOTES_PER_VYLT;
+    let tx_s = build_shield_from_public_tx(
+        &mut rng,
+        &client,
+        &alice_pub,
+        &alice.address(),
+        shield_amt,
+        DEFAULT_FEE_MOTES,
+        "deposit-to-private",
+    )
+    .expect("build_shield_from_public_tx");
+    client.submit_tx(&tx_s).expect("submit shield from public");
+
+    let alice_pub_after = client
+        .fetch_transparent_account(&alice_pub.address())
+        .unwrap();
+    assert_eq!(alice_pub_after.nonce, 1);
+    assert_eq!(
+        alice_pub_after.balance_motes,
+        30 * MOTES_PER_VYLT - shield_amt - DEFAULT_FEE_MOTES
+    );
+
+    let notes = client.fetch_notes().unwrap();
+    let alice_unspent: u64 = scan_notes(&alice, &notes)
+        .into_iter()
+        .filter(|n| !n.spent)
+        .map(|n| n.value_motes)
+        .sum();
+    assert_eq!(
+        alice_unspent,
+        (80 * MOTES_PER_VYLT - unshield_amt - DEFAULT_FEE_MOTES) + shield_amt
+    );
+}

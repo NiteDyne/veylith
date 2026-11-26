@@ -1,0 +1,20 @@
+[package]
+name = "veylith-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+curve25519-dalek.workspace = true
+rand_core.workspace = true
+serde_json.workspace = true
+veylith-consensus.workspace = true
+veylith-crypto.workspace = true
+veylith-ledger.workspace = true
+veylith-net.workspace = true
+veylith-node.workspace = true
+veylith-prover.workspace = true
+veylith-storage.workspace = true
+
+[lints]
+workspace = true

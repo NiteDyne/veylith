@@ -1,0 +1,15 @@
+[package]
+name = "veylith-explorer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+veylith-crypto.workspace = true
+veylith-node.workspace = true
+veylith-wallet.workspace = true
+
+[lints]
+workspace = true
