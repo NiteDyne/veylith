@@ -6,6 +6,8 @@ members = [
     "crates/veylith-ledger",
     "crates/veylith-consensus",
     "crates/veylith-storage",
+    "crates/veylith-net",
+    "crates/veylith-node",
 ]
 
 [workspace.package]
@@ -45,6 +47,8 @@ veylith-crypto = { path = "crates/veylith-crypto" }
 veylith-ledger = { path = "crates/veylith-ledger" }
 veylith-consensus = { path = "crates/veylith-consensus" }
 veylith-storage = { path = "crates/veylith-storage" }
+veylith-net = { path = "crates/veylith-net" }
+veylith-node = { path = "crates/veylith-node" }
 veylith-prover = { path = "crates/veylith-prover" }
 
 # Optimize constant-time curve arithmetic, BLAKE3, and Plonky3 arithmetic/LDE in dev/test builds so test suites stay responsive.

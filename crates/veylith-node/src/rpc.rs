@@ -1,0 +1,742 @@
+//! HTTP/HTTPS/WebSocket JSON-RPC transport adapters for `NodeEngine`.
+
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use veylith_crypto::onion::{peel_onion_packet, OnionPacket, OnionPeelResult};
+use veylith_crypto::{decode_hex32, parse_transparent_address};
+use veylith_ledger::{VerifiedCryptoTx, VeyTx};
+use veylith_net::BridgeTicket;
+
+use crate::engine::{NodeEngine, PendingGossipBatch};
+use crate::http;
+use crate::types::{
+    DemoDiscloseRequest, DemoSendRequest, DemoShieldRequest, FaucetRequest, NodeMode,
+    OnionSubmitResponse, VerifyDisclosureRequest,
+};
+use crate::{MAX_BATCH_TXS, MAX_HTTP_BODY_BYTES};
+
+const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
+
+struct RpcReply {
+    status_code: u16,
+    status_line: &'static str,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl RpcReply {
+    fn json_err(status_code: u16, status_line: &'static str, msg: &str) -> Self {
+        Self {
+            status_code,
+            status_line,
+            content_type: "application/json",
+            body: serde_json::json!({ "error": msg }).to_string().into_bytes(),
+        }
+    }
+
+    fn json_ok<T: Serialize>(value: &T) -> Self {
+        match serde_json::to_vec(value) {
+            Ok(body) => Self {
+                status_code: 200,
+                status_line: "200 OK",
+                content_type: "application/json",
+                body,
+            },
+            Err(e) => Self::json_err(
+                500,
+                "500 Internal Server Error",
+                &format!("json serialize failed: {e}"),
+            ),
+        }
+    }
+
+    fn from_engine_err(status_line: &'static str, msg: String) -> Self {
+        Self::json_err(status_code_from_line(status_line), status_line, &msg)
+    }
+
+    fn poisoned_lock() -> Self {
+        Self::json_err(500, "500 Internal Server Error", "poisoned lock")
+    }
+}
+
+fn status_code_from_line(status_line: &str) -> u16 {
+    status_line
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(400)
+}
+
+fn is_binary_content_type(req: &http::HttpRequest) -> bool {
+    req.header("content-type")
+        .and_then(|v| v.split(';').next())
+        .map(|m| m.trim().eq_ignore_ascii_case("application/octet-stream"))
+        .unwrap_or(false)
+}
+
+fn requester_ip_key(req: &http::HttpRequest) -> String {
+    req.peer_addr
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| String::from("local"))
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+}
+
+fn dispatch_node_rpc(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    if let Err((status_line, msg)) = http::validate_post_security(req) {
+        return RpcReply::json_err(status_code_from_line(status_line), status_line, msg);
+    }
+
+    if req.path.starts_with("/api/demo/") && req.path != "/api/demo/verify_disclosure" {
+        let is_testnet = engine
+            .lock()
+            .map(|g| g.mode() == NodeMode::Testnet)
+            .unwrap_or(true);
+        if is_testnet {
+            return RpcReply::json_err(
+                403,
+                "403 Forbidden",
+                "demo endpoints are disabled in testnet mode",
+            );
+        }
+    }
+
+    match req.method.as_str() {
+        "GET" => dispatch_get_rpc(&req.path, &req.query, engine),
+        "POST" => dispatch_post_rpc(req, engine),
+        _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),
+    }
+}
+
+fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    match path {
+        "/" => {
+            let mode = engine.lock().map(|g| g.mode()).unwrap_or(NodeMode::Testnet);
+            match mode {
+                NodeMode::Demo => RpcReply {
+                    status_code: 200,
+                    status_line: "200 OK",
+                    content_type: "text/html; charset=utf-8",
+                    body: EMBEDDED_UI_HTML.as_bytes().to_vec(),
+                },
+                NodeMode::Testnet => {
+                    let Ok(guard) = engine.lock() else {
+                        return RpcReply::poisoned_lock();
+                    };
+                    RpcReply::json_ok(&guard.health_snapshot())
+                }
+            }
+        }
+        "/api/health" => {
+            let Ok(guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            RpcReply::json_ok(&guard.health_snapshot())
+        }
+        "/api/state" => {
+            let Ok(guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            RpcReply::json_ok(&guard.state_snapshot())
+        }
+        "/api/notes" => {
+            let Ok(guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            RpcReply::json_ok(&guard.notes_snapshot())
+        }
+        "/api/proof" => {
+            let Some(leaf_index) = query_param(query, "leaf_index").and_then(|s| s.parse().ok())
+            else {
+                return RpcReply::json_err(400, "400 Bad Request", "missing or invalid leaf_index");
+            };
+            let Ok(guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.merkle_proof(leaf_index) {
+                Ok(resp) => RpcReply::json_ok(&resp),
+                Err(e) => RpcReply::json_err(404, "404 Not Found", &e),
+            }
+        }
+        "/api/account" => {
+            let addr_raw = query_param(query, "address").unwrap_or("").trim();
+            let pubkey = match parse_transparent_address(addr_raw) {
+                Ok(pk) => pk,
+                Err(e) => {
+                    return RpcReply::json_err(
+                        400,
+                        "400 Bad Request",
+                        &format!("invalid transparent address: {e}"),
+                    );
+                }
+            };
+            let Ok(guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            RpcReply::json_ok(&guard.transparent_account_snapshot(&pubkey))
+        }
+        "/api/tx" => {
+            let digest_raw = query_param(query, "digest").unwrap_or("").trim();
+            let Some(digest) = decode_hex32(digest_raw) else {
+                return RpcReply::json_err(400, "400 Bad Request", "missing or invalid tx digest");
+            };
+            let Ok(guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.tx_by_digest(&digest) {
+                Some(rec) => RpcReply::json_ok(&rec),
+                None => RpcReply::json_err(404, "404 Not Found", "transaction digest not found"),
+            }
+        }
+        "/api/bridges" => {
+            let Ok(mut guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            RpcReply::json_ok(&guard.list_bridges())
+        }
+        _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),
+    }
+}
+
+fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    match req.path.as_str() {
+        "/api/tx" => handle_post_tx(req, engine),
+        "/api/tx/batch" => handle_post_tx_batch(req, engine),
+        "/api/onion" => handle_post_onion(req, engine),
+        "/api/bridges/announce" => handle_post_bridge_announce(req, engine),
+        "/api/faucet" => handle_post_faucet(req, engine),
+        "/api/verify_disclosure" | "/api/demo/verify_disclosure" => {
+            handle_post_verify_disclosure(&req.body, engine)
+        }
+        "/api/demo/shield"
+        | "/api/demo/send"
+        | "/api/demo/disclose"
+        | "/api/demo/equivocate"
+        | "/api/demo/step_round" => handle_demo_post(&req.path, &req.body, engine),
+        _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),
+    }
+}
+
+fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    let tx = if is_binary_content_type(req) {
+        match VeyTx::decode_binary(&req.body) {
+            Ok(tx) => tx,
+            Err(e) => {
+                return RpcReply::json_err(
+                    400,
+                    "400 Bad Request",
+                    &format!("invalid binary VeyTx: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_slice::<VeyTx>(&req.body) {
+            Ok(tx) => tx,
+            Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid VeyTx JSON"),
+        }
+    };
+    let vtx = match VerifiedCryptoTx::verify(tx) {
+        Ok(v) => v,
+        Err(e) => {
+            return RpcReply::json_err(
+                400,
+                "400 Bad Request",
+                &format!("ledger rejected transaction: {e}"),
+            );
+        }
+    };
+    submit_verified_tx_rpc(engine, vtx).map_or_else(
+        |(status, msg)| RpcReply::from_engine_err(status, msg),
+        |(resp, gossip)| {
+            gossip.flush();
+            RpcReply::json_ok(&resp)
+        },
+    )
+}
+
+fn submit_verified_tx_rpc(
+    engine: &Arc<Mutex<NodeEngine>>,
+    vtx: VerifiedCryptoTx,
+) -> Result<(crate::types::SubmitTxResponse, PendingGossipBatch), (&'static str, String)> {
+    let Ok(mut guard) = engine.lock() else {
+        return Err(("500 Internal Server Error", String::from("poisoned lock")));
+    };
+    guard.submit_public_tx_verified_deferred(vtx)
+}
+
+fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    let txs = if is_binary_content_type(req) {
+        match VeyTx::decode_batch_binary(&req.body, MAX_BATCH_TXS) {
+            Ok(v) => v,
+            Err(e) => {
+                return RpcReply::json_err(
+                    400,
+                    "400 Bad Request",
+                    &format!("invalid binary tx batch: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_slice::<Vec<VeyTx>>(&req.body) {
+            Ok(v) if v.len() <= MAX_BATCH_TXS => v,
+            Ok(v) => {
+                return RpcReply::json_err(
+                    400,
+                    "400 Bad Request",
+                    &format!("batch size {} exceeds maximum {MAX_BATCH_TXS}", v.len()),
+                );
+            }
+            Err(_) => {
+                return RpcReply::json_err(400, "400 Bad Request", "invalid VeyTx batch JSON");
+            }
+        }
+    };
+    if txs.is_empty() {
+        return RpcReply::json_err(400, "400 Bad Request", "tx batch cannot be empty");
+    }
+
+    let verified_results = VerifiedCryptoTx::verify_batch_parallel(txs);
+    let mut valid = Vec::with_capacity(verified_results.len());
+    let mut pre_rejected = 0usize;
+    for res in verified_results {
+        match res {
+            Ok(v) => valid.push(v),
+            Err(_) => pre_rejected += 1,
+        }
+    }
+    if valid.is_empty() {
+        return RpcReply::json_err(
+            400,
+            "400 Bad Request",
+            "all transactions in batch failed cryptographic verification",
+        );
+    }
+
+    let result = {
+        let Ok(mut guard) = engine.lock() else {
+            return RpcReply::poisoned_lock();
+        };
+        guard.submit_verified_batch_deferred(valid, true, true)
+    };
+    match result {
+        Ok((mut resp, gossip)) => {
+            resp.rejected = resp.rejected.saturating_add(pre_rejected);
+            gossip.flush();
+            RpcReply::json_ok(&resp)
+        }
+        Err((status, msg)) => RpcReply::from_engine_err(status, msg),
+    }
+}
+
+fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    let requester_key = requester_ip_key(req);
+    let (onion_key, p2p_opt) = {
+        let Ok(mut guard) = engine.lock() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.check_onion_rate_limit(&requester_key) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+        (guard.active_onion_keypair(), guard.p2p_node())
+    };
+
+    let packet = if is_binary_content_type(req) {
+        match OnionPacket::decode_bytes(&req.body) {
+            Ok(pkt) => pkt,
+            Err(e) => {
+                return RpcReply::json_err(
+                    400,
+                    "400 Bad Request",
+                    &format!("invalid binary onion packet: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_slice::<OnionPacket>(&req.body) {
+            Ok(pkt) => pkt,
+            Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid onion JSON"),
+        }
+    };
+
+    let peel_result = match peel_onion_packet(&onion_key, &packet) {
+        Ok(res) => res,
+        Err(e) => {
+            return RpcReply::json_err(
+                400,
+                "400 Bad Request",
+                &format!("onion peel rejected: {e}"),
+            );
+        }
+    };
+    let replay_tag = match &peel_result {
+        OnionPeelResult::Forward { replay_tag, .. } | OnionPeelResult::Exit { replay_tag, .. } => {
+            *replay_tag
+        }
+    };
+    let fresh_tag = {
+        let Ok(mut guard) = engine.lock() else {
+            return RpcReply::poisoned_lock();
+        };
+        guard.record_onion_tag(replay_tag)
+    };
+    if !fresh_tag {
+        return RpcReply::json_err(409, "409 Conflict", "duplicate onion replay tag rejected");
+    }
+
+    match peel_result {
+        OnionPeelResult::Forward {
+            next_addr,
+            packet: inner_pkt,
+            ..
+        } => {
+            let Ok(next_sock) = next_addr.parse::<SocketAddr>() else {
+                return RpcReply::json_err(400, "400 Bad Request", "invalid onion next_addr");
+            };
+            if next_sock.port() == 0
+                || next_sock.ip().is_unspecified()
+                || next_sock.ip().is_multicast()
+            {
+                return RpcReply::json_err(
+                    400,
+                    "400 Bad Request",
+                    "invalid onion relay destination address",
+                );
+            }
+            let Some(p2p) = p2p_opt else {
+                return RpcReply::json_err(
+                    503,
+                    "503 Service Unavailable",
+                    "P2P relay is disabled on this node",
+                );
+            };
+            if !p2p.local_addr().ip().is_loopback() && next_sock.ip().is_loopback() {
+                return RpcReply::json_err(
+                    400,
+                    "400 Bad Request",
+                    "loopback onion relay target disallowed on public P2P bind",
+                );
+            }
+            if !p2p.is_known_relay_peer(&next_sock) {
+                return RpcReply::json_err(
+                    403,
+                    "403 Forbidden",
+                    "onion relay target is not a registered or discovered peer",
+                );
+            }
+            if let Err(e) = p2p.send_onion_packet(&next_sock, *inner_pkt) {
+                return RpcReply::json_err(
+                    502,
+                    "502 Bad Gateway",
+                    &format!("onion relay forward failed: {e}"),
+                );
+            }
+            RpcReply::json_ok(&OnionSubmitResponse::Relayed)
+        }
+        OnionPeelResult::Exit { payload, .. } => {
+            let tx = match VeyTx::decode_binary(&payload) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    return RpcReply::json_err(
+                        400,
+                        "400 Bad Request",
+                        &format!("invalid binary VeyTx inside onion exit: {e}"),
+                    );
+                }
+            };
+            let vtx = match VerifiedCryptoTx::verify(tx) {
+                Ok(v) => v,
+                Err(e) => {
+                    return RpcReply::json_err(
+                        400,
+                        "400 Bad Request",
+                        &format!("ledger rejected onion tx: {e}"),
+                    );
+                }
+            };
+            submit_verified_tx_rpc(engine, vtx).map_or_else(
+                |(status, msg)| RpcReply::from_engine_err(status, msg),
+                |(resp, gossip)| {
+                    gossip.flush();
+                    RpcReply::json_ok(&OnionSubmitResponse::Committed(resp))
+                },
+            )
+        }
+    }
+}
+
+fn handle_post_bridge_announce(
+    req: &http::HttpRequest,
+    engine: &Arc<Mutex<NodeEngine>>,
+) -> RpcReply {
+    let Ok(ticket) = serde_json::from_slice::<BridgeTicket>(&req.body) else {
+        return RpcReply::json_err(400, "400 Bad Request", "invalid BridgeTicket JSON");
+    };
+    let requester_key = requester_ip_key(req);
+    let result = {
+        let Ok(mut guard) = engine.lock() else {
+            return RpcReply::poisoned_lock();
+        };
+        guard.announce_bridge_with_limit(&requester_key, ticket)
+    };
+    match result {
+        Ok(resp) => RpcReply::json_ok(&resp),
+        Err((status, msg)) => RpcReply::from_engine_err(status, msg),
+    }
+}
+
+fn handle_post_faucet(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    let Ok(freq) = serde_json::from_slice::<FaucetRequest>(&req.body) else {
+        return RpcReply::json_err(400, "400 Bad Request", "invalid faucet request JSON");
+    };
+    let requester_key = requester_ip_key(req);
+    let amount = freq.amount_vylt.unwrap_or(100);
+    let result = {
+        let Ok(mut guard) = engine.lock() else {
+            return RpcReply::poisoned_lock();
+        };
+        guard.faucet_shield_with_status_deferred(&requester_key, &freq.address, amount)
+    };
+    match result {
+        Ok((resp, gossip)) => {
+            gossip.flush();
+            RpcReply::json_ok(&resp)
+        }
+        Err((status, msg)) => RpcReply::from_engine_err(status, msg),
+    }
+}
+
+fn handle_post_verify_disclosure(body: &[u8], engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(body) else {
+        return RpcReply::json_err(400, "400 Bad Request", "invalid verify_disclosure JSON");
+    };
+    let Ok(guard) = engine.lock() else {
+        return RpcReply::poisoned_lock();
+    };
+    match guard.verify_disclosure(&vreq) {
+        Ok(resp) => RpcReply::json_ok(&resp),
+        Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+    }
+}
+
+fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+    match path {
+        "/api/demo/shield" => {
+            let Ok(sreq) = serde_json::from_slice::<DemoShieldRequest>(body) else {
+                return RpcReply::json_err(400, "400 Bad Request", "invalid shield request JSON");
+            };
+            let Ok(mut guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.demo_shield(
+                &sreq.wallet,
+                sreq.amount_vylt,
+                sreq.memo.as_deref().unwrap_or("ops-float-shield"),
+            ) {
+                Ok(resp) => RpcReply::json_ok(&resp),
+                Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+            }
+        }
+        "/api/demo/send" => {
+            let Ok(sreq) = serde_json::from_slice::<DemoSendRequest>(body) else {
+                return RpcReply::json_err(400, "400 Bad Request", "invalid send request JSON");
+            };
+            let Ok(mut guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.demo_send(
+                &sreq.from,
+                &sreq.to,
+                sreq.amount_vylt,
+                sreq.memo.as_deref().unwrap_or(""),
+            ) {
+                Ok(resp) => RpcReply::json_ok(&resp),
+                Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+            }
+        }
+        "/api/demo/disclose" => {
+            let Ok(dreq) = serde_json::from_slice::<DemoDiscloseRequest>(body) else {
+                return RpcReply::json_err(400, "400 Bad Request", "invalid disclose request JSON");
+            };
+            let Ok(mut guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.demo_disclose(&dreq.wallet, dreq.leaf_index, &dreq.auditor) {
+                Ok(resp) => RpcReply::json_ok(&resp),
+                Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+            }
+        }
+        "/api/demo/equivocate" => {
+            let Ok(mut guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.trigger_equivocation() {
+                Ok(resp) => RpcReply::json_ok(&resp),
+                Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+            }
+        }
+        "/api/demo/step_round" => {
+            let Ok(mut guard) = engine.lock() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.advance_round(&[]) {
+                Ok(round) => RpcReply::json_ok(&serde_json::json!({ "round": round })),
+                Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+            }
+        }
+        _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),
+    }
+}
+
+fn handle_node_ws_upgrade(
+    req: &http::HttpRequest,
+    stream: &mut http::ServerStream,
+    engine: &Arc<Mutex<NodeEngine>>,
+    allowed_hosts: &[String],
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let accept_val = match http::validate_ws_upgrade_security(req, allowed_hosts) {
+        Ok(a) => a,
+        Err((status, msg)) => return http::json_err(stream, status, msg),
+    };
+    let upgrade_hdr = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_val}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n"
+    );
+    stream.write_all(upgrade_hdr.as_bytes())?;
+    stream.flush()?;
+
+    let _ = stream.set_read_timeout(Some(http::WS_IDLE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let origin_peer = req.peer_addr;
+    let host_hdr = req.header("host").map(str::to_owned);
+
+    while let Ok(frame) = http::ws::read_ws_frame(stream, MAX_HTTP_BODY_BYTES, true) {
+        match frame.opcode {
+            http::ws::OP_CLOSE => {
+                let _ = http::ws::write_ws_frame(stream, http::ws::OP_CLOSE, &[], None);
+                break;
+            }
+            http::ws::OP_PING => {
+                if http::ws::write_ws_frame(stream, http::ws::OP_PONG, &frame.payload, None)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            http::ws::OP_BINARY => {
+                let reply =
+                    match http::ws::decode_rpc_ws_request(&frame.payload, MAX_HTTP_BODY_BYTES) {
+                        Ok((inner_method, path_and_query, ct, inner_body)) => {
+                            let (inner_path, inner_query) = path_and_query
+                                .split_once('?')
+                                .unwrap_or((&path_and_query, ""));
+                            if inner_path == "/api/ws" {
+                                RpcReply::json_err(
+                                    400,
+                                    "400 Bad Request",
+                                    "nested websocket upgrade disallowed",
+                                )
+                            } else {
+                                let mut headers = Vec::new();
+                                if let Some(h) = &host_hdr {
+                                    headers.push((String::from("Host"), h.clone()));
+                                }
+                                if inner_method == "POST" {
+                                    headers.push((String::from("Content-Type"), ct.to_owned()));
+                                }
+                                let inner_req = http::HttpRequest {
+                                    method: inner_method.to_owned(),
+                                    path: inner_path.to_owned(),
+                                    query: inner_query.to_owned(),
+                                    headers,
+                                    body: inner_body,
+                                    peer_addr: origin_peer,
+                                };
+                                dispatch_node_rpc(&inner_req, engine)
+                            }
+                        }
+                        Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+                    };
+                let Ok(out_payload) =
+                    http::ws::encode_rpc_ws_response(reply.status_code, &reply.body)
+                else {
+                    break;
+                };
+                if http::ws::write_ws_frame(stream, http::ws::OP_BINARY, &out_payload, None)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            _ => {
+                let _ = http::ws::write_ws_frame(stream, http::ws::OP_CLOSE, &[], None);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_node_request(
+    req: http::HttpRequest,
+    stream: &mut http::ServerStream,
+    engine: &Arc<Mutex<NodeEngine>>,
+    allowed_hosts: &[String],
+) -> std::io::Result<()> {
+    if req.method == "GET" && req.path == "/api/ws" {
+        return handle_node_ws_upgrade(&req, stream, engine, allowed_hosts);
+    }
+    let reply = dispatch_node_rpc(&req, engine);
+    http::write_http_response(stream, reply.status_line, reply.content_type, &reply.body)
+}
+
+/// Runs the blocking HTTP/HTTPS/WebSocket node server on `bind_addr` with custom `options`.
+pub fn run_http_server_with_options(
+    bind_addr: &str,
+    options: http::HttpServerOptions,
+    engine: Arc<Mutex<NodeEngine>>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    let allowed = options.allowed_hosts.clone();
+    http::serve_http_with_options(
+        listener,
+        MAX_HTTP_BODY_BYTES,
+        options,
+        move |req, stream| handle_node_request(req, stream, &engine, &allowed),
+    )
+}
+
+/// Spawns the HTTP/HTTPS/WebSocket node server on a background thread with custom `options`.
+pub fn spawn_http_server_with_options(
+    bind_addr: &str,
+    options: http::HttpServerOptions,
+    engine: Arc<Mutex<NodeEngine>>,
+) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    let allowed = options.allowed_hosts.clone();
+    http::spawn_http_with_options(
+        bind_addr,
+        MAX_HTTP_BODY_BYTES,
+        options,
+        move |req, stream| handle_node_request(req, stream, &engine, &allowed),
+    )
+}
+
+/// Runs the blocking HTTP/JSON-RPC node server on `bind_addr`.
+pub fn run_http_server(bind_addr: &str, engine: Arc<Mutex<NodeEngine>>) -> std::io::Result<()> {
+    run_http_server_with_options(bind_addr, http::HttpServerOptions::default(), engine)
+}
+
+/// Spawns the HTTP/JSON-RPC node server on a background thread and returns its bound socket address.
+pub fn spawn_http_server(
+    bind_addr: &str,
+    engine: Arc<Mutex<NodeEngine>>,
+) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    spawn_http_server_with_options(bind_addr, http::HttpServerOptions::default(), engine)
+}

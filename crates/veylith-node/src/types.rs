@@ -1,0 +1,336 @@
+//! Public configuration and JSON-RPC DTO types for `veylith-node`.
+
+use serde::{Deserialize, Serialize};
+use veylith_crypto::{
+    decode_hex32, is_valid_non_identity_point, MerkleProof, PaymentDisclosureProof, StealthAddress,
+};
+use veylith_ledger::ShieldedOutput;
+use veylith_net::BridgeTicket;
+/// Runtime mode controlling whether demo key-holding endpoints are exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeMode {
+    Demo,
+    Testnet,
+}
+
+/// Configuration for booting `NodeEngine`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeConfig {
+    pub seed: u64,
+    pub mode: NodeMode,
+    pub enable_faucet: bool,
+    pub faucet_cooldown_secs: u64,
+    pub max_faucet_vylt: u64,
+    pub validator_slots: Option<Vec<usize>>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            seed: 20261125,
+            mode: NodeMode::Demo,
+            enable_faucet: true,
+            faucet_cooldown_secs: 60,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+        }
+    }
+}
+
+/// Public request payload for `POST /api/faucet`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FaucetRequest {
+    pub address: String,
+    pub amount_vylt: Option<u64>,
+}
+
+/// Health and runtime summary returned by `GET /api/health`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub mode: NodeMode,
+    pub epoch: u64,
+    pub next_round: u64,
+    pub p2p_peers: usize,
+    pub faucet_enabled: bool,
+    #[serde(default)]
+    pub onion_pubkey: Option<String>,
+}
+
+/// Parses `<view_pk_hex>:<spend_pk_hex>` or 128-char hex into a validated non-identity `StealthAddress`.
+pub fn parse_stealth_address_hex(raw: &str) -> Result<StealthAddress, String> {
+    let trimmed = raw.trim();
+    let (view_pk, spend_pk) = if let Some((v_hex, s_hex)) = trimmed.split_once(':') {
+        let v = decode_hex32(v_hex).ok_or_else(|| String::from("invalid view_pk hex"))?;
+        let s = decode_hex32(s_hex).ok_or_else(|| String::from("invalid spend_pk hex"))?;
+        (v, s)
+    } else if trimmed.len() == 128 {
+        let v = decode_hex32(&trimmed[..64]).ok_or_else(|| String::from("invalid view_pk hex"))?;
+        let s = decode_hex32(&trimmed[64..]).ok_or_else(|| String::from("invalid spend_pk hex"))?;
+        (v, s)
+    } else {
+        return Err(format!(
+            "'{raw}' is not a valid <view_pk>:<spend_pk> stealth address"
+        ));
+    };
+    if !is_valid_non_identity_point(&view_pk) || !is_valid_non_identity_point(&spend_pk) {
+        return Err(String::from(
+            "stealth address contains invalid or identity point",
+        ));
+    }
+    Ok(StealthAddress { view_pk, spend_pk })
+}
+
+/// Summary of an active demo wallet on the local node.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalletSummary {
+    pub name: String,
+    pub view_pk: String,
+    pub spend_pk: String,
+    pub balance_motes: u64,
+    pub unspent_count: usize,
+}
+
+/// Summary of a VeilStake validator in the current epoch committee.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ValidatorSummary {
+    pub index: usize,
+    pub burn_commitment: String,
+    pub staked_motes: u64,
+    pub slashed: bool,
+}
+
+/// Summary of a processed VeyDAG round.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoundRecord {
+    pub epoch: u64,
+    pub round: u64,
+    pub header_count: usize,
+    pub tx_count: usize,
+    pub committed_anchor: bool,
+}
+
+/// Summary of a finalized transaction recorded by the devnet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FinalizedTxRecord {
+    pub kind: String,
+    pub epoch: u64,
+    pub committed_round: u64,
+    pub digest: String,
+    pub summary: String,
+}
+
+/// Compact public-lane transfer record for exchange deposit/withdrawal and custody reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentTxRecord {
+    pub digest: String,
+    pub kind: String,
+    pub committed_round: u64,
+    #[serde(default)]
+    pub from_address: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<u64>,
+    pub to_address: String,
+    pub amount_motes: u64,
+    #[serde(default)]
+    pub memo_tag: Option<u64>,
+    pub fee_motes: u64,
+}
+
+/// Public unshielded account snapshot returned by `GET /api/account?address=vylt_t...`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransparentAccountResponse {
+    pub address: String,
+    pub pubkey_hex: String,
+    pub balance_motes: u64,
+    pub nonce: u64,
+    pub recent_txs: Vec<TransparentTxRecord>,
+}
+
+/// Full devnet state returned by `GET /api/state`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeStateResponse {
+    pub epoch: u64,
+    pub next_round: u64,
+    pub quorum: usize,
+    pub committee_size: usize,
+    pub accumulator_root: String,
+    pub poseidon2_root: String,
+    pub valid_roots: Vec<String>,
+    pub spent_nullifiers: Vec<String>,
+    pub transparent_pool_motes: u64,
+    pub shielded_pool_motes: u64,
+    pub burned_fees_motes: u64,
+    pub total_slashed_motes: u64,
+    #[serde(default)]
+    pub base_fee_motes: u64,
+    #[serde(default)]
+    pub total_minted_rewards_motes: u64,
+    #[serde(default)]
+    pub validator_tips_motes: u64,
+    #[serde(default)]
+    pub slash_burned_motes: u64,
+    #[serde(default)]
+    pub slash_bounty_motes: u64,
+    #[serde(default)]
+    pub transparent_accounts_total_motes: u64,
+    #[serde(default)]
+    pub transparent_account_count: usize,
+    pub committed_rounds: Vec<u64>,
+    pub validators: Vec<ValidatorSummary>,
+    pub wallets: Vec<WalletSummary>,
+    pub recent_rounds: Vec<RoundRecord>,
+    pub tx_log: Vec<FinalizedTxRecord>,
+}
+
+/// Public and demo-scanned representation of a committed shielded note.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommittedOutputDto {
+    pub leaf_index: usize,
+    pub commitment_hash: String,
+    pub output_pubkey: String,
+    pub tx_pubkey: String,
+    pub value_commit: String,
+    pub range_proof_bits: usize,
+    pub memo_ciphertext_hex: String,
+    pub spent: bool,
+    pub demo_owner: Option<String>,
+    pub demo_value_motes: Option<u64>,
+    pub demo_memo: Option<String>,
+    pub output: ShieldedOutput,
+}
+
+/// Response returned by `GET /api/notes`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NotesResponse {
+    pub anchor_root: String,
+    pub spent_nullifiers: Vec<String>,
+    pub outputs: Vec<CommittedOutputDto>,
+}
+
+/// Response returned by `GET /api/proof?leaf_index=N`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProofResponse {
+    pub anchor_root: String,
+    pub leaf_index: usize,
+    pub proof: MerkleProof,
+}
+
+/// Response returned when a transaction is accepted and finalized.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitTxResponse {
+    pub tx_digest: String,
+    pub epoch: u64,
+    pub committed_round: u64,
+    pub accumulator_root: String,
+}
+
+/// Typed response returned by `POST /api/onion`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum OnionSubmitResponse {
+    /// Entry/intermediate relay forwarded the inner constant-size Sphinx packet to the next hop.
+    Relayed,
+    /// Exit node peeled, verified, and committed the inner shielded transaction.
+    Committed(SubmitTxResponse),
+}
+
+/// Response returned when a batch of verified transactions is committed in one DAG wave.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchSubmitResponse {
+    pub accepted: usize,
+    pub rejected: usize,
+    pub epoch: u64,
+    pub committed_round: u64,
+    pub accumulator_root: String,
+    pub tx_digests: Vec<String>,
+}
+
+/// Request payload for `POST /api/demo/shield`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DemoShieldRequest {
+    pub wallet: String,
+    pub amount_vylt: u64,
+    pub memo: Option<String>,
+}
+
+/// Request payload for `POST /api/demo/send`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DemoSendRequest {
+    pub from: String,
+    pub to: String,
+    pub amount_vylt: u64,
+    pub memo: Option<String>,
+}
+
+/// Request payload for `POST /api/demo/disclose`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DemoDiscloseRequest {
+    pub wallet: String,
+    pub leaf_index: usize,
+    pub auditor: String,
+}
+
+/// Hex-encoded recipient stealth address included in UI disclosure responses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StealthAddressDto {
+    pub view_pk: String,
+    pub spend_pk: String,
+}
+
+/// Serialized disclosure proof view for the embedded dashboard.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProofSummaryDto {
+    pub recipient: StealthAddressDto,
+    pub amount_motes: u64,
+}
+
+/// Response payload for `POST /api/demo/disclose`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DemoDiscloseResponse {
+    pub verified: bool,
+    pub shared_point_hex: String,
+    pub proof: ProofSummaryDto,
+    pub raw_proof: PaymentDisclosureProof,
+}
+
+/// Request payload for `POST /api/demo/verify_disclosure`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerifyDisclosureRequest {
+    pub leaf_index: usize,
+    pub auditor: String,
+    pub proof: PaymentDisclosureProof,
+}
+
+/// Response payload for `POST /api/demo/verify_disclosure`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerifyDisclosureResponse {
+    pub verified: bool,
+    pub leaf_index: usize,
+    pub amount_motes: u64,
+    pub recipient_view_pk: String,
+}
+
+/// Response payload for `POST /api/demo/equivocate`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquivocateResponse {
+    pub validator_index: usize,
+    pub burned_motes: u64,
+    #[serde(default)]
+    pub bounty_motes: u64,
+    pub total_slashed_motes: u64,
+}
+
+/// Response payload for `GET /api/bridges` listing verified active bridge tickets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BridgesResponse {
+    pub bridges: Vec<BridgeTicket>,
+}
+
+/// Response payload for `POST /api/bridges/announce`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BridgeAnnounceResponse {
+    pub accepted: bool,
+    pub active_bridges: usize,
+}

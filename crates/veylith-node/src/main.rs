@@ -1,0 +1,479 @@
+//! Binary entrypoint for the Veylith devnet/testnet validator node & JSON-RPC server.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use veylith_crypto::onion::OnionKeypair;
+use veylith_crypto::{decode_hex32, encode_hex, is_valid_non_identity_point};
+use veylith_net::{DandelionConfig, P2pNode, P2pTransport};
+use veylith_node::http::{HttpServerOptions, TlsServerConfig};
+use veylith_node::{
+    load_or_generate_onion_key, load_or_generate_validator_keys, random_os_seed,
+    run_http_server_with_options, spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode,
+};
+use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageBackend {
+    Redb,
+    File,
+}
+
+struct NodeCliConfig {
+    bind: String,
+    p2p_bind: Option<String>,
+    p2p_transport: P2pTransport,
+    peers: Vec<SocketAddr>,
+    bridge_peers: Vec<(SocketAddr, [u8; 32])>,
+    seed: u64,
+    explicit_seed: bool,
+    mode: NodeMode,
+    enable_faucet: bool,
+    faucet_cooldown_secs: u64,
+    data_dir: Option<PathBuf>,
+    storage: StorageBackend,
+    validator_slots: Option<Vec<usize>>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_self_signed: bool,
+    allowed_hosts: Vec<String>,
+    show_help: bool,
+}
+
+fn print_usage() {
+    println!(
+        "Veylith Devnet & Alpha Testnet Node\n\
+         \n\
+         USAGE:\n\
+         \tcargo run -p veylith-node -- [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+         \t--mode <demo|testnet>      Runtime mode (default: demo; testnet disables demo key routes)\n\
+         \t--bind <host:port>         HTTP/HTTPS/WS RPC listen address (default: 127.0.0.1:8787)\n\
+         \t--p2p-bind <host:port>          Optional live Dandelion++ P2P socket listen address\n\
+         \t--p2p-transport <tcp|quic|obfs> P2P transport (default: tcp; obfs hides wire traffic)\n\
+         \t--peer <host:port>              Remote P2P peer address (repeatable)\n\
+         \t--bridge-peer <addr>:<hex_pk>   Authenticated ObfsBridge peer endpoint & static 32B hex pubkey (repeatable)\n\
+         \t--validator-slot <index>        Committee validator index owned by this node (repeatable; multi-operator)\n\
+         \t--tls-cert <path>               PEM TLS certificate chain for native HTTPS/WSS (requires --tls-key)\n\
+         \t--tls-key <path>                PEM TLS private key for native HTTPS/WSS (requires --tls-cert)\n\
+         \t--tls-self-signed               Generate ephemeral self-signed HTTPS/WSS cert (written to data dir if set)\n\
+         \t--allowed-host <host>           Additional Host header allowed (CDN/fronting; repeatable)\n\
+         \t--enable-faucet                 Enable rate-limited POST /api/faucet in testnet mode\n\
+         \t--faucet-cooldown <secs>        Per-IP cooldown between faucet claims (default: 60)\n\
+         \t--seed <u64>                    Deterministic genesis seed (default: 20261125)\n\
+         \t--data-dir <path>               Optional persistent storage directory (BLAKE3-verified)\n\
+         \t--storage <redb|file>           Storage backend when --data-dir is set (default: redb)\n\
+         \t-h, --help                      Print this help message"
+    );
+}
+
+fn parse_args() -> Result<NodeCliConfig, String> {
+    let mut cfg = NodeCliConfig {
+        bind: String::from("127.0.0.1:8787"),
+        p2p_bind: None,
+        p2p_transport: P2pTransport::Tcp,
+        peers: Vec::new(),
+        bridge_peers: Vec::new(),
+        seed: 20261125,
+        explicit_seed: false,
+        mode: NodeMode::Demo,
+        enable_faucet: false,
+        faucet_cooldown_secs: 60,
+        data_dir: None,
+        storage: StorageBackend::Redb,
+        validator_slots: None,
+        tls_cert: None,
+        tls_key: None,
+        tls_self_signed: false,
+        allowed_hosts: Vec::new(),
+        show_help: false,
+    };
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                cfg.show_help = true;
+                return Ok(cfg);
+            }
+            "--mode" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--mode requires demo or testnet"))?;
+                cfg.mode = match raw.as_str() {
+                    "demo" => NodeMode::Demo,
+                    "testnet" => NodeMode::Testnet,
+                    _ => return Err(format!("invalid --mode '{raw}': expected demo or testnet")),
+                };
+            }
+            "--bind" => {
+                cfg.bind = args
+                    .next()
+                    .ok_or_else(|| String::from("--bind requires <host:port>"))?;
+            }
+            "--p2p-bind" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--p2p-bind requires <host:port>"))?;
+                cfg.p2p_bind = Some(raw);
+            }
+            "--p2p-transport" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--p2p-transport requires tcp, quic, or obfs"))?;
+                cfg.p2p_transport = match raw.as_str() {
+                    "tcp" => P2pTransport::Tcp,
+                    "quic" => P2pTransport::Quic,
+                    "obfs" | "obfsbridge" => P2pTransport::ObfsBridge,
+                    _ => {
+                        return Err(format!(
+                            "invalid --p2p-transport '{raw}': expected tcp, quic, or obfs"
+                        ))
+                    }
+                };
+            }
+            "--peer" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--peer requires <host:port>"))?;
+                let parsed: SocketAddr = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --peer '{raw}': {e}"))?;
+                cfg.peers.push(parsed);
+            }
+            "--bridge-peer" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--bridge-peer requires <host:port>:<hex_pk>"))?;
+                let (addr_str, hex_pk) = raw.rsplit_once(':').ok_or_else(|| {
+                    format!("invalid --bridge-peer '{raw}': expected <host:port>:<64-hex-pubkey>")
+                })?;
+                let addr: SocketAddr = addr_str
+                    .parse()
+                    .map_err(|e| format!("invalid address in --bridge-peer '{raw}': {e}"))?;
+                let pk = decode_hex32(hex_pk).ok_or_else(|| {
+                    format!("invalid 32-byte hex pubkey in --bridge-peer '{raw}'")
+                })?;
+                if !is_valid_non_identity_point(&pk) {
+                    return Err(format!(
+                        "invalid non-identity Ristretto255 bridge pubkey in --bridge-peer '{raw}'"
+                    ));
+                }
+                if !cfg.peers.contains(&addr) {
+                    cfg.peers.push(addr);
+                }
+                cfg.bridge_peers.push((addr, pk));
+            }
+            "--validator-slot" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--validator-slot requires a usize index"))?;
+                let slot = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --validator-slot '{raw}': expected usize"))?;
+                let list = cfg.validator_slots.get_or_insert_with(Vec::new);
+                if !list.contains(&slot) {
+                    list.push(slot);
+                }
+            }
+            "--tls-cert" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--tls-cert requires <path>"))?;
+                cfg.tls_cert = Some(PathBuf::from(raw));
+            }
+            "--tls-key" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--tls-key requires <path>"))?;
+                cfg.tls_key = Some(PathBuf::from(raw));
+            }
+            "--tls-self-signed" => {
+                cfg.tls_self_signed = true;
+            }
+            "--allowed-host" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--allowed-host requires <host>"))?;
+                cfg.allowed_hosts.push(raw);
+            }
+            "--enable-faucet" => {
+                cfg.enable_faucet = true;
+            }
+            "--faucet-cooldown" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--faucet-cooldown requires seconds"))?;
+                cfg.faucet_cooldown_secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --faucet-cooldown '{raw}': expected u64"))?;
+            }
+            "--seed" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--seed requires a u64"))?;
+                cfg.seed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --seed '{raw}': expected u64"))?;
+                cfg.explicit_seed = true;
+            }
+            "--data-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--data-dir requires <path>"))?;
+                cfg.data_dir = Some(PathBuf::from(raw));
+            }
+            "--storage" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--storage requires redb or file"))?;
+                cfg.storage = match raw.as_str() {
+                    "redb" => StorageBackend::Redb,
+                    "file" => StorageBackend::File,
+                    _ => return Err(format!("invalid --storage '{raw}': expected redb or file")),
+                };
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+    if cfg.tls_self_signed && (cfg.tls_cert.is_some() || cfg.tls_key.is_some()) {
+        return Err(String::from(
+            "--tls-self-signed cannot be combined with --tls-cert or --tls-key",
+        ));
+    }
+    if cfg.tls_cert.is_some() ^ cfg.tls_key.is_some() {
+        return Err(String::from(
+            "--tls-cert and --tls-key must be provided together",
+        ));
+    }
+    if cfg.mode == NodeMode::Demo {
+        cfg.enable_faucet = true;
+    }
+    Ok(cfg)
+}
+
+fn write_cert_file(path: &PathBuf, pem_bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating cert directory: {e}"))?;
+        }
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("failed opening '{}': {e}", path.display()))?;
+    f.write_all(pem_bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("failed writing '{}': {e}", path.display()))
+}
+
+fn main() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}\n");
+            print_usage();
+            return ExitCode::from(2);
+        }
+    };
+    if cfg.show_help {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let (tls_cfg, generated_cert_path) = if cfg.tls_self_signed {
+        let mut sans = cfg.allowed_hosts.clone();
+        sans.push(cfg.bind.clone());
+        match TlsServerConfig::generate_self_signed(&sans) {
+            Ok((tls, cert_pem)) => {
+                let cert_path = cfg
+                    .data_dir
+                    .as_ref()
+                    .map(|d| d.join("node-tls-cert.pem"))
+                    .unwrap_or_else(|| PathBuf::from("node-tls-cert.pem"));
+                if let Err(err) = write_cert_file(&cert_path, &cert_pem) {
+                    eprintln!("failed writing self-signed certificate PEM: {err}");
+                    return ExitCode::FAILURE;
+                }
+                (Some(tls), Some(cert_path))
+            }
+            Err(err) => {
+                eprintln!("failed generating self-signed TLS cert: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let (Some(cert), Some(key)) = (&cfg.tls_cert, &cfg.tls_key) {
+        match TlsServerConfig::from_pem_files(cert, key) {
+            Ok(tls) => (Some(tls), None),
+            Err(err) => {
+                eprintln!("failed loading TLS certificate/key: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let store: Option<Arc<dyn LedgerStore>> = match &cfg.data_dir {
+        Some(dir) => match cfg.storage {
+            StorageBackend::Redb => match RedbLedgerStore::open(dir) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(err) => {
+                    eprintln!(
+                        "failed opening redb ledger store at '{}': {err}",
+                        dir.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            StorageBackend::File => Some(Arc::new(FileLedgerStore::new(dir))),
+        },
+        None => None,
+    };
+    let node_cfg = NodeConfig {
+        seed: cfg.seed,
+        mode: cfg.mode,
+        enable_faucet: cfg.enable_faucet,
+        faucet_cooldown_secs: cfg.faucet_cooldown_secs,
+        max_faucet_vylt: 100,
+        validator_slots: cfg.validator_slots,
+    };
+    let (onion_key, p2p_seed) = if cfg.mode == NodeMode::Testnet && !cfg.explicit_seed {
+        match load_or_generate_onion_key(cfg.data_dir.as_deref()) {
+            Ok(k) => (k, random_os_seed()),
+            Err(err) => {
+                eprintln!("failed loading/generating CSPRNG onion identity key: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        (
+            OnionKeypair::from_seed(cfg.seed ^ 0x4F4E_494F_4E5F_4B45),
+            cfg.seed,
+        )
+    };
+    let mut engine_res = if cfg.mode == NodeMode::Testnet && !cfg.explicit_seed {
+        match load_or_generate_validator_keys(cfg.data_dir.as_deref()) {
+            Ok(validators) => NodeEngine::new_with_store(node_cfg, store, validators),
+            Err(e) => Err(e),
+        }
+    } else {
+        if cfg.mode == NodeMode::Testnet && cfg.explicit_seed {
+            eprintln!(
+                "warning: --seed in testnet mode uses deterministic validator & onion secrets; omit --seed for CSPRNG keys"
+            );
+        }
+        NodeEngine::new_with_store_default(node_cfg, store)
+    };
+    if let Ok(ref mut node_engine) = engine_res {
+        node_engine.set_onion_key(onion_key.clone());
+    }
+    let engine = match engine_res {
+        Ok(e) => Arc::new(Mutex::new(e)),
+        Err(err) => {
+            eprintln!("failed to boot Veylith node: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut _sync_handle = None;
+    if let Some(p2p_bind) = &cfg.p2p_bind {
+        match P2pNode::spawn_with_onion_key(
+            p2p_bind,
+            cfg.p2p_transport,
+            p2p_seed,
+            1,
+            DandelionConfig::default(),
+            cfg.peers.clone(),
+            onion_key,
+        ) {
+            Ok(p2p) => {
+                for (addr, pk) in &cfg.bridge_peers {
+                    if let Err(err) = p2p.add_bridge_peer(*addr, *pk) {
+                        eprintln!("failed registering bridge peer {addr}: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                let p2p_addr = p2p.local_addr();
+                let onion_pk_hex = encode_hex(&p2p.onion_pubkey());
+                if let Ok(mut guard) = engine.lock() {
+                    guard.attach_p2p(Arc::new(p2p));
+                }
+                _sync_handle = Some(spawn_p2p_sync_loop(
+                    Arc::clone(&engine),
+                    Arc::clone(&shutdown),
+                ));
+                let t_label = match cfg.p2p_transport {
+                    P2pTransport::Tcp => "tcp-ecdh",
+                    P2pTransport::Quic => "quic-tls13",
+                    P2pTransport::ObfsBridge => "obfs-bridge",
+                };
+                println!(
+                    "P2P Gossip    : {} ({}, {} peer(s))",
+                    p2p_addr,
+                    t_label,
+                    cfg.peers.len()
+                );
+                println!("Onion/BridgePK: {onion_pk_hex}");
+            }
+            Err(err) => {
+                eprintln!("failed starting P2P listener on {p2p_bind}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mode_label = match cfg.mode {
+        NodeMode::Demo => "demo (local devnet + built-in demo UI)",
+        NodeMode::Testnet => "testnet (demo key routes disabled)",
+    };
+    let scheme = if tls_cfg.is_some() { "https" } else { "http" };
+    let ws_scheme = if tls_cfg.is_some() { "wss" } else { "ws" };
+    println!("Veylith node booted [mode={mode_label}, seed={}]", cfg.seed);
+    if let Some(dir) = &cfg.data_dir {
+        let backend_label = match cfg.storage {
+            StorageBackend::Redb => "redb-acid",
+            StorageBackend::File => "file-wal",
+        };
+        println!("Persistence   : {} ({backend_label})", dir.display());
+    }
+    if let Some(cert_path) = &generated_cert_path {
+        println!("TLS CA Cert   : {}", cert_path.display());
+    }
+    if cfg.mode == NodeMode::Demo {
+        println!("Open local UI : {scheme}://{}", cfg.bind);
+    }
+    println!("JSON-RPC base : {scheme}://{}/api/state", cfg.bind);
+    println!("WebSocket RPC : {ws_scheme}://{}/api/ws", cfg.bind);
+    println!(
+        "Faucet        : {}",
+        if cfg.enable_faucet {
+            "enabled (/api/faucet)"
+        } else {
+            "disabled"
+        }
+    );
+    println!("Press Ctrl+C to stop.");
+
+    let options = HttpServerOptions {
+        tls: tls_cfg,
+        allowed_hosts: cfg.allowed_hosts,
+    };
+    let res = run_http_server_with_options(&cfg.bind, options, engine);
+    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    if let Err(err) = res {
+        eprintln!("node server error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

@@ -1,0 +1,24 @@
+[package]
+name = "veylith-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+curve25519-dalek.workspace = true
+rand_core.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+veylith-consensus.workspace = true
+veylith-crypto.workspace = true
+veylith-ledger.workspace = true
+veylith-net.workspace = true
+veylith-storage.workspace = true
+
+[lints]
+workspace = true
