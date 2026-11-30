@@ -10,6 +10,24 @@ use veylith_ledger::VeyTx;
 
 /// Maximum prior-round parent references allowed per DAG header.
 pub const MAX_HEADER_PARENTS: usize = 256;
+/// Maximum transactions committed in a single DAG header batch manifest.
+pub const MAX_BATCH_TX_DIGESTS: usize = 256;
+/// Canonical batch manifest entry `(batch_root, ordered_tx_digests)`.
+pub type BatchManifestEntry = ([u8; 32], Vec<[u8; 32]>);
+
+/// Computes the deterministic empty batch root for `(epoch, round)`.
+pub fn empty_batch_root(epoch: u64, round: u64) -> [u8; 32] {
+    hash32(
+        b"veylith.batch.empty.v1",
+        &[&epoch.to_le_bytes(), &round.to_le_bytes()],
+    )
+}
+
+/// Computes the canonical commitment root over an ordered slice of transaction digests.
+pub fn compute_batch_root(tx_digests: &[[u8; 32]]) -> [u8; 32] {
+    let refs: Vec<&[u8]> = tx_digests.iter().map(|d| d.as_slice()).collect();
+    hash32(b"veylith.batch.txs.v1", &refs)
+}
 
 /// Typed errors enforcing VeyDAG committee, parent, and trapdoor-signature invariants.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -804,10 +822,10 @@ mod tests {
         );
 
         let encoded = hdr.encode_binary();
-        let decoded = DagHeader::decode_binary(&encoded).expect("header decodes cleanly");
+        let decoded = DagHeader::decode_binary(&encoded).expect("header decodes");
         assert_eq!(decoded, hdr);
 
-        // Truncated and trailing-byte inputs rejected cleanly.
+        // Truncated and trailing-byte inputs are rejected.
         assert!(DagHeader::decode_binary(&encoded[..encoded.len() - 1]).is_err());
         let mut with_trailing = encoded.clone();
         with_trailing.push(0xAA);

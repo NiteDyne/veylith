@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use veylith_crypto::onion::OnionKeypair;
 use veylith_crypto::{decode_hex32, encode_hex, is_valid_non_identity_point};
@@ -30,6 +30,7 @@ struct NodeCliConfig {
     p2p_transport: P2pTransport,
     peers: Vec<SocketAddr>,
     bridge_peers: Vec<(SocketAddr, [u8; 32])>,
+    quic_peers: Vec<(SocketAddr, [u8; 32])>,
     seed: u64,
     explicit_seed: bool,
     mode: NodeMode,
@@ -59,6 +60,7 @@ fn print_usage() {
          \t--p2p-transport <tcp|quic|obfs> P2P transport (default: tcp; obfs hides wire traffic)\n\
          \t--peer <host:port>              Remote P2P peer address (repeatable)\n\
          \t--bridge-peer <addr>:<hex_pk>   Authenticated ObfsBridge peer endpoint & static 32B hex pubkey (repeatable)\n\
+         \t--quic-peer <addr>:<hex_id>     Pinned QUIC peer address & 32B hex mTLS identity fingerprint (repeatable)\n\
          \t--validator-slot <index>        Committee validator index owned by this node (repeatable; multi-operator)\n\
          \t--tls-cert <path>               PEM TLS certificate chain for native HTTPS/WSS (requires --tls-key)\n\
          \t--tls-key <path>                PEM TLS private key for native HTTPS/WSS (requires --tls-cert)\n\
@@ -80,6 +82,7 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         p2p_transport: P2pTransport::Tcp,
         peers: Vec::new(),
         bridge_peers: Vec::new(),
+        quic_peers: Vec::new(),
         seed: 20261125,
         explicit_seed: false,
         mode: NodeMode::Demo,
@@ -170,6 +173,23 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                 }
                 cfg.bridge_peers.push((addr, pk));
             }
+            "--quic-peer" => {
+                let raw = args.next().ok_or_else(|| {
+                    String::from("--quic-peer requires <host:port>:<64-hex-peer-id>")
+                })?;
+                let (addr_str, hex_id) = raw.rsplit_once(':').ok_or_else(|| {
+                    format!("invalid --quic-peer '{raw}': expected <host:port>:<64-hex-peer-id>")
+                })?;
+                let addr: SocketAddr = addr_str
+                    .parse()
+                    .map_err(|e| format!("invalid address in --quic-peer '{raw}': {e}"))?;
+                let peer_id = decode_hex32(hex_id)
+                    .ok_or_else(|| format!("invalid 32-byte hex peer ID in --quic-peer '{raw}'"))?;
+                if !cfg.peers.contains(&addr) {
+                    cfg.peers.push(addr);
+                }
+                cfg.quic_peers.push((addr, peer_id));
+            }
             "--validator-slot" => {
                 let raw = args
                     .next()
@@ -251,6 +271,9 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         return Err(String::from(
             "--tls-cert and --tls-key must be provided together",
         ));
+    }
+    if !cfg.quic_peers.is_empty() && cfg.p2p_transport != P2pTransport::Quic {
+        return Err(String::from("--quic-peer requires --p2p-transport quic"));
     }
     if cfg.mode == NodeMode::Demo {
         cfg.enable_faucet = true;
@@ -378,7 +401,7 @@ fn main() -> ExitCode {
         node_engine.set_onion_key(onion_key.clone());
     }
     let engine = match engine_res {
-        Ok(e) => Arc::new(Mutex::new(e)),
+        Ok(e) => Arc::new(RwLock::new(e)),
         Err(err) => {
             eprintln!("failed to boot Veylith node: {err}");
             return ExitCode::FAILURE;
@@ -404,9 +427,13 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+                for (addr, peer_id) in &cfg.quic_peers {
+                    p2p.pin_quic_peer(*addr, *peer_id);
+                }
                 let p2p_addr = p2p.local_addr();
                 let onion_pk_hex = encode_hex(&p2p.onion_pubkey());
-                if let Ok(mut guard) = engine.lock() {
+                let quic_peer_id_hex = p2p.local_quic_peer_id().map(|id| encode_hex(&id));
+                if let Ok(mut guard) = engine.write() {
                     guard.attach_p2p(Arc::new(p2p));
                 }
                 _sync_handle = Some(spawn_p2p_sync_loop(
@@ -424,6 +451,9 @@ fn main() -> ExitCode {
                     t_label,
                     cfg.peers.len()
                 );
+                if let Some(quic_id) = quic_peer_id_hex {
+                    println!("QUIC Peer ID  : {quic_id}");
+                }
                 println!("Onion/BridgePK: {onion_pk_hex}");
             }
             Err(err) => {
@@ -468,6 +498,7 @@ fn main() -> ExitCode {
     let options = HttpServerOptions {
         tls: tls_cfg,
         allowed_hosts: cfg.allowed_hosts,
+        ..HttpServerOptions::default()
     };
     let res = run_http_server_with_options(&cfg.bind, options, engine);
     shutdown.store(true, std::sync::atomic::Ordering::Release);

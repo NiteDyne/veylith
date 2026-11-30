@@ -685,7 +685,7 @@ fn redb_store_migrates_authenticated_v2_header_and_rejects_tampered_v2() {
 
     let migrated = store
         .load_ledger()
-        .expect("v2 header must load cleanly")
+        .expect("v2 header must load")
         .expect("ledger exists");
     assert_eq!(migrated.accumulator.root(), ledger.accumulator.root());
     assert_eq!(migrated.fee_market, FeeMarketState::default());
@@ -895,4 +895,234 @@ fn redb_store_roundtrips_transparent_accounts_and_dual_lane_txs() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_preserves_valid_roots_fifo_order_and_rejects_tampered_order() {
+    use veylith_crypto::{prove_blinding_excess, TransparentKeypair};
+    use veylith_ledger::{compute_shield_tx_binding, SHIELD_TX_SIG_DOMAIN};
+
+    let dir = temp_store_dir("redb_roots_fifo");
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb store");
+
+    let mut rng = DeterministicRng::from_seed(909);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [6u8; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let alice_t = TransparentKeypair::derive_from_spend_key(&alice.spend_sk);
+    let fee = veylith_ledger::DEFAULT_MIN_BASE_FEE_MOTES;
+
+    // Seed initial shielded note + unshield to alice_t so subsequent Shield batches grow valid_roots.
+    let seed_amt = 100 * MOTES_PER_VYLT;
+    let (out0, sh0) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b0 = random_scalar(&mut rng);
+    let (c0, r0) = RangeProof64::prove(&mut rng, seed_amt, b0);
+    let note0 = ShieldedOutput::new(
+        out0,
+        c0,
+        r0,
+        encrypt_note_memo(sh0, &out0, seed_amt, b0, "fifo-seed"),
+    );
+    let a0 = ledger.accumulator.root();
+    let bind0 = compute_tx_binding(1, a0, seed_amt + fee, 0, fee, &[], &[note0.commitment_hash]);
+    let tx0 = VeyTx::Mixed {
+        anchor_root: a0,
+        transparent_in_motes: seed_amt + fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note0],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b0, &bind0),
+    };
+    ledger.apply_tx(&tx0).unwrap();
+    store.save_ledger(&ledger).unwrap();
+
+    let indexed0 = ledger.committed_outputs[0].clone();
+    let (sk0, _) = alice.recover_output(&indexed0.output.stealth).unwrap();
+    let nf0 = veylith_crypto::derive_key_image_nullifier(sk0, &indexed0.output.commitment_hash);
+    let a1 = ledger.accumulator.root();
+    let mem0 = ledger.accumulator.prove(0).unwrap();
+    let t_out = veylith_ledger::TransparentOutput {
+        to_pubkey: alice_t.public_key(),
+        amount_motes: seed_amt - fee,
+        memo_tag: None,
+    };
+    let bind1 = veylith_ledger::compute_unshield_tx_binding(
+        a1,
+        &[(indexed0.output.commitment_hash, nf0)],
+        &[],
+        &[t_out],
+        fee,
+    );
+    let (_, auth0) =
+        veylith_crypto::prove_spend_auth(&mut rng, sk0, &indexed0.output.commitment_hash, &bind1);
+    let tx1 = VeyTx::Unshield {
+        anchor_root: a1,
+        inputs: vec![veylith_ledger::ShieldedSpend {
+            asset_id: indexed0.output.asset_id,
+            stealth: indexed0.output.stealth,
+            value_commit: indexed0.output.value_commit,
+            memo_digest: indexed0.output.memo.digest(),
+            nullifier: nf0,
+            membership_proof: mem0,
+            spend_auth: auth0,
+        }],
+        shielded_change: vec![],
+        transparent_outputs: vec![t_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, -b0, &bind1),
+    };
+    ledger.apply_tx(&tx1).unwrap();
+    store.persist_batch(&ledger, &[tx1]).unwrap();
+
+    for nonce in 0..8u64 {
+        let amt = 10_000u64;
+        let gross = amt + fee;
+        let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+        let blind = random_scalar(&mut rng);
+        let (cm, rp) = RangeProof64::prove(&mut rng, amt, blind);
+        let note = ShieldedOutput::new(
+            st,
+            cm,
+            rp,
+            encrypt_note_memo(sh, &st, amt, blind, "fifo-step"),
+        );
+        let anchor = ledger.accumulator.root();
+        let bind = compute_shield_tx_binding(
+            anchor,
+            &alice_t.public_key(),
+            nonce,
+            gross,
+            &[note.commitment_hash],
+            fee,
+        );
+        let (sr, ss) = alice_t.sign(&mut rng, SHIELD_TX_SIG_DOMAIN, &bind);
+        let s_tx = VeyTx::Shield {
+            anchor_root: anchor,
+            from_pubkey: alice_t.public_key(),
+            nonce,
+            transparent_in_motes: gross,
+            outputs: vec![note],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+            sig_r: sr,
+            sig_s: ss,
+        };
+        ledger.apply_tx(&s_tx).unwrap();
+        store.persist_batch(&ledger, &[s_tx]).unwrap();
+    }
+
+    let expected_order = ledger.valid_roots_ordered();
+    let loaded = store.load_ledger().unwrap().unwrap();
+    assert_eq!(loaded.valid_roots_ordered(), expected_order);
+
+    // Tampering valid_roots_order in meta must be detected via ChecksumMismatch.
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            let mut bytes = meta
+                .get(crate::redb::REDB_VALID_ROOTS_ORDER_KEY)
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_vec();
+            bytes[0] ^= 0xFF;
+            meta.insert(crate::redb::REDB_VALID_ROOTS_ORDER_KEY, bytes.as_slice())
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    // Removing valid_roots_order when header commits to it must also fail closed.
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            meta.remove(crate::redb::REDB_VALID_ROOTS_ORDER_KEY)
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_and_file_stores_enforce_anti_equivocation_wal_and_authenticate_consensus_state() {
+    let dir_redb = temp_store_dir("redb_consensus_wal");
+    let dir_file = temp_store_dir("file_consensus_wal");
+    let _ = fs::remove_dir_all(&dir_redb);
+    let _ = fs::remove_dir_all(&dir_file);
+
+    let redb_store = RedbLedgerStore::open(&dir_redb).expect("open redb");
+    let file_store = FileLedgerStore::new(&dir_file);
+
+    let author = [0x21u8; 32];
+    let digest_a = [0xAAu8; 32];
+    let digest_b = [0xBBu8; 32];
+    let payload = b"{\"epoch\":1,\"next_round\":4}";
+
+    for store in [
+        &redb_store as &dyn LedgerStore,
+        &file_store as &dyn LedgerStore,
+    ] {
+        assert!(store.load_consensus_state().unwrap().is_none());
+        assert!(store.load_signed_rounds(1).unwrap().is_empty());
+
+        store.record_signed_round(1, 0, author, digest_a).unwrap();
+        // Idempotent re-recording of identical digest must pass.
+        store.record_signed_round(1, 0, author, digest_a).unwrap();
+        // Conflicting digest for same (epoch, round, author) must be blocked.
+        let blocked = store.record_signed_round(1, 0, author, digest_b);
+        assert_eq!(
+            blocked,
+            Err(StorageError::EquivocationBlocked { epoch: 1, round: 0 })
+        );
+
+        let rounds = store.load_signed_rounds(1).unwrap();
+        assert_eq!(rounds, vec![(0, author, digest_a)]);
+        assert!(store.load_signed_rounds(2).unwrap().is_empty());
+
+        store.save_consensus_state(payload).unwrap();
+        assert_eq!(
+            store.load_consensus_state().unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+    }
+
+    // Tampering consensus bytes in redb triggers ChecksumMismatch.
+    {
+        let wtxn = redb_store.db.begin_write().unwrap();
+        {
+            let mut tbl = wtxn.open_table(crate::redb::REDB_CONSENSUS_META).unwrap();
+            tbl.insert("state", b"{\"epoch\":99}".as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        redb_store.load_consensus_state(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    // Tampering consensus_state.bin in file store triggers ChecksumMismatch.
+    let bin_path = dir_file.join("consensus_state.bin");
+    let mut raw = fs::read(&bin_path).unwrap();
+    raw[33] ^= 0xFF;
+    fs::write(&bin_path, &raw).unwrap();
+    assert!(matches!(
+        file_store.load_consensus_state(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    let _ = fs::remove_dir_all(&dir_redb);
+    let _ = fs::remove_dir_all(&dir_file);
 }

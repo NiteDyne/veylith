@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn explorer_proxies_testnet_state_verifies_disclosure_and_blocks_mutations() {
-        let engine = Arc::new(Mutex::new(
+        let engine = Arc::new(std::sync::RwLock::new(
             NodeEngine::new_with_config(
                 NodeConfig {
                     seed: 20261125,
@@ -351,7 +351,7 @@ mod tests {
         let (s_tx, _) = http_raw(exp_addr, "POST", "/api/tx", Some("{}"));
         assert_eq!(s_tx, 404);
 
-        // Hosted explorer exposes read-only /api/account and /api/tx lookups cleanly.
+        // Hosted explorer exposes read-only /api/account and /api/tx lookups.
         let kp = veylith_crypto::TransparentKeypair::derive_from_spend_key(&alice_kp.spend_sk);
         let alice_pub = kp.address();
         let (s_acct, acct_resp) = http_raw(
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn explorer_serves_native_https_and_proxies_https_node() {
-        let engine = Arc::new(Mutex::new(
+        let engine = Arc::new(std::sync::RwLock::new(
             NodeEngine::new_with_config(
                 NodeConfig {
                     seed: 20261125,
@@ -395,6 +395,7 @@ mod tests {
             http::HttpServerOptions {
                 tls: Some(node_tls),
                 allowed_hosts: Vec::new(),
+                ..http::HttpServerOptions::default()
             },
             engine,
         )
@@ -431,6 +432,7 @@ mod tests {
             http::HttpServerOptions {
                 tls: Some(exp_tls),
                 allowed_hosts: Vec::new(),
+                ..http::HttpServerOptions::default()
             },
             proxy,
         )

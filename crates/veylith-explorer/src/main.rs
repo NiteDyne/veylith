@@ -230,6 +230,7 @@ fn main() -> ExitCode {
     let opts = HttpServerOptions {
         tls: tls_cfg,
         allowed_hosts: cfg.allowed_hosts,
+        ..HttpServerOptions::default()
     };
     if let Err(err) = run_explorer_server_with_options(&cfg.bind, opts, proxy) {
         eprintln!("explorer server error: {err}");

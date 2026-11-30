@@ -157,7 +157,7 @@ pub struct NodeStateResponse {
     pub committee_size: usize,
     pub accumulator_root: String,
     pub poseidon2_root: String,
-    pub valid_roots: Vec<String>,
+    pub valid_root_count: usize,
     pub spent_nullifiers: Vec<String>,
     pub transparent_pool_motes: u64,
     pub shielded_pool_motes: u64,

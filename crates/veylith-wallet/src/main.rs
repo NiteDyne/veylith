@@ -9,7 +9,7 @@ use rand_core::OsRng;
 use veylith_crypto::{encode_hex, AssetId, PaymentDisclosureProof};
 use veylith_node::DEFAULT_FEE_MOTES;
 use veylith_wallet::{
-    build_local_accumulator, build_shield_from_public_tx, build_shielded_send_tx,
+    build_local_accumulator, build_preferred_private_send_tx, build_shield_from_public_tx,
     build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
     scan_notes, shield_to_address_motes, verify_disclosure_via_node, RpcClient, WalletStore,
 };
@@ -462,7 +462,7 @@ fn run_cli() -> Result<(), String> {
             }
             let sender = store.get_keypair(&from)?;
             let recipient = store.resolve_address(&to)?;
-            let tx = build_shielded_send_tx(
+            let tx = build_preferred_private_send_tx(
                 &mut OsRng,
                 &client,
                 &sender,

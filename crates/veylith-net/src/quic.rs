@@ -9,12 +9,15 @@ use std::time::Duration;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::ParsedCertificate;
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use veylith_crypto::hash32;
+use zeroize::Zeroizing;
 
 use crate::{
-    decode_wire_message, dispatch_inbound_wire_message, encode_wire_message, NetError, NodeInner,
-    OutboundSender, P2pConnGuard, WireMessage, MAX_KNOWN_PEERS, MAX_P2P_CONNS,
+    decode_wire_message, dispatch_inbound_wire_message, encode_wire_message, penalize_peer,
+    NetError, NodeInner, OutboundSender, P2pConnGuard, WireMessage, MAX_KNOWN_PEERS, MAX_P2P_CONNS,
     MAX_P2P_CONNS_PER_IP, MAX_P2P_FRAME_BYTES, MAX_P2P_FRAME_DURATION, PENALTY_INVALID_PAYLOAD,
     PENALTY_OVERSIZED_FRAME,
 };
@@ -23,6 +26,20 @@ const QUIC_ALPN: &[u8] = b"veylith-p2p/1";
 const QUIC_IDLE_TIMEOUT_SECS: u64 = 15;
 const QUIC_CONNECT_TIMEOUT_MS: u64 = 800;
 const QUIC_INBOUND_QUEUE_CAP: usize = 2_048;
+
+pub(crate) fn quic_cert_fingerprint(cert_der: &[u8]) -> [u8; 32] {
+    hash32(b"veylith.quic.peer_id.v1", &[cert_der])
+}
+
+fn verify_nonempty_der_cert(end_entity: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+    if end_entity.is_empty() {
+        return Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadEncoding,
+        ));
+    }
+    ParsedCertificate::try_from(end_entity)?;
+    Ok(())
+}
 
 #[derive(Debug)]
 struct P2pSelfSignedCertVerifier {
@@ -44,14 +61,7 @@ impl ServerCertVerifier for P2pSelfSignedCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if end_entity.is_empty() {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::BadEncoding,
-            ));
-        }
-        // Validate X.509 DER structure; P2P nodes self-sign ephemeral TLS certs and
-        // authenticate consensus headers and transactions at the cryptographic layer.
-        ParsedCertificate::try_from(end_entity)?;
+        verify_nonempty_der_cert(end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -80,24 +90,93 @@ impl ServerCertVerifier for P2pSelfSignedCertVerifier {
     }
 }
 
-fn build_quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
-    let cert_key = rcgen::generate_simple_self_signed(vec![
+#[derive(Debug)]
+struct P2pClientCertVerifier {
+    supported_algs: WebPkiSupportedAlgorithms,
+}
+
+impl P2pClientCertVerifier {
+    fn new(supported_algs: WebPkiSupportedAlgorithms) -> Self {
+        Self { supported_algs }
+    }
+}
+
+impl ClientCertVerifier for P2pClientCertVerifier {
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        verify_nonempty_der_cert(end_entity)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
+fn generate_quic_identity_cert() -> Result<(CertificateDer<'static>, Zeroizing<Vec<u8>>), NetError>
+{
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
+        .map_err(|e| NetError::Io(format!("failed generating QUIC Ed25519 keypair: {e}")))?;
+    let params = rcgen::CertificateParams::new(vec![
         String::from("localhost"),
         String::from("127.0.0.1"),
         String::from("::1"),
     ])
-    .map_err(|e| NetError::Io(format!("failed generating QUIC P2P certificate: {e}")))?;
-    let cert_der = cert_key.cert.der().clone();
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        cert_key.signing_key.serialize_der(),
-    ));
+    .map_err(|e| NetError::Io(format!("failed creating QUIC cert params: {e}")))?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| NetError::Io(format!("failed self-signing QUIC identity cert: {e}")))?;
+    let cert_der = cert.der().clone();
+    let key_der_bytes = Zeroizing::new(key_pair.serialize_der());
+    Ok((cert_der, key_der_bytes))
+}
+
+fn build_quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig, [u8; 32]), NetError> {
+    let (cert_der, key_bytes) = generate_quic_identity_cert()?;
+    let local_peer_id = quic_cert_fingerprint(cert_der.as_ref());
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier = Arc::new(P2pClientCertVerifier::new(
+        provider.signature_verification_algorithms,
+    ));
+    let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.as_slice().to_vec()));
     let mut tls_server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| NetError::Io(format!("QUIC server TLS 1.3 setup failed: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(vec![cert_der.clone()], server_key)
         .map_err(|e| NetError::Io(format!("QUIC server cert setup failed: {e}")))?;
     tls_server.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     tls_server.max_early_data_size = 0;
@@ -115,23 +194,34 @@ fn build_quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig), Ne
     let shared_transport = Arc::new(transport_cfg);
     server_cfg.transport_config(Arc::clone(&shared_transport));
 
-    let client_cfg = build_quic_client_config(provider, shared_transport)?;
-    Ok((server_cfg, client_cfg))
+    let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.as_slice().to_vec()));
+    let client_cfg = build_quic_client_config_with_cert(
+        provider,
+        shared_transport,
+        Some((cert_der, client_key)),
+    )?;
+    Ok((server_cfg, client_cfg, local_peer_id))
 }
 
-fn build_quic_client_config(
+fn build_quic_client_config_with_cert(
     provider: Arc<rustls::crypto::CryptoProvider>,
     transport: Arc<quinn::TransportConfig>,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
 ) -> Result<quinn::ClientConfig, NetError> {
     let verifier = Arc::new(P2pSelfSignedCertVerifier::new(
         provider.signature_verification_algorithms,
     ));
-    let mut tls_client = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| NetError::Io(format!("QUIC client TLS 1.3 setup failed: {e}")))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let mut tls_client = match identity {
+        Some((cert_der, key_der)) => builder
+            .with_client_auth_cert(vec![cert_der], key_der)
+            .map_err(|e| NetError::Io(format!("QUIC client mTLS cert setup failed: {e}")))?,
+        None => builder.with_no_client_auth(),
+    };
     tls_client.alpn_protocols = vec![QUIC_ALPN.to_vec()];
 
     let quic_client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_client)
@@ -139,6 +229,42 @@ fn build_quic_client_config(
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client_crypto));
     client_cfg.transport_config(transport);
     Ok(client_cfg)
+}
+
+fn verify_peer_conn_identity(
+    conn: &quinn::Connection,
+    peer_addr: SocketAddr,
+    pinned: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    tofu: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    enforce_tofu: bool,
+) -> Result<[u8; 32], NetError> {
+    let certs = conn
+        .peer_identity()
+        .and_then(|any| any.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .ok_or(NetError::InvalidHandshake)?;
+    let leaf = certs.first().ok_or(NetError::InvalidHandshake)?;
+    if leaf.is_empty() {
+        return Err(NetError::InvalidHandshake);
+    }
+    let actual_id = quic_cert_fingerprint(leaf.as_ref());
+    if let Some(expected) = pinned.lock().ok().and_then(|m| m.get(&peer_addr).copied()) {
+        if actual_id != expected {
+            return Err(NetError::InvalidHandshake);
+        }
+        return Ok(actual_id);
+    }
+    if enforce_tofu {
+        if let Ok(mut map) = tofu.lock() {
+            if let Some(prev) = map.get(&peer_addr).copied() {
+                if actual_id != prev {
+                    return Err(NetError::InvalidHandshake);
+                }
+            } else {
+                map.insert(peer_addr, actual_id);
+            }
+        }
+    }
+    Ok(actual_id)
 }
 
 async fn read_quic_frame(mut recv: quinn::RecvStream) -> Result<WireMessage, NetError> {
@@ -191,6 +317,10 @@ async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<
 
 /// Asynchronous `quinn` QUIC transport exposed synchronously to `P2pNode`.
 pub struct QuicTransport {
+    local_peer_id: [u8; 32],
+    inner: Arc<Mutex<NodeInner>>,
+    pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
+    tofu_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     endpoint: quinn::Endpoint,
     conns: Mutex<HashMap<SocketAddr, quinn::Connection>>,
@@ -198,6 +328,21 @@ pub struct QuicTransport {
 }
 
 impl QuicTransport {
+    pub(crate) fn local_peer_id(&self) -> [u8; 32] {
+        self.local_peer_id
+    }
+
+    pub(crate) fn pin_peer(&self, addr: SocketAddr, peer_id: [u8; 32]) {
+        if let Ok(mut pinned) = self.pinned_peers.lock() {
+            pinned.insert(addr, peer_id);
+        }
+        if let Ok(mut conns) = self.conns.lock() {
+            if let Some(prev) = conns.remove(&addr) {
+                prev.close(4u32.into(), b"peer_re_pinned");
+            }
+        }
+    }
+
     /// Spawns a bounded 2-thread QUIC runtime, server/client `Endpoint`, and dispatch worker.
     pub(crate) fn spawn(
         bind_addr: &str,
@@ -210,7 +355,7 @@ impl QuicTransport {
             .next()
             .ok_or_else(|| NetError::Io(format!("could not resolve '{bind_addr}'")))?;
 
-        let (server_cfg, client_cfg) = build_quic_configs()?;
+        let (server_cfg, client_cfg, local_peer_id) = build_quic_configs()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("veylith-quic")
@@ -233,7 +378,13 @@ impl QuicTransport {
         let (tx_inbound, rx_inbound) =
             std_mpsc::sync_channel::<(SocketAddr, WireMessage)>(QUIC_INBOUND_QUEUE_CAP);
 
+        let pinned_peers = Arc::new(Mutex::new(HashMap::new()));
+        let tofu_peers = Arc::new(Mutex::new(HashMap::new()));
         let transport = Arc::new(Self {
+            local_peer_id,
+            inner: Arc::clone(&inner),
+            pinned_peers: Arc::clone(&pinned_peers),
+            tofu_peers: Arc::clone(&tofu_peers),
             runtime: Mutex::new(Some(runtime)),
             endpoint: endpoint.clone(),
             conns: Mutex::new(HashMap::new()),
@@ -321,6 +472,8 @@ impl QuicTransport {
                         };
                         let conn_inner = Arc::clone(&accept_inner);
                         let conn_shutdown = Arc::clone(&accept_shutdown);
+                        let conn_pinned = Arc::clone(&pinned_peers);
+                        let conn_tofu = Arc::clone(&tofu_peers);
                         let conn_tx = tx_inbound.clone();
                         tokio::spawn(async move {
                             let _guard = guard;
@@ -328,6 +481,18 @@ impl QuicTransport {
                                 Ok(c) => c,
                                 Err(_) => return,
                             };
+                            if verify_peer_conn_identity(
+                                &conn,
+                                peer_addr,
+                                &conn_pinned,
+                                &conn_tofu,
+                                false,
+                            )
+                            .is_err()
+                            {
+                                conn.close(4u32.into(), b"unauthenticated_peer");
+                                return;
+                            }
                             while !conn_shutdown.load(Ordering::Acquire) {
                                 if conn_inner
                                     .lock()
@@ -428,6 +593,16 @@ impl QuicTransport {
         });
 
         if let Some(conn) = cached {
+            if let Err(err) =
+                verify_peer_conn_identity(&conn, target, &self.pinned_peers, &self.tofu_peers, true)
+            {
+                conn.close(4u32.into(), b"peer_id_mismatch");
+                if let Ok(mut map) = self.conns.lock() {
+                    map.remove(&target);
+                }
+                penalize_peer(&self.inner, target, PENALTY_INVALID_PAYLOAD);
+                return Err(err);
+            }
             if write_quic_payload(&conn, payload).await.is_ok() {
                 return Ok(());
             }
@@ -444,6 +619,14 @@ impl QuicTransport {
             .await
             .map_err(|_| NetError::Timeout)?
             .map_err(|e| NetError::Io(e.to_string()))?;
+
+        if let Err(err) =
+            verify_peer_conn_identity(&conn, target, &self.pinned_peers, &self.tofu_peers, true)
+        {
+            conn.close(4u32.into(), b"peer_id_mismatch");
+            penalize_peer(&self.inner, target, PENALTY_INVALID_PAYLOAD);
+            return Err(err);
+        }
 
         if let Ok(mut map) = self.conns.lock() {
             if !map.contains_key(&target) && map.len() >= MAX_KNOWN_PEERS {
@@ -499,7 +682,14 @@ pub(crate) mod test_support {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tcfg = quinn::TransportConfig::default();
         tcfg.max_concurrent_uni_streams(64u32.into());
-        let client_cfg = build_quic_client_config(provider, Arc::new(tcfg))?;
+        let (cert_der, key_bytes) = generate_quic_identity_cert()?;
+        let client_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.as_slice().to_vec()));
+        let client_cfg = build_quic_client_config_with_cert(
+            provider,
+            Arc::new(tcfg),
+            Some((cert_der, client_key)),
+        )?;
 
         let forged_payloads: Vec<Vec<u8>> = forged_msgs
             .iter()
@@ -532,6 +722,38 @@ pub(crate) mod test_support {
             let _ = tokio::time::timeout(Duration::from_millis(100), ep.wait_idle()).await;
             ep.close(0u32.into(), b"test-done");
             Ok(local)
+        });
+        rt.shutdown_timeout(Duration::from_millis(200));
+        res
+    }
+
+    pub(crate) fn raw_unauthenticated_client_connect(target: SocketAddr) -> Result<(), NetError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = build_quic_client_config_with_cert(
+            provider,
+            Arc::new(quinn::TransportConfig::default()),
+            None,
+        )?;
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|_| NetError::Timeout)?;
+        let res = rt.block_on(async move {
+            let mut ep =
+                quinn::Endpoint::client(bind_addr).map_err(|e| NetError::Io(e.to_string()))?;
+            ep.set_default_client_config(client_cfg);
+            let conn = ep
+                .connect(target, "localhost")
+                .map_err(|e| NetError::Io(e.to_string()))?
+                .await
+                .map_err(|_| NetError::InvalidHandshake)?;
+            let closed = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
+            ep.close(0u32.into(), b"probe-done");
+            match closed {
+                Ok(_) => Err(NetError::InvalidHandshake),
+                Err(_) => Ok(()),
+            }
         });
         rt.shutdown_timeout(Duration::from_millis(200));
         res

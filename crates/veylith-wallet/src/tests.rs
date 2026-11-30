@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::keystore::{
@@ -21,7 +21,7 @@ use veylith_node::{
 
 #[test]
 fn live_loopback_wallet_shield_send_scan_and_disclosure_e2e() {
-    let engine = Arc::new(Mutex::new(NodeEngine::new(20261125).expect("boot node")));
+    let engine = Arc::new(RwLock::new(NodeEngine::new(20261125).expect("boot node")));
     let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
     let client = RpcClient::new(addr.to_string());
 
@@ -332,7 +332,7 @@ fn keystore_v2_balloon_legacy_v1_compat_and_entry_key_validation() {
     .unwrap();
     assert!(WalletStore::load_encrypted(&downgrade_path, "pw-v2").is_err());
 
-    // 3. Legacy v1 keystore decrypts cleanly for seamless migration.
+    // 3. Legacy v1 keystore decrypts and migrates to v2 format.
     let legacy_path = dir.join("v1.enc.json");
     let salt = [7u8; 32];
     let plain = serde_json::to_vec(&store).unwrap();
@@ -473,7 +473,7 @@ fn rfc6455_accept_vector_and_https_over_socks5_proxy() {
         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     );
 
-    let engine = Arc::new(Mutex::new(
+    let engine = Arc::new(RwLock::new(
         NodeEngine::new_with_config(
             NodeConfig {
                 seed: 20261125,
@@ -494,12 +494,13 @@ fn rfc6455_accept_vector_and_https_over_socks5_proxy() {
         HttpServerOptions {
             tls: Some(tls),
             allowed_hosts: allowed,
+            ..HttpServerOptions::default()
         },
         engine,
     )
     .unwrap();
 
-    // Untrusted HTTPS client without pinned custom CA must fail TLS handshake cleanly.
+    // Untrusted HTTPS client without pinned custom CA must fail TLS handshake.
     assert!(
         RpcClient::new(format!("https://{node_addr}"))
             .fetch_health()
@@ -605,7 +606,6 @@ fn rfc6455_accept_vector_and_https_over_socks5_proxy() {
 #[test]
 fn wallet_submits_shielded_tx_via_two_hop_onion_rpc() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
     use veylith_net::{DandelionConfig, P2pNode, P2pTransport};
     use veylith_node::{spawn_http_server, spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode};
 
@@ -617,10 +617,10 @@ fn wallet_submits_shielded_tx_via_two_hop_onion_rpc() {
         max_faucet_vylt: 100,
         validator_slots: None,
     };
-    let entry_engine = Arc::new(Mutex::new(
+    let entry_engine = Arc::new(RwLock::new(
         NodeEngine::new_with_config(test_cfg.clone(), None).expect("boot entry engine"),
     ));
-    let exit_engine = Arc::new(Mutex::new(
+    let exit_engine = Arc::new(RwLock::new(
         NodeEngine::new_with_config(test_cfg, None).expect("boot exit engine"),
     ));
 
@@ -648,8 +648,11 @@ fn wallet_submits_shielded_tx_via_two_hop_onion_rpc() {
         .add_bridge_peer(exit_p2p_addr, exit_pk)
         .expect("register exit bridge peer on entry");
 
-    entry_engine.lock().unwrap().attach_p2p(Arc::new(entry_p2p));
-    exit_engine.lock().unwrap().attach_p2p(Arc::new(exit_p2p));
+    entry_engine
+        .write()
+        .unwrap()
+        .attach_p2p(Arc::new(entry_p2p));
+    exit_engine.write().unwrap().attach_p2p(Arc::new(exit_p2p));
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let sync_handle = spawn_p2p_sync_loop(Arc::clone(&exit_engine), Arc::clone(&shutdown));
@@ -739,7 +742,7 @@ fn wallet_submits_shielded_tx_via_two_hop_onion_rpc() {
     );
     assert!(
         entry_engine
-            .lock()
+            .read()
             .unwrap()
             .ledger
             .spent_nullifiers
@@ -791,7 +794,7 @@ fn live_wallet_ring_shielded_and_bridge_rendezvous_e2e() {
     use veylith_net::BridgeKeypair;
     use veylith_node::{NodeConfig, NodeMode};
 
-    let engine = Arc::new(Mutex::new(
+    let engine = Arc::new(RwLock::new(
         NodeEngine::new_with_config(
             NodeConfig {
                 seed: 6161,
@@ -872,7 +875,7 @@ fn live_wallet_ring_shielded_and_bridge_rendezvous_e2e() {
 
 #[test]
 fn live_wallet_unshield_transparent_transfer_and_reshield_e2e() {
-    let engine = Arc::new(Mutex::new(NodeEngine::new(424242).expect("boot node")));
+    let engine = Arc::new(RwLock::new(NodeEngine::new(424242).expect("boot node")));
     let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
     let client = RpcClient::new(addr.to_string());
 
@@ -994,4 +997,189 @@ fn live_wallet_unshield_transparent_transfer_and_reshield_e2e() {
         alice_unspent,
         (80 * MOTES_PER_VYLT - unshield_amt - DEFAULT_FEE_MOTES) + shield_amt
     );
+}
+
+#[test]
+fn wallet_canonical_two_outputs_randomizes_recipient_slot() {
+    let mut rng = DeterministicRng::from_seed(3031);
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+
+    let mut seen_slot_zero = false;
+    let mut seen_slot_one = false;
+    for _ in 0..32 {
+        let (outputs, _) = crate::tx::build_canonical_two_outputs(
+            &mut rng,
+            &alice,
+            &bob.address(),
+            10 * MOTES_PER_VYLT,
+            5 * MOTES_PER_VYLT,
+            "slot-shuffle",
+        )
+        .expect("build canonical two outputs");
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].stealth.output_index, 0);
+        assert_eq!(outputs[1].stealth.output_index, 1);
+
+        let r0 = bob.recover_output(&outputs[0].stealth).is_some();
+        let r1 = bob.recover_output(&outputs[1].stealth).is_some();
+        assert_ne!(r0, r1, "exactly one slot must belong to recipient");
+        if r0 {
+            seen_slot_zero = true;
+        } else {
+            seen_slot_one = true;
+        }
+    }
+    assert!(
+        seen_slot_zero && seen_slot_one,
+        "recipient must appear across both slot 0 and slot 1"
+    );
+}
+
+#[test]
+fn wallet_recency_weighted_decoy_sampling_skews_newer_notes_with_tail_coverage() {
+    let mut rng = DeterministicRng::from_seed(4042);
+    let total = 100usize;
+    let mut older_half = 0usize;
+    let mut newer_half = 0usize;
+    for _ in 0..2_000 {
+        let idx = crate::tx::sample_recency_weighted_index(&mut rng, total);
+        assert!(idx < total);
+        if idx < total / 2 {
+            older_half += 1;
+        } else {
+            newer_half += 1;
+        }
+    }
+    assert!(
+        newer_half > older_half * 3,
+        "expected strong recency skew toward newer outputs (newer={newer_half}, older={older_half})"
+    );
+    assert!(
+        older_half > 50,
+        "expected non-zero full-history tail sampling (older={older_half})"
+    );
+}
+
+#[test]
+fn wallet_exact_unshield_pads_dummy_change_and_submits_cleanly() {
+    let engine = Arc::new(RwLock::new(NodeEngine::new(5053).expect("boot node")));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut rng = DeterministicRng::from_seed(5054);
+    let alice = StealthKeypair::generate(&mut rng);
+    let exch = TransparentKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+    client.request_faucet(&alice_addr, 10).expect("faucet 10");
+
+    let exact_unshield = 10 * MOTES_PER_VYLT - DEFAULT_FEE_MOTES;
+    let tx = build_unshield_tx(
+        &mut rng,
+        &client,
+        &alice,
+        exch.public_key(),
+        exact_unshield,
+        Some(777),
+        DEFAULT_FEE_MOTES,
+    )
+    .expect("build exact-balance unshield");
+    match &tx {
+        VeyTx::Unshield {
+            shielded_change, ..
+        } => {
+            assert_eq!(
+                shielded_change.len(),
+                1,
+                "exact-balance unshield must emit padded 1-note change"
+            );
+        }
+        _ => panic!("expected Unshield"),
+    }
+    client.submit_tx(&tx).expect("submit padded exact unshield");
+
+    let exch_acct = client
+        .fetch_transparent_account(&exch.address())
+        .expect("fetch exch account");
+    assert_eq!(exch_acct.balance_motes, exact_unshield);
+    let notes = client.fetch_notes().expect("fetch notes");
+    let spendable: u64 = scan_notes(&alice, &notes)
+        .into_iter()
+        .filter(|n| !n.spent)
+        .map(|n| n.value_motes)
+        .sum();
+    assert_eq!(spendable, 0);
+}
+
+#[test]
+fn wallet_preferred_private_send_switches_to_ringshielded_at_min_ring_size() {
+    let engine = Arc::new(RwLock::new(NodeEngine::new(6064).expect("boot node")));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut rng = DeterministicRng::from_seed(6065);
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+    client.request_faucet(&alice_addr, 50).expect("faucet 50");
+
+    // Only 1 note on-chain -> falls back to VeyTx::Shielded.
+    let tx1 = build_preferred_private_send_tx(
+        &mut rng,
+        &client,
+        &alice,
+        &bob.address(),
+        10 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "first-hop",
+    )
+    .expect("build initial preferred send");
+    assert!(matches!(tx1, VeyTx::Shielded { .. }));
+    client.submit_tx(&tx1).expect("submit initial send");
+
+    // Now >= MIN_RING_SIZE notes exist on-chain -> upgrades automatically to VeyTx::RingShielded.
+    let tx2 = build_preferred_private_send_tx(
+        &mut rng,
+        &client,
+        &alice,
+        &bob.address(),
+        5 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "ring-hop",
+    )
+    .expect("build ring-preferred send");
+    assert!(matches!(tx2, VeyTx::RingShielded { .. }));
+    client.submit_tx(&tx2).expect("submit ring send");
+}
+
+#[test]
+fn wallet_pick_ring_members_rejects_out_of_bounds_without_panic() {
+    let engine = Arc::new(RwLock::new(NodeEngine::new(7075).expect("boot node")));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut rng = DeterministicRng::from_seed(7076);
+    let alice = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+    client.request_faucet(&alice_addr, 10).expect("faucet 10");
+    let mut notes = client.fetch_notes().expect("fetch notes");
+
+    assert!(crate::tx::pick_ring_members(&mut rng, &notes, 1, 1).is_err());
+    assert!(crate::tx::pick_ring_members(&mut rng, &notes, 0, 2).is_err());
+    assert!(crate::tx::pick_ring_members(&mut rng, &notes, 0, 0).is_err());
+
+    notes.outputs[0].leaf_index = 99;
+    assert!(crate::tx::pick_ring_members(&mut rng, &notes, 0, 1).is_err());
 }

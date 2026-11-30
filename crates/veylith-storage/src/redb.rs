@@ -12,16 +12,23 @@ use veylith_ledger::{
     SLASH_BOUNTY_BPS,
 };
 
-use crate::{LedgerStore, StorageError};
+use crate::{ct_eq_32, LedgerStore, StorageError};
 
 const REDB_FILE_NAME: &str = "ledger.redb";
 pub(crate) const REDB_HEADER_KEY: &str = "header";
+pub(crate) const REDB_VALID_ROOTS_ORDER_KEY: &str = "valid_roots_order";
+const REDB_CONSENSUS_STATE_KEY: &str = "state";
+const REDB_CONSENSUS_MAC_KEY: &str = "state_mac";
 const REDB_HEADER_VERSION: u32 = 3;
 pub(crate) const REDB_HEADER_VERSION_V2: u32 = 2;
 pub(crate) const REDB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const REDB_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("outputs");
 pub(crate) const REDB_NULLIFIERS: TableDefinition<&[u8], u8> = TableDefinition::new("nullifiers");
 pub(crate) const REDB_VALID_ROOTS: TableDefinition<&[u8], u8> = TableDefinition::new("valid_roots");
+pub(crate) const REDB_ANTI_EQUIVOCATION: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("anti_equivocation");
+pub(crate) const REDB_CONSENSUS_META: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("consensus_meta");
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct GenesisAllocationV2 {
@@ -133,6 +140,8 @@ struct RedbHeaderBody {
     root_count: u64,
     nullifiers_hash: [u8; 32],
     valid_roots_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    valid_roots_order_hash: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -157,14 +166,6 @@ pub(crate) fn hash_sorted_hashes(domain: &[u8], items: &HashSet<[u8; 32]>) -> [u
     hasher.finalize32()
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn compute_redb_header_mac(body: &RedbHeaderBody) -> Result<[u8; 32], StorageError> {
     let body_bytes =
         serde_json::to_vec(body).map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -179,7 +180,19 @@ pub(crate) fn compute_redb_header_mac_v2(
     Ok(hash32(b"veylith.storage.redb.header.v1", &[&body_bytes]))
 }
 
-fn build_signed_redb_header(ledger: &LedgerState) -> Result<Vec<u8>, StorageError> {
+fn encode_valid_roots_order(roots: &[[u8; 32]]) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(roots.len() * 32);
+    for root in roots {
+        encoded.extend_from_slice(root);
+    }
+    encoded
+}
+
+fn hash_valid_roots_order(encoded: &[u8]) -> [u8; 32] {
+    hash32(b"veylith.storage.redb.valid_roots_order.v1", &[encoded])
+}
+
+fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
     let asset_pools: Vec<(AssetId, u64)> = ledger
         .shielded_asset_pools
         .iter()
@@ -196,6 +209,8 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<Vec<u8>, StorageErro
         .iter()
         .map(|(k, v)| (*k, *v))
         .collect();
+    let ordered_roots = ledger.valid_roots_ordered();
+    let valid_roots_order_bytes = encode_valid_roots_order(&ordered_roots);
     let body = RedbHeaderBody {
         version: REDB_HEADER_VERSION,
         genesis: ledger.genesis.clone(),
@@ -228,10 +243,13 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<Vec<u8>, StorageErro
             b"veylith.storage.redb.valid_roots.v1",
             &ledger.valid_roots,
         ),
+        valid_roots_order_hash: Some(hash_valid_roots_order(&valid_roots_order_bytes)),
     };
     let mac = compute_redb_header_mac(&body)?;
     let signed = RedbSignedHeader { body, mac };
-    serde_json::to_vec(&signed).map_err(|e| StorageError::Serialization(e.to_string()))
+    let header_bytes =
+        serde_json::to_vec(&signed).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok((header_bytes, valid_roots_order_bytes))
 }
 
 fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError> {
@@ -284,6 +302,7 @@ fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError>
             root_count: v2.body.root_count,
             nullifiers_hash: v2.body.nullifiers_hash,
             valid_roots_hash: v2.body.valid_roots_hash,
+            valid_roots_order_hash: None,
         });
     }
     Err(StorageError::InvalidSnapshot(format!(
@@ -299,7 +318,7 @@ pub struct RedbLedgerStore {
 }
 
 impl RedbLedgerStore {
-    /// Opens or creates `<dir>/ledger.redb` and initializes all ledger tables cleanly.
+    /// Opens or creates `<dir>/ledger.redb` and initializes all ledger tables.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -314,6 +333,12 @@ impl RedbLedgerStore {
                 .map_err(map_redb_err)?;
             let _ = write_txn
                 .open_table(REDB_VALID_ROOTS)
+                .map_err(map_redb_err)?;
+            let _ = write_txn
+                .open_table(REDB_ANTI_EQUIVOCATION)
+                .map_err(map_redb_err)?;
+            let _ = write_txn
+                .open_table(REDB_CONSENSUS_META)
                 .map_err(map_redb_err)?;
             write_txn.commit().map_err(map_redb_err)?;
         }
@@ -331,7 +356,7 @@ impl RedbLedgerStore {
     }
 
     fn write_full_state(&self, ledger: &LedgerState) -> Result<(), StorageError> {
-        let header_bytes = build_signed_redb_header(ledger)?;
+        let (header_bytes, order_bytes) = build_signed_redb_header(ledger)?;
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         {
             let mut outputs_tbl = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
@@ -365,6 +390,9 @@ impl RedbLedgerStore {
             meta_tbl
                 .insert(REDB_HEADER_KEY, header_bytes.as_slice())
                 .map_err(map_redb_err)?;
+            meta_tbl
+                .insert(REDB_VALID_ROOTS_ORDER_KEY, order_bytes.as_slice())
+                .map_err(map_redb_err)?;
         }
         write_txn.commit().map_err(map_redb_err)?;
         Ok(())
@@ -380,7 +408,6 @@ impl LedgerStore for RedbLedgerStore {
         if txs.is_empty() {
             return Ok(());
         }
-        let header_bytes = build_signed_redb_header(ledger)?;
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         let prev_header_opt = {
             let meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
@@ -394,6 +421,7 @@ impl LedgerStore for RedbLedgerStore {
             drop(write_txn);
             return self.write_full_state(ledger);
         };
+        let (header_bytes, order_bytes) = build_signed_redb_header(ledger)?;
 
         let prev_header = verify_signed_redb_header(&prev_raw)?;
         let prev_out_count = usize::try_from(prev_header.output_count)
@@ -470,6 +498,9 @@ impl LedgerStore for RedbLedgerStore {
             let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
             meta_tbl
                 .insert(REDB_HEADER_KEY, header_bytes.as_slice())
+                .map_err(map_redb_err)?;
+            meta_tbl
+                .insert(REDB_VALID_ROOTS_ORDER_KEY, order_bytes.as_slice())
                 .map_err(map_redb_err)?;
         }
         write_txn.commit().map_err(map_redb_err)?;
@@ -559,13 +590,51 @@ impl LedgerStore for RedbLedgerStore {
             arr.copy_from_slice(slice);
             root_set.insert(arr);
         }
-        let mut valid_roots: Vec<[u8; 32]> = root_set.iter().copied().collect();
-        valid_roots.sort();
         let actual_roots_hash =
             hash_sorted_hashes(b"veylith.storage.redb.valid_roots.v1", &root_set);
         if !ct_eq_32(&actual_roots_hash, &header.valid_roots_hash) {
             return Err(StorageError::ChecksumMismatch);
         }
+        let valid_roots = match header.valid_roots_order_hash {
+            Some(expected_order_hash) => {
+                let Some(order_guard) = meta_tbl
+                    .get(REDB_VALID_ROOTS_ORDER_KEY)
+                    .map_err(map_redb_err)?
+                else {
+                    return Err(StorageError::ChecksumMismatch);
+                };
+                let order_bytes = order_guard.value();
+                let expected_len = root_count.checked_mul(32).ok_or_else(|| {
+                    StorageError::InvalidSnapshot(String::from("root order byte length overflow"))
+                })?;
+                if order_bytes.len() != expected_len {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let actual_order_hash = hash_valid_roots_order(order_bytes);
+                if !ct_eq_32(&actual_order_hash, &expected_order_hash) {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let mut ordered = Vec::with_capacity(root_count);
+                let mut seen = HashSet::with_capacity(root_count);
+                for chunk in order_bytes.chunks_exact(32) {
+                    let mut root = [0u8; 32];
+                    root.copy_from_slice(chunk);
+                    if !root_set.contains(&root) || !seen.insert(root) {
+                        return Err(StorageError::ChecksumMismatch);
+                    }
+                    ordered.push(root);
+                }
+                if seen.len() != root_set.len() {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                ordered
+            }
+            None => {
+                let mut ordered: Vec<[u8; 32]> = root_set.iter().copied().collect();
+                ordered.sort();
+                ordered
+            }
+        };
 
         let snap = LedgerSnapshot {
             genesis: header.genesis,
@@ -600,4 +669,123 @@ impl LedgerStore for RedbLedgerStore {
         }
         Ok(Some(ledger))
     }
+
+    fn record_signed_round(
+        &self,
+        epoch: u64,
+        round: u64,
+        author: [u8; 32],
+        header_digest: [u8; 32],
+    ) -> Result<(), StorageError> {
+        let key = encode_anti_equivocation_key(epoch, round, &author);
+        let write_txn = self.db.begin_write().map_err(map_redb_err)?;
+        {
+            let mut tbl = write_txn
+                .open_table(REDB_ANTI_EQUIVOCATION)
+                .map_err(map_redb_err)?;
+            if let Some(existing) = tbl.get(key.as_slice()).map_err(map_redb_err)? {
+                let slice = existing.value();
+                if slice.len() != 32 {
+                    return Err(StorageError::InvalidSnapshot(String::from(
+                        "corrupt anti-equivocation digest length in redb",
+                    )));
+                }
+                let mut prev = [0u8; 32];
+                prev.copy_from_slice(slice);
+                if ct_eq_32(&prev, &header_digest) {
+                    return Ok(());
+                }
+                return Err(StorageError::EquivocationBlocked { epoch, round });
+            }
+            tbl.insert(key.as_slice(), header_digest.as_slice())
+                .map_err(map_redb_err)?;
+        }
+        write_txn.commit().map_err(map_redb_err)?;
+        Ok(())
+    }
+
+    fn load_signed_rounds(&self, epoch: u64) -> Result<Vec<crate::SignedRoundEntry>, StorageError> {
+        let read_txn = self.db.begin_read().map_err(map_redb_err)?;
+        let tbl = read_txn
+            .open_table(REDB_ANTI_EQUIVOCATION)
+            .map_err(map_redb_err)?;
+        let epoch_be = epoch.to_be_bytes();
+        let mut out = Vec::new();
+        for item_res in tbl.iter().map_err(map_redb_err)? {
+            let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
+            let k = k_guard.value();
+            let v = v_guard.value();
+            if k.len() != 48 || v.len() != 32 {
+                return Err(StorageError::InvalidSnapshot(String::from(
+                    "corrupt anti-equivocation entry in redb",
+                )));
+            }
+            if k[..8] != epoch_be {
+                continue;
+            }
+            let round = u64::from_be_bytes([k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]]);
+            let mut author = [0u8; 32];
+            author.copy_from_slice(&k[16..48]);
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(v);
+            out.push((round, author, digest));
+        }
+        Ok(out)
+    }
+
+    fn save_consensus_state(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        let mac = hash_consensus_state(bytes);
+        let write_txn = self.db.begin_write().map_err(map_redb_err)?;
+        {
+            let mut tbl = write_txn
+                .open_table(REDB_CONSENSUS_META)
+                .map_err(map_redb_err)?;
+            tbl.insert(REDB_CONSENSUS_STATE_KEY, bytes)
+                .map_err(map_redb_err)?;
+            tbl.insert(REDB_CONSENSUS_MAC_KEY, mac.as_slice())
+                .map_err(map_redb_err)?;
+        }
+        write_txn.commit().map_err(map_redb_err)?;
+        Ok(())
+    }
+
+    fn load_consensus_state(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        let read_txn = self.db.begin_read().map_err(map_redb_err)?;
+        let tbl = read_txn
+            .open_table(REDB_CONSENSUS_META)
+            .map_err(map_redb_err)?;
+        let state_opt = tbl.get(REDB_CONSENSUS_STATE_KEY).map_err(map_redb_err)?;
+        let mac_opt = tbl.get(REDB_CONSENSUS_MAC_KEY).map_err(map_redb_err)?;
+        let result = match (state_opt, mac_opt) {
+            (None, None) => Ok(None),
+            (Some(state_guard), Some(mac_guard)) => {
+                let bytes = state_guard.value();
+                let mac_slice = mac_guard.value();
+                if mac_slice.len() != 32 {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let mut mac = [0u8; 32];
+                mac.copy_from_slice(mac_slice);
+                let expected = hash_consensus_state(bytes);
+                if !ct_eq_32(&expected, &mac) {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                Ok(Some(bytes.to_vec()))
+            }
+            _ => Err(StorageError::ChecksumMismatch),
+        };
+        result
+    }
+}
+
+fn encode_anti_equivocation_key(epoch: u64, round: u64, author: &[u8; 32]) -> [u8; 48] {
+    let mut key = [0u8; 48];
+    key[..8].copy_from_slice(&epoch.to_be_bytes());
+    key[8..16].copy_from_slice(&round.to_be_bytes());
+    key[16..48].copy_from_slice(author);
+    key
+}
+
+fn hash_consensus_state(bytes: &[u8]) -> [u8; 32] {
+    hash32(b"veylith.storage.redb.consensus_state.v1", &[bytes])
 }

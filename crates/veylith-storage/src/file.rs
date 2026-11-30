@@ -8,14 +8,31 @@ use serde::{Deserialize, Serialize};
 use veylith_crypto::{encode_hex, hash32};
 use veylith_ledger::{LedgerSnapshot, LedgerState, VeyTx};
 
-use crate::{LedgerStore, StorageError, DEFAULT_WAL_CHECKPOINT_TXS};
+use crate::{ct_eq_32, LedgerStore, StorageError, DEFAULT_WAL_CHECKPOINT_TXS};
 
 const STATE_FILE_NAME: &str = "ledger_state.json";
 const WAL_FILE_NAME: &str = "ledger.wal";
+const SIGNED_ROUNDS_FILE_NAME: &str = "signed_rounds.json";
+const CONSENSUS_STATE_FILE_NAME: &str = "consensus_state.bin";
 const ENVELOPE_VERSION: u32 = 1;
 const WAL_VERSION: u8 = 1;
 const MAX_WAL_BATCH_TXS: usize = 1024;
 const MAX_LEDGER_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SignedRoundRecord {
+    epoch: u64,
+    round: u64,
+    author: [u8; 32],
+    header_digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignedRoundsEnvelope {
+    version: u32,
+    mac: [u8; 32],
+    entries: Vec<SignedRoundRecord>,
+}
 
 #[derive(Serialize, Deserialize)]
 struct PersistedEnvelope {
@@ -61,6 +78,89 @@ impl FileLedgerStore {
 
     pub(crate) fn backup_file_path(&self) -> PathBuf {
         self.dir.join("ledger_state.json.bak")
+    }
+
+    fn signed_rounds_file_path(&self) -> PathBuf {
+        self.dir.join(SIGNED_ROUNDS_FILE_NAME)
+    }
+
+    fn consensus_state_file_path(&self) -> PathBuf {
+        self.dir.join(CONSENSUS_STATE_FILE_NAME)
+    }
+
+    fn write_atomic_private(
+        &self,
+        final_path: &Path,
+        tmp_name: &str,
+        bak_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        fs::create_dir_all(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let tmp_path = self.dir.join(tmp_name);
+        let bak_path = self.dir.join(bak_name);
+
+        {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut tmp = opts
+                .open(&tmp_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            if let Err(err) = tmp.write_all(bytes).and_then(|_| tmp.sync_all()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(StorageError::Io(err.to_string()));
+            }
+        }
+
+        if final_path.exists() {
+            if bak_path.exists() {
+                fs::remove_file(&bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            }
+            fs::rename(final_path, &bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
+        }
+        if let Err(err) = fs::rename(&tmp_path, final_path) {
+            if bak_path.exists() {
+                let _ = fs::rename(&bak_path, final_path);
+            }
+            return Err(StorageError::Io(err.to_string()));
+        }
+        if bak_path.exists() {
+            let _ = fs::remove_file(&bak_path);
+        }
+        Ok(())
+    }
+
+    fn load_signed_round_records(&self) -> Result<Vec<SignedRoundRecord>, StorageError> {
+        let path = self.signed_rounds_file_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let meta = fs::metadata(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        if meta.len() > MAX_LEDGER_FILE_BYTES {
+            return Err(StorageError::InvalidSnapshot(format!(
+                "signed rounds file exceeds {MAX_LEDGER_FILE_BYTES} bytes"
+            )));
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let env: SignedRoundsEnvelope =
+            serde_json::from_str(&raw).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        if env.version != ENVELOPE_VERSION {
+            return Err(StorageError::InvalidSnapshot(format!(
+                "unsupported signed rounds envelope version {}",
+                env.version
+            )));
+        }
+        let entries_bytes = serde_json::to_vec(&env.entries)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let expected_mac = hash32(b"veylith.storage.file.signed_rounds.v1", &[&entries_bytes]);
+        if !ct_eq_32(&expected_mac, &env.mac) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        Ok(env.entries)
     }
 
     /// Returns the root directory of this store.
@@ -261,43 +361,13 @@ impl LedgerStore for FileLedgerStore {
         };
         let encoded = serde_json::to_vec(&envelope)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
-
-        let tmp_path = self.dir.join("ledger_state.json.tmp");
-        let bak_path = self.backup_file_path();
         let final_path = self.state_file_path();
-
-        {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut tmp = opts
-                .open(&tmp_path)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            if let Err(err) = tmp.write_all(&encoded).and_then(|_| tmp.sync_all()) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(StorageError::Io(err.to_string()));
-            }
-        }
-
-        if final_path.exists() {
-            if bak_path.exists() {
-                fs::remove_file(&bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
-            }
-            fs::rename(&final_path, &bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            if bak_path.exists() {
-                let _ = fs::rename(&bak_path, &final_path);
-            }
-            return Err(StorageError::Io(err.to_string()));
-        }
-        if bak_path.exists() {
-            let _ = fs::remove_file(&bak_path);
-        }
+        self.write_atomic_private(
+            &final_path,
+            "ledger_state.json.tmp",
+            "ledger_state.json.bak",
+            &encoded,
+        )?;
         let wal_path = self.wal_file_path();
         if wal_path.exists() {
             let _ = fs::remove_file(&wal_path);
@@ -335,5 +405,100 @@ impl LedgerStore for FileLedgerStore {
         self.wal_txs_since_checkpoint
             .store(replayed, Ordering::Release);
         Ok(Some(ledger))
+    }
+
+    fn record_signed_round(
+        &self,
+        epoch: u64,
+        round: u64,
+        author: [u8; 32],
+        header_digest: [u8; 32],
+    ) -> Result<(), StorageError> {
+        let mut records = self.load_signed_round_records()?;
+        if let Some(existing) = records
+            .iter()
+            .find(|r| r.epoch == epoch && r.round == round && r.author == author)
+        {
+            if ct_eq_32(&existing.header_digest, &header_digest) {
+                return Ok(());
+            }
+            return Err(StorageError::EquivocationBlocked { epoch, round });
+        }
+        records.push(SignedRoundRecord {
+            epoch,
+            round,
+            author,
+            header_digest,
+        });
+        let entries_bytes =
+            serde_json::to_vec(&records).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let mac = hash32(b"veylith.storage.file.signed_rounds.v1", &[&entries_bytes]);
+        let env = SignedRoundsEnvelope {
+            version: ENVELOPE_VERSION,
+            mac,
+            entries: records,
+        };
+        let encoded =
+            serde_json::to_vec(&env).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let final_path = self.signed_rounds_file_path();
+        self.write_atomic_private(
+            &final_path,
+            "signed_rounds.json.tmp",
+            "signed_rounds.json.bak",
+            &encoded,
+        )
+    }
+
+    fn load_signed_rounds(&self, epoch: u64) -> Result<Vec<crate::SignedRoundEntry>, StorageError> {
+        let records = self.load_signed_round_records()?;
+        Ok(records
+            .into_iter()
+            .filter(|r| r.epoch == epoch)
+            .map(|r| (r.round, r.author, r.header_digest))
+            .collect())
+    }
+
+    fn save_consensus_state(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        let mac = hash32(b"veylith.storage.file.consensus_state.v1", &[bytes]);
+        let mut framed = Vec::with_capacity(32 + bytes.len());
+        framed.extend_from_slice(&mac);
+        framed.extend_from_slice(bytes);
+        let final_path = self.consensus_state_file_path();
+        self.write_atomic_private(
+            &final_path,
+            "consensus_state.bin.tmp",
+            "consensus_state.bin.bak",
+            &framed,
+        )
+    }
+
+    fn load_consensus_state(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        let final_path = self.consensus_state_file_path();
+        let bak_path = self.dir.join("consensus_state.bin.bak");
+        let path = if final_path.exists() {
+            final_path
+        } else if bak_path.exists() {
+            bak_path
+        } else {
+            return Ok(None);
+        };
+        let meta = fs::metadata(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        if meta.len() > MAX_LEDGER_FILE_BYTES {
+            return Err(StorageError::InvalidSnapshot(format!(
+                "consensus state exceeds {MAX_LEDGER_FILE_BYTES} bytes"
+            )));
+        }
+        let raw = fs::read(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        if raw.len() < 32 {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        let mut mac = [0u8; 32];
+        mac.copy_from_slice(&raw[..32]);
+        let payload = &raw[32..];
+        let expected = hash32(b"veylith.storage.file.consensus_state.v1", &[payload]);
+        if !ct_eq_32(&expected, &mac) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        Ok(Some(payload.to_vec()))
     }
 }

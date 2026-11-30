@@ -5,25 +5,29 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use veylith_consensus::{ConsensusError, DagHeader, EpochValidator, VeyDag};
+use veylith_consensus::{
+    compute_batch_root, empty_batch_root, BatchManifestEntry, ConsensusError, DagHeader,
+    EpochValidator, VeyDag, MAX_BATCH_TX_DIGESTS,
+};
 use veylith_crypto::onion::OnionKeypair;
 use veylith_crypto::{
     decode_hex32, decrypt_note_memo, derive_key_image_nullifier, derive_stealth_output, encode_hex,
-    encrypt_note_memo, format_transparent_address, hash32,
+    encrypt_note_memo, format_transparent_address, hash32, hash_to_scalar,
     prove_asset_payment_disclosure_as_recipient, prove_blinding_excess, prove_spend_auth,
     random_nonzero_scalar, random_scalar, verify_payment_disclosure, AssetId, DeterministicRng,
-    EpochTrapdoorSchedule, MerkleAccumulator, RangeProof64, StealthKeypair, TrapdoorValidatorKey,
-    ValueCommitment,
+    EpochTrapdoorSchedule, MerkleAccumulator, RangeProof64, StealthKeypair, TransparentKeypair,
+    TrapdoorValidatorKey, ValueCommitment,
 };
 use veylith_ledger::{
-    compute_tx_binding, LedgerState, RestitutionVault, ShieldedOutput, ShieldedSpend,
-    VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
+    compute_shield_tx_binding, compute_tx_binding, LedgerState, RestitutionVault, ShieldedOutput,
+    ShieldedSpend, ValidatorEpochParticipation, VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
+    SHIELD_TX_SIG_DOMAIN,
 };
 use veylith_net::{current_unix_secs, BridgeDirectory, BridgeTicket, P2pNode};
 use veylith_storage::{FileLedgerStore, LedgerStore};
@@ -32,10 +36,51 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::types::*;
 use crate::{
     BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, DEFAULT_FEE_MOTES, EPOCH_ROUNDS,
-    MAX_APPLIED_TX_DIGESTS, MAX_BATCH_TXS, MAX_FAUCET_ENTRIES, MAX_PENDING_REMOTE_HEADERS,
-    MAX_RATE_LIMIT_IPS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
+    MAX_APPLIED_TX_DIGESTS, MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_FAUCET_ENTRIES,
+    MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS, MAX_RATE_LIMIT_IPS,
+    MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
     ONION_RATE_WINDOW_SECS, VALIDATOR_STAKE_VYLT,
 };
+
+const PERSISTED_CONSENSUS_VERSION: u32 = 1;
+
+fn derive_testnet_faucet_keypair(seed: u64) -> TransparentKeypair {
+    let mut ctr = 0u32;
+    loop {
+        let sk = hash_to_scalar(
+            b"veylith.node.testnet_faucet.v1",
+            &[&seed.to_le_bytes(), &ctr.to_le_bytes()],
+        );
+        if let Some(kp) = TransparentKeypair::from_secret_scalar(sk) {
+            return kp;
+        }
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedConsensusState {
+    version: u32,
+    epoch: u64,
+    next_round: u64,
+    confirm_until_round: u64,
+    dag_headers: Vec<DagHeader>,
+    executed_headers: Vec<[u8; 32]>,
+    executed_anchor_count: usize,
+    batch_manifests: Vec<BatchManifestEntry>,
+    applied_tx_digests: Vec<[u8; 32]>,
+    discarded_tx_digests: Vec<[u8; 32]>,
+    tx_log: Vec<FinalizedTxRecord>,
+    tx_by_digest: Vec<([u8; 32], FinalizedTxRecord)>,
+    transparent_history: Vec<([u8; 32], Vec<TransparentTxRecord>)>,
+    round_log: Vec<RoundRecord>,
+    faucet_next_nonce: u64,
+}
+
+struct RestoredConsensusData {
+    state: PersistedConsensusState,
+    signed_rounds: HashMap<(u64, [u8; 32]), [u8; 32]>,
+}
 
 struct BootstrappedChain {
     ledger: LedgerState,
@@ -43,9 +88,38 @@ struct BootstrappedChain {
     epoch: u64,
     schedules: Vec<Option<EpochTrapdoorSchedule>>,
     loaded_persisted: bool,
+    restored: Option<RestoredConsensusData>,
 }
 
 impl BootstrappedChain {
+    fn build_committee_and_schedules(
+        ledger: &LedgerState,
+        epoch: u64,
+        validators: &[TrapdoorValidatorKey],
+    ) -> Result<(Vec<EpochValidator>, Vec<Option<EpochTrapdoorSchedule>>), String> {
+        let mut committee = Vec::with_capacity(validators.len());
+        let mut schedules = Vec::with_capacity(validators.len());
+        for v in validators {
+            let is_slashed = ledger
+                .stakes
+                .iter()
+                .any(|s| s.burn_commitment == v.burn_commitment && s.slashed);
+            if is_slashed {
+                schedules.push(None);
+                continue;
+            }
+            let sched = v
+                .prepare_epoch(epoch, EPOCH_ROUNDS)
+                .ok_or_else(|| String::from("invalid epoch schedule"))?;
+            committee.push(EpochValidator {
+                burn_commitment: v.burn_commitment,
+                epoch_slope_root: sched.epoch_slope_root,
+            });
+            schedules.push(Some(sched));
+        }
+        Ok((committee, schedules))
+    }
+
     fn from_persisted(
         persisted_ledger: LedgerState,
         validators: &[TrapdoorValidatorKey],
@@ -71,10 +145,92 @@ impl BootstrappedChain {
             epoch: last_epoch,
             schedules: vec![None; validators.len()],
             loaded_persisted: true,
+            restored: None,
         })
     }
 
-    fn fresh_genesis(validators: &[TrapdoorValidatorKey]) -> Result<Self, String> {
+    fn from_persisted_with_consensus(
+        persisted_ledger: LedgerState,
+        raw_consensus: &[u8],
+        store: &dyn LedgerStore,
+        validators: &[TrapdoorValidatorKey],
+    ) -> Result<Self, String> {
+        let mut state: PersistedConsensusState = serde_json::from_slice(raw_consensus)
+            .map_err(|e| format!("corrupt persisted consensus state: {e}"))?;
+        if state.version != PERSISTED_CONSENSUS_VERSION {
+            return Err(format!(
+                "unsupported persisted consensus version {}",
+                state.version
+            ));
+        }
+        let persisted_epoch = persisted_ledger
+            .stakes
+            .iter()
+            .map(|s| s.epoch)
+            .max()
+            .unwrap_or(1);
+        if state.epoch != persisted_epoch {
+            return Err(format!(
+                "persisted consensus epoch {} mismatches ledger stake epoch {persisted_epoch}",
+                state.epoch
+            ));
+        }
+        if state.next_round > EPOCH_ROUNDS {
+            return Err(format!(
+                "persisted next_round {} exceeds epoch_rounds {EPOCH_ROUNDS}",
+                state.next_round
+            ));
+        }
+
+        let (committee, schedules) =
+            Self::build_committee_and_schedules(&persisted_ledger, state.epoch, validators)?;
+        let mut dag = VeyDag::new(state.epoch, EPOCH_ROUNDS, committee)
+            .map_err(|e| format!("dag restore init failed: {e}"))?;
+        state
+            .dag_headers
+            .sort_by_key(|h| (h.round, h.author_burn_commitment));
+        for hdr in state.dag_headers.drain(..) {
+            if let Ok(Some(_)) = dag
+                .insert_header(hdr)
+                .map_err(|e| format!("persisted dag header restore failed: {e}"))
+            {
+                return Err(String::from(
+                    "persisted consensus state contains conflicting header equivocation",
+                ));
+            }
+        }
+        if state.executed_anchor_count > dag.committed_anchors.len() {
+            return Err(String::from(
+                "persisted executed_anchor_count exceeds rebuilt DAG anchors",
+            ));
+        }
+
+        let loaded_rounds = store
+            .load_signed_rounds(state.epoch)
+            .map_err(|e| format!("failed loading anti-equivocation WAL: {e}"))?;
+        let mut signed_rounds = HashMap::with_capacity(loaded_rounds.len());
+        for (round, author, digest) in loaded_rounds {
+            signed_rounds.insert((round, author), digest);
+        }
+
+        let epoch = state.epoch;
+        Ok(Self {
+            ledger: persisted_ledger,
+            dag,
+            epoch,
+            schedules,
+            loaded_persisted: true,
+            restored: Some(RestoredConsensusData {
+                state,
+                signed_rounds,
+            }),
+        })
+    }
+
+    fn fresh_genesis(
+        validators: &[TrapdoorValidatorKey],
+        testnet_faucet_pk: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
         let mut victim_tree = MerkleAccumulator::default();
         victim_tree.append(RestitutionVault::victim_claim_leaf(
             b"0xVictimA",
@@ -86,6 +242,11 @@ impl BootstrappedChain {
         ));
         let mut ledger = LedgerState::bootstrap(100_000_000, victim_tree.root())
             .map_err(|e| format!("bootstrap failed: {e}"))?;
+        if let Some(faucet_pk) = testnet_faucet_pk {
+            ledger
+                .assign_ops_gas_float_to_account(faucet_pk)
+                .map_err(|e| format!("faucet account init failed: {e}"))?;
+        }
 
         let epoch = 1u64;
         let mut schedules = Vec::with_capacity(validators.len());
@@ -117,6 +278,7 @@ impl BootstrappedChain {
             epoch,
             schedules,
             loaded_persisted: false,
+            restored: None,
         })
     }
 }
@@ -335,7 +497,8 @@ pub struct NodeEngine {
     faucet_cooldown_secs: u64,
     max_faucet_vylt: u64,
     faucet_last_claim: HashMap<String, Instant>,
-    last_p2p_shield: Option<Instant>,
+    faucet_key: TransparentKeypair,
+    faucet_next_nonce: u64,
     pub ledger: LedgerState,
     pub dag: VeyDag,
     pub epoch: u64,
@@ -346,6 +509,7 @@ pub struct NodeEngine {
     pending_remote_headers: VecDeque<DagHeader>,
     pub(crate) validators: Vec<TrapdoorValidatorKey>,
     schedules: Vec<Option<EpochTrapdoorSchedule>>,
+    signed_rounds: HashMap<(u64, [u8; 32]), [u8; 32]>,
     demo_wallets: Vec<(String, StealthKeypair)>,
     tx_log: VecDeque<FinalizedTxRecord>,
     tx_by_digest: HashMap<[u8; 32], FinalizedTxRecord>,
@@ -353,6 +517,16 @@ pub struct NodeEngine {
     transparent_history: HashMap<[u8; 32], VecDeque<TransparentTxRecord>>,
     applied_tx_order: VecDeque<[u8; 32]>,
     applied_tx_digests: HashSet<[u8; 32]>,
+    discarded_tx_order: VecDeque<[u8; 32]>,
+    discarded_tx_digests: HashSet<[u8; 32]>,
+    pending_verified_txs: HashMap<[u8; 32], VerifiedCryptoTx>,
+    pending_tx_order: VecDeque<[u8; 32]>,
+    batch_manifests: HashMap<[u8; 32], Vec<[u8; 32]>>,
+    batch_manifest_order: VecDeque<[u8; 32]>,
+    mempool_digests: VecDeque<[u8; 32]>,
+    mempool_set: HashSet<[u8; 32]>,
+    executed_headers: HashSet<[u8; 32]>,
+    executed_anchor_count: usize,
     onion_key: OnionKeypair,
     onion_tag_order: VecDeque<[u8; 32]>,
     onion_tags: HashSet<[u8; 32]>,
@@ -364,22 +538,27 @@ pub struct NodeEngine {
     p2p: Option<Arc<P2pNode>>,
 }
 
-/// Outbound transactions and DAG headers produced under lock to flush after releasing `Mutex<NodeEngine>`.
+/// Outbound transactions, batch manifests, and DAG headers produced under lock to flush after releasing `Mutex<NodeEngine>`.
 #[derive(Clone, Default)]
 pub struct PendingGossipBatch {
     pub p2p: Option<Arc<P2pNode>>,
     pub txs: Vec<VeyTx>,
+    pub manifests: Vec<BatchManifestEntry>,
     pub headers: Vec<DagHeader>,
+    pub pending_quorum: bool,
 }
 
 impl PendingGossipBatch {
-    /// Broadcasts queued transactions and DAG headers over P2P outside the engine lock.
+    /// Broadcasts queued transactions, batch manifests, and DAG headers over P2P outside the engine lock.
     pub fn flush(self) {
         let Some(p2p) = self.p2p else {
             return;
         };
         for tx in self.txs {
             let _ = p2p.submit_local_tx(tx);
+        }
+        for (batch_root, tx_digests) in self.manifests {
+            let _ = p2p.broadcast_manifest(batch_root, tx_digests);
         }
         for hdr in self.headers {
             let _ = p2p.broadcast_header(hdr);
@@ -392,6 +571,8 @@ pub type DeferredHttpTxOutcome =
     Result<(SubmitTxResponse, PendingGossipBatch), (&'static str, String)>;
 pub type DeferredBatchOutcome =
     Result<(BatchSubmitResponse, PendingGossipBatch), (&'static str, String)>;
+type RoundHeaderProposal = (u64, Vec<DagHeader>, Option<BatchManifestEntry>);
+type RemoteHeadersOutcome = (usize, Vec<DagHeader>, Vec<BatchManifestEntry>, Vec<VeyTx>);
 
 impl NodeEngine {
     /// Boots a 4-validator offline devnet from `seed` in memory (`NodeMode::Demo`).
@@ -466,26 +647,41 @@ impl NodeEngine {
                 }
             }
         }
-        let persisted = match &store {
+        let faucet_key = derive_testnet_faucet_keypair(config.seed);
+        let testnet_faucet_pk = (config.mode == NodeMode::Testnet).then(|| faucet_key.public_key());
+        let persisted_ledger = match &store {
             Some(s) => s
                 .load_ledger()
                 .map_err(|e| format!("failed loading persisted ledger: {e}"))?,
             None => None,
         };
-        let chain = match persisted {
-            Some(persisted_ledger) => {
-                BootstrappedChain::from_persisted(persisted_ledger, &validators)?
-            }
-            None => BootstrappedChain::fresh_genesis(&validators)?,
+        let persisted_consensus = match (&store, &persisted_ledger) {
+            (Some(s), Some(_)) => s
+                .load_consensus_state()
+                .map_err(|e| format!("failed loading persisted consensus state: {e}"))?,
+            _ => None,
         };
-        Self::assemble_and_warmup(config, validators, store, chain)
+        let chain = match (persisted_ledger, persisted_consensus, &store) {
+            (Some(ledger), Some(raw_consensus), Some(s)) => {
+                BootstrappedChain::from_persisted_with_consensus(
+                    ledger,
+                    &raw_consensus,
+                    s.as_ref(),
+                    &validators,
+                )?
+            }
+            (Some(ledger), _, _) => BootstrappedChain::from_persisted(ledger, &validators)?,
+            (None, _, _) => BootstrappedChain::fresh_genesis(&validators, testnet_faucet_pk)?,
+        };
+        Self::assemble_and_warmup(config, validators, store, faucet_key, chain)
     }
 
     fn assemble_and_warmup(
         config: NodeConfig,
         validators: Vec<TrapdoorValidatorKey>,
         store: Option<Arc<dyn LedgerStore>>,
-        chain: BootstrappedChain,
+        faucet_key: TransparentKeypair,
+        mut chain: BootstrappedChain,
     ) -> Result<Self, String> {
         let mut rng = DeterministicRng::from_seed(config.seed);
         let demo_wallets = match config.mode {
@@ -501,6 +697,7 @@ impl NodeEngine {
             NodeMode::Demo => OnionKeypair::from_seed(config.seed ^ 0x4F4E_494F_4E5F_4B45),
         };
         let is_full_local = config.validator_slots.is_none();
+        let restored = chain.restored.take();
         let mut engine = Self {
             rng,
             mode: config.mode,
@@ -508,7 +705,8 @@ impl NodeEngine {
             faucet_cooldown_secs: config.faucet_cooldown_secs,
             max_faucet_vylt: config.max_faucet_vylt.max(1),
             faucet_last_claim: HashMap::new(),
-            last_p2p_shield: None,
+            faucet_key,
+            faucet_next_nonce: 0,
             ledger: chain.ledger,
             dag: chain.dag,
             epoch: chain.epoch,
@@ -519,6 +717,7 @@ impl NodeEngine {
             pending_remote_headers: VecDeque::new(),
             validators,
             schedules: chain.schedules,
+            signed_rounds: HashMap::new(),
             demo_wallets,
             tx_log: VecDeque::new(),
             tx_by_digest: HashMap::new(),
@@ -526,6 +725,16 @@ impl NodeEngine {
             transparent_history: HashMap::new(),
             applied_tx_order: VecDeque::new(),
             applied_tx_digests: HashSet::new(),
+            discarded_tx_order: VecDeque::new(),
+            discarded_tx_digests: HashSet::new(),
+            pending_verified_txs: HashMap::new(),
+            pending_tx_order: VecDeque::new(),
+            batch_manifests: HashMap::new(),
+            batch_manifest_order: VecDeque::new(),
+            mempool_digests: VecDeque::new(),
+            mempool_set: HashSet::new(),
+            executed_headers: HashSet::new(),
+            executed_anchor_count: 0,
             onion_key,
             onion_tag_order: VecDeque::new(),
             onion_tags: HashSet::new(),
@@ -542,8 +751,48 @@ impl NodeEngine {
             store,
             p2p: None,
         };
+        if let Some(restored_data) = restored {
+            let st = restored_data.state;
+            engine.next_round = st.next_round;
+            engine.confirm_until_round = st.confirm_until_round;
+            engine.executed_headers = st.executed_headers.into_iter().collect();
+            engine.executed_anchor_count = st.executed_anchor_count;
+            engine.faucet_next_nonce = st.faucet_next_nonce;
+            engine.round_log = st.round_log;
+            engine.signed_rounds = restored_data.signed_rounds;
+
+            for (root, digests) in st.batch_manifests {
+                engine.store_batch_manifest(root, digests);
+            }
+            for d in st.applied_tx_digests {
+                engine.record_applied_digest(d);
+            }
+            for d in st.discarded_tx_digests {
+                engine.record_discarded_digest(d);
+            }
+            for rec in st.tx_log {
+                engine.push_tx_log(rec);
+            }
+            for (d, rec) in st.tx_by_digest {
+                if !engine.tx_by_digest.contains_key(&d) {
+                    if engine.tx_by_digest.len() >= MAX_TX_LOOKUP {
+                        if let Some(evicted) = engine.tx_by_digest_order.pop_front() {
+                            engine.tx_by_digest.remove(&evicted);
+                        }
+                    }
+                    engine.tx_by_digest_order.push_back(d);
+                }
+                engine.tx_by_digest.insert(d, rec);
+            }
+            for (acct, recs) in st.transparent_history {
+                for rec in recs {
+                    engine.push_transparent_history_entry(acct, rec);
+                }
+            }
+            return Ok(engine);
+        }
         if chain.loaded_persisted {
-            engine.rollover_epoch()?;
+            engine.advance_epoch_on_restart()?;
         }
         let init_rounds = if is_full_local { 3 } else { 1 };
         for _ in 0..init_rounds {
@@ -559,6 +808,7 @@ impl NodeEngine {
             s.save_ledger(&engine.ledger)
                 .map_err(|e| format!("{label}: {e}"))?;
         }
+        engine.persist_consensus_checkpoint()?;
         Ok(engine)
     }
     /// Returns the runtime mode (`Demo` or `Testnet`).
@@ -628,9 +878,9 @@ impl NodeEngine {
     }
 
     /// Returns currently valid non-expired `BridgeTicket`s registered with this node.
-    pub fn list_bridges(&mut self) -> BridgesResponse {
+    pub fn list_bridges(&self) -> BridgesResponse {
         BridgesResponse {
-            bridges: self.bridge_dir.active_tickets(current_unix_secs()),
+            bridges: self.bridge_dir.active_tickets_snapshot(current_unix_secs()),
         }
     }
 
@@ -715,11 +965,400 @@ impl NodeEngine {
         out
     }
 
-    fn rollover_epoch(&mut self) -> Result<(), String> {
+    fn record_bounded_digest(
+        order: &mut VecDeque<[u8; 32]>,
+        set: &mut HashSet<[u8; 32]>,
+        cap: usize,
+        digest: [u8; 32],
+    ) {
+        if set.insert(digest) {
+            while order.len() >= cap {
+                if let Some(oldest) = order.pop_front() {
+                    set.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            order.push_back(digest);
+        }
+    }
+
+    fn insert_bounded_entry<V>(
+        order: &mut VecDeque<[u8; 32]>,
+        map: &mut HashMap<[u8; 32], V>,
+        cap: usize,
+        key: [u8; 32],
+        value: V,
+    ) {
+        if !map.contains_key(&key) {
+            while map.len() >= cap {
+                if let Some(oldest) = order.pop_front() {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            if order.len() >= cap.saturating_mul(2) {
+                order.retain(|k| map.contains_key(k));
+            }
+            order.push_back(key);
+        }
+        map.insert(key, value);
+    }
+
+    fn record_discarded_digest(&mut self, digest: [u8; 32]) {
+        self.pending_verified_txs.remove(&digest);
+        self.mempool_set.remove(&digest);
+        Self::record_bounded_digest(
+            &mut self.discarded_tx_order,
+            &mut self.discarded_tx_digests,
+            MAX_APPLIED_TX_DIGESTS,
+            digest,
+        );
+    }
+
+    fn store_pending_tx(&mut self, digest: [u8; 32], vtx: VerifiedCryptoTx) {
+        if self.applied_tx_digests.contains(&digest) || self.discarded_tx_digests.contains(&digest)
+        {
+            return;
+        }
+        Self::insert_bounded_entry(
+            &mut self.pending_tx_order,
+            &mut self.pending_verified_txs,
+            MAX_PENDING_TXS,
+            digest,
+            vtx,
+        );
+    }
+
+    fn store_batch_manifest(&mut self, batch_root: [u8; 32], tx_digests: Vec<[u8; 32]>) {
+        if tx_digests.is_empty()
+            || tx_digests.len() > MAX_BATCH_TX_DIGESTS
+            || compute_batch_root(&tx_digests) != batch_root
+        {
+            return;
+        }
+        Self::insert_bounded_entry(
+            &mut self.batch_manifest_order,
+            &mut self.batch_manifests,
+            MAX_BATCH_MANIFESTS,
+            batch_root,
+            tx_digests,
+        );
+    }
+
+    fn enqueue_mempool_digest(&mut self, digest: [u8; 32]) {
+        if self.applied_tx_digests.contains(&digest)
+            || self.discarded_tx_digests.contains(&digest)
+            || !self.pending_verified_txs.contains_key(&digest)
+        {
+            return;
+        }
+        if self.mempool_set.insert(digest) {
+            while self.mempool_digests.len() >= MAX_PENDING_TXS {
+                if let Some(oldest) = self.mempool_digests.pop_front() {
+                    self.mempool_set.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.mempool_digests.push_back(digest);
+        }
+    }
+
+    fn peek_mempool_batch(&self) -> Vec<[u8; 32]> {
+        let mut out = Vec::with_capacity(MAX_BATCH_TX_DIGESTS);
+        for d in &self.mempool_digests {
+            if self.applied_tx_digests.contains(d)
+                || self.discarded_tx_digests.contains(d)
+                || !self.pending_verified_txs.contains_key(d)
+            {
+                continue;
+            }
+            out.push(*d);
+            if out.len() >= MAX_BATCH_TX_DIGESTS {
+                break;
+            }
+        }
+        out
+    }
+
+    fn remove_mempool_digests(&mut self, digests: &[[u8; 32]]) {
+        let mut removed = false;
+        for d in digests {
+            if self.mempool_set.remove(d) {
+                removed = true;
+            }
+        }
+        if removed {
+            self.mempool_digests
+                .retain(|d| self.mempool_set.contains(d));
+        }
+    }
+
+    /// Registers verified remote `(batch_root, tx_digests)` manifests and attempts causal execution.
+    pub fn apply_remote_manifests(&mut self, manifests: Vec<BatchManifestEntry>) -> usize {
+        let mut stored = 0usize;
+        for (batch_root, tx_digests) in manifests {
+            if tx_digests.is_empty()
+                || tx_digests.len() > MAX_BATCH_TX_DIGESTS
+                || compute_batch_root(&tx_digests) != batch_root
+            {
+                continue;
+            }
+            if !self.batch_manifests.contains_key(&batch_root) {
+                stored += 1;
+            }
+            self.store_batch_manifest(batch_root, tx_digests);
+        }
+        if stored > 0 {
+            let _ = self.execute_committed_anchors_and_checkpoint();
+        }
+        stored
+    }
+
+    fn execute_committed_anchors_and_checkpoint(&mut self) -> Result<usize, String> {
+        let anchors_before = self.executed_anchor_count;
+        let total = self.execute_committed_anchors()?;
+        if self.executed_anchor_count > anchors_before {
+            self.persist_consensus_checkpoint()?;
+        }
+        Ok(total)
+    }
+
+    fn persist_consensus_checkpoint(&self) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let mut dag_headers: Vec<DagHeader> = self.dag.headers.values().cloned().collect();
+        dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment));
+        let executed_headers: Vec<[u8; 32]> = self.executed_headers.iter().copied().collect();
+        let batch_manifests: Vec<BatchManifestEntry> = self
+            .batch_manifest_order
+            .iter()
+            .filter_map(|r| self.batch_manifests.get(r).map(|d| (*r, d.clone())))
+            .collect();
+        let applied_tx_digests: Vec<[u8; 32]> = self.applied_tx_order.iter().copied().collect();
+        let discarded_tx_digests: Vec<[u8; 32]> = self.discarded_tx_order.iter().copied().collect();
+        let tx_log: Vec<FinalizedTxRecord> = self.tx_log.iter().cloned().collect();
+        let tx_by_digest: Vec<([u8; 32], FinalizedTxRecord)> = self
+            .tx_by_digest_order
+            .iter()
+            .filter_map(|d| self.tx_by_digest.get(d).map(|r| (*d, r.clone())))
+            .collect();
+        let transparent_history: Vec<([u8; 32], Vec<TransparentTxRecord>)> = self
+            .transparent_history
+            .iter()
+            .map(|(pk, q)| (*pk, q.iter().cloned().collect()))
+            .collect();
+        let state = PersistedConsensusState {
+            version: PERSISTED_CONSENSUS_VERSION,
+            epoch: self.epoch,
+            next_round: self.next_round,
+            confirm_until_round: self.confirm_until_round,
+            dag_headers,
+            executed_headers,
+            executed_anchor_count: self.executed_anchor_count,
+            batch_manifests,
+            applied_tx_digests,
+            discarded_tx_digests,
+            tx_log,
+            tx_by_digest,
+            transparent_history,
+            round_log: self.round_log.clone(),
+            faucet_next_nonce: self.faucet_next_nonce,
+        };
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|e| format!("failed serializing consensus state: {e}"))?;
+        store
+            .save_consensus_state(&bytes)
+            .map_err(|e| format!("failed persisting consensus state: {e}"))
+    }
+
+    /// Returns bounded unexecuted manifests and pending transactions for periodic P2P rebroadcast.
+    pub fn uncommitted_manifests_and_txs(&self) -> (Vec<BatchManifestEntry>, Vec<VeyTx>) {
+        const REBROADCAST_CAP: usize = 64;
+        let mut manifests = Vec::new();
+        let mut txs = Vec::new();
+        let mut seen_roots = HashSet::new();
+        let mut seen_txs = HashSet::new();
+
+        for hdr in self.dag.headers.values() {
+            if self.executed_headers.contains(&hdr.digest())
+                || hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round)
+            {
+                continue;
+            }
+            if let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) {
+                if seen_roots.insert(hdr.tx_batch_root) && manifests.len() < REBROADCAST_CAP {
+                    manifests.push((hdr.tx_batch_root, digests.clone()));
+                }
+                for d in digests {
+                    if txs.len() >= REBROADCAST_CAP {
+                        break;
+                    }
+                    if seen_txs.insert(*d) {
+                        if let Some(vtx) = self.pending_verified_txs.get(d) {
+                            txs.push(vtx.tx().clone());
+                        }
+                    }
+                }
+            }
+        }
+        for d in &self.mempool_digests {
+            if txs.len() >= REBROADCAST_CAP {
+                break;
+            }
+            if !self.applied_tx_digests.contains(d)
+                && !self.discarded_tx_digests.contains(d)
+                && seen_txs.insert(*d)
+            {
+                if let Some(vtx) = self.pending_verified_txs.get(d) {
+                    txs.push(vtx.tx().clone());
+                }
+            }
+        }
+        (manifests, txs)
+    }
+
+    fn execute_committed_anchors(&mut self) -> Result<usize, String> {
+        let mut executed_tx_total = 0usize;
+        while self.executed_anchor_count < self.dag.committed_anchors.len() {
+            let anchor = self.dag.committed_anchors[self.executed_anchor_count];
+            let history = self.dag.ordered_causal_history(anchor.digest);
+            let mut pending_hdrs = Vec::with_capacity(history.len());
+            for hdr_digest in history {
+                if self.executed_headers.contains(&hdr_digest) {
+                    continue;
+                }
+                if let Some(hdr) = self.dag.headers_by_digest.get(&hdr_digest) {
+                    pending_hdrs.push(hdr.clone());
+                }
+            }
+
+            // Availability check across all unexecuted headers in this anchor wave before mutating ledger.
+            for hdr in &pending_hdrs {
+                if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round) {
+                    continue;
+                }
+                let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) else {
+                    return Ok(executed_tx_total);
+                };
+                for tx_d in digests {
+                    if !self.applied_tx_digests.contains(tx_d)
+                        && !self.discarded_tx_digests.contains(tx_d)
+                        && !self.pending_verified_txs.contains_key(tx_d)
+                    {
+                        return Ok(executed_tx_total);
+                    }
+                }
+            }
+
+            let mut wave_applied_txs = Vec::new();
+            let mut mempool_touched = false;
+            for hdr in &pending_hdrs {
+                let hdr_digest = hdr.digest();
+                if hdr.tx_batch_root != empty_batch_root(hdr.epoch, hdr.round) {
+                    let digests = self
+                        .batch_manifests
+                        .get(&hdr.tx_batch_root)
+                        .cloned()
+                        .unwrap_or_default();
+                    for tx_d in digests {
+                        if self.mempool_set.remove(&tx_d) {
+                            mempool_touched = true;
+                        }
+                        if self.applied_tx_digests.contains(&tx_d)
+                            || self.discarded_tx_digests.contains(&tx_d)
+                        {
+                            self.pending_verified_txs.remove(&tx_d);
+                            continue;
+                        }
+                        let Some(vtx) = self.pending_verified_txs.remove(&tx_d) else {
+                            continue;
+                        };
+                        let slash_blocked = matches!(vtx.tx(), VeyTx::Slash { .. })
+                            && self.active_validator_indices().len() <= 1;
+                        if slash_blocked
+                            || self.ledger.validate_tx_fee(vtx.tx()).is_err()
+                            || self.ledger.apply_verified_tx(&vtx).is_err()
+                        {
+                            self.record_discarded_digest(tx_d);
+                            continue;
+                        }
+                        let tx = vtx.into_tx();
+                        let (kind, summary) = Self::summarize_tx(&tx);
+                        self.record_applied_digest(tx_d);
+                        self.push_tx_log_with_digest(
+                            tx_d,
+                            FinalizedTxRecord {
+                                kind,
+                                epoch: self.epoch,
+                                committed_round: anchor.round,
+                                digest: encode_hex(&tx_d),
+                                summary,
+                            },
+                            Some(&tx),
+                        );
+                        wave_applied_txs.push(tx);
+                    }
+                }
+                self.executed_headers.insert(hdr_digest);
+            }
+            if mempool_touched {
+                self.mempool_digests
+                    .retain(|d| self.mempool_set.contains(d));
+            }
+            if !wave_applied_txs.is_empty() {
+                self.ledger
+                    .fee_market
+                    .update_after_block(wave_applied_txs.len());
+                if let Some(s) = &self.store {
+                    s.persist_batch(&self.ledger, &wave_applied_txs)
+                        .map_err(|e| format!("failed persisting DAG anchor batch: {e}"))?;
+                }
+                executed_tx_total = executed_tx_total.saturating_add(wave_applied_txs.len());
+            }
+            self.executed_anchor_count += 1;
+        }
+        Ok(executed_tx_total)
+    }
+
+    fn settle_completed_epoch_rewards(&mut self) -> Result<(), String> {
+        if self.ledger.settled_reward_epochs.contains(&self.epoch) {
+            return Ok(());
+        }
+        let mut authored_rounds: HashMap<[u8; 32], HashSet<u64>> = HashMap::new();
+        for ((round, author), hdr) in &self.dag.headers {
+            if hdr.epoch == self.epoch && *round < self.epoch_rounds {
+                authored_rounds.entry(*author).or_default().insert(*round);
+            }
+        }
+        let mut participation: Vec<ValidatorEpochParticipation> = authored_rounds
+            .into_iter()
+            .map(|(burn_commitment, rounds)| ValidatorEpochParticipation {
+                burn_commitment,
+                participated_rounds: (rounds.len() as u64).min(self.epoch_rounds),
+            })
+            .collect();
+        participation.sort_by_key(|p| p.burn_commitment);
+        if participation.is_empty() {
+            return Ok(());
+        }
+        self.ledger
+            .settle_epoch_rewards(self.epoch, &participation)
+            .map_err(|e| format!("epoch {} reward settlement failed: {e}", self.epoch))?;
+        Ok(())
+    }
+
+    fn reset_epoch_dag_and_rotate(&mut self) -> Result<(), String> {
         self.epoch += 1;
         self.next_round = 0;
         self.confirm_until_round = 0;
         self.pending_remote_headers.clear();
+        self.executed_headers.clear();
+        self.executed_anchor_count = 0;
+        self.signed_rounds.clear();
         let mut committee = Vec::new();
         let mut next_schedules = Vec::with_capacity(self.validators.len());
         let active: HashSet<usize> = self.active_validator_indices().into_iter().collect();
@@ -754,11 +1393,42 @@ impl NodeEngine {
         Ok(())
     }
 
+    fn advance_epoch_on_restart(&mut self) -> Result<(), String> {
+        self.reset_epoch_dag_and_rotate()
+    }
+
+    fn rollover_epoch(&mut self) -> Result<(), String> {
+        let _ = self.execute_committed_anchors();
+        self.settle_completed_epoch_rewards()?;
+        self.reset_epoch_dag_and_rotate()?;
+        if let Some(s) = &self.store {
+            s.save_ledger(&self.ledger)
+                .map_err(|e| format!("failed saving rolled-over ledger state: {e}"))?;
+        }
+        self.persist_consensus_checkpoint()?;
+        Ok(())
+    }
+
     /// Advances the local VeyDAG committee by one round and returns newly signed headers.
     pub fn advance_round_collect_headers(
         &mut self,
         batch_tx_digests: &[[u8; 32]],
     ) -> Result<(u64, Vec<DagHeader>), String> {
+        let (round, headers, _) =
+            self.advance_round_collect_headers_with_manifest(batch_tx_digests)?;
+        Ok((round, headers))
+    }
+
+    fn advance_round_collect_headers_with_manifest(
+        &mut self,
+        batch_tx_digests: &[[u8; 32]],
+    ) -> Result<RoundHeaderProposal, String> {
+        if batch_tx_digests.len() > MAX_BATCH_TX_DIGESTS {
+            return Err(format!(
+                "DAG batch digest count {} exceeds maximum {MAX_BATCH_TX_DIGESTS}",
+                batch_tx_digests.len()
+            ));
+        }
         if self.next_round >= self.epoch_rounds {
             self.rollover_epoch()?;
         }
@@ -779,14 +1449,13 @@ impl NodeEngine {
             p
         };
 
-        let batch_root = if batch_tx_digests.is_empty() {
-            hash32(
-                b"veylith.batch.empty.v1",
-                &[&self.epoch.to_le_bytes(), &round.to_le_bytes()],
-            )
+        let (batch_root, manifest_opt) = if batch_tx_digests.is_empty() {
+            (empty_batch_root(self.epoch, round), None)
         } else {
-            let refs: Vec<&[u8]> = batch_tx_digests.iter().map(|d| d.as_slice()).collect();
-            hash32(b"veylith.batch.txs.v1", &refs)
+            let root = compute_batch_root(batch_tx_digests);
+            let owned = batch_tx_digests.to_vec();
+            self.store_batch_manifest(root, owned.clone());
+            (root, Some((root, owned)))
         };
 
         let signers = self.local_signer_indices();
@@ -816,6 +1485,19 @@ impl NodeEngine {
             header.round_sig = v
                 .sign_round_header(sched, round, d)
                 .ok_or_else(|| String::from("header sign failed"))?;
+            if let Some(prev) = self.signed_rounds.get(&(round, v.burn_commitment)) {
+                if *prev != d {
+                    return Err(format!(
+                        "anti-equivocation guard blocked conflicting signature at epoch {} round {round}",
+                        self.epoch
+                    ));
+                }
+            }
+            if let Some(s) = &self.store {
+                s.record_signed_round(self.epoch, round, v.burn_commitment, d)
+                    .map_err(|e| format!("anti-equivocation WAL blocked header: {e}"))?;
+            }
+            self.signed_rounds.insert((round, v.burn_commitment), d);
             self.dag
                 .insert_header(header.clone())
                 .map_err(|e| format!("dag insert failed: {e}"))?;
@@ -840,20 +1522,22 @@ impl NodeEngine {
             let drop_n = self.round_log.len() - 64;
             self.round_log.drain(0..drop_n);
         }
+        self.execute_committed_anchors()?;
+        self.persist_consensus_checkpoint()?;
 
-        Ok((round, emitted))
+        Ok((round, emitted, manifest_opt))
     }
 
-    /// Advances the local VeyDAG committee by one round, rolling epoch cleanly when needed.
+    /// Advances the local VeyDAG committee by one round, rolling epoch when needed.
     pub fn advance_round(&mut self, batch_tx_digests: &[[u8; 32]]) -> Result<u64, String> {
         let (round, _) = self.advance_round_collect_headers(batch_tx_digests)?;
         Ok(round)
     }
 
-    fn propose_next_round_if_ready(
+    fn propose_next_round_if_ready_with_manifest(
         &mut self,
         batch_tx_digests: &[[u8; 32]],
-    ) -> Result<Option<(u64, Vec<DagHeader>)>, String> {
+    ) -> Result<Option<RoundHeaderProposal>, String> {
         if self.next_round >= self.epoch_rounds {
             self.rollover_epoch()?;
         }
@@ -868,59 +1552,70 @@ impl NodeEngine {
                 return Ok(None);
             }
         }
-        self.advance_round_collect_headers(batch_tx_digests)
+        self.advance_round_collect_headers_with_manifest(batch_tx_digests)
             .map(Some)
     }
 
     fn commit_dag_wave_for_batch(
         &mut self,
         batch_digests: &[[u8; 32]],
-    ) -> Result<(u64, Vec<DagHeader>), String> {
+    ) -> Result<(u64, Vec<DagHeader>, Vec<BatchManifestEntry>), String> {
         if self.validator_slots.is_none() {
             if self.next_round + 3 > self.epoch_rounds {
                 self.rollover_epoch()?;
             }
             let mut emitted = Vec::new();
-            let (_, h0) = self.advance_round_collect_headers(batch_digests)?;
-            let (_, h1) = self.advance_round_collect_headers(&[])?;
-            let (final_round, h2) = self.advance_round_collect_headers(&[])?;
+            let mut manifests = Vec::new();
+            let (_, h0, m0) = self.advance_round_collect_headers_with_manifest(batch_digests)?;
+            let (_, h1, _) = self.advance_round_collect_headers_with_manifest(&[])?;
+            let (final_round, h2, _) = self.advance_round_collect_headers_with_manifest(&[])?;
             emitted.extend(h0);
             emitted.extend(h1);
             emitted.extend(h2);
+            if let Some(m) = m0 {
+                manifests.push(m);
+            }
             self.confirm_until_round = final_round;
-            Ok((final_round, emitted))
+            Ok((final_round, emitted, manifests))
         } else {
             if self.next_round >= self.epoch_rounds {
                 self.rollover_epoch()?;
             }
-            match self.propose_next_round_if_ready(batch_digests)? {
-                Some((round, hdrs)) => {
-                    let cap = self.epoch_rounds.saturating_sub(1);
-                    self.confirm_until_round = self.confirm_until_round.max((round + 2).min(cap));
-                    Ok((round, hdrs))
+            let batch = if self.mempool_digests.is_empty() {
+                batch_digests.to_vec()
+            } else {
+                self.peek_mempool_batch()
+            };
+            let cap = self.epoch_rounds.saturating_sub(1);
+            match self.propose_next_round_if_ready_with_manifest(&batch)? {
+                Some((round, hdrs, manifest_opt)) => {
+                    if !batch.is_empty() {
+                        self.remove_mempool_digests(&batch);
+                    }
+                    self.confirm_until_round = self.confirm_until_round.max((round + 4).min(cap));
+                    let manifests = manifest_opt.into_iter().collect();
+                    Ok((round, hdrs, manifests))
                 }
                 None => {
-                    let cap = self.epoch_rounds.saturating_sub(1);
                     self.confirm_until_round =
-                        self.confirm_until_round.max((self.next_round + 2).min(cap));
-                    Ok((self.next_round.saturating_sub(1), Vec::new()))
+                        self.confirm_until_round.max((self.next_round + 4).min(cap));
+                    Ok((self.next_round.saturating_sub(1), Vec::new(), Vec::new()))
                 }
             }
         }
     }
 
-    /// Inserts remote peer `DagHeader`s (retrying out-of-order parents), catches equivocators, and proposes ready confirmation rounds.
-    pub fn apply_remote_headers(
-        &mut self,
-        incoming: Vec<DagHeader>,
-    ) -> (usize, Vec<DagHeader>, Vec<VeyTx>) {
+    /// Inserts remote peer `DagHeader`s (retrying out-of-order parents), queues equivocation proofs, and proposes confirmation rounds.
+    pub fn apply_remote_headers(&mut self, incoming: Vec<DagHeader>) -> RemoteHeadersOutcome {
         let mut queue: Vec<DagHeader> = self.pending_remote_headers.drain(..).collect();
         queue.extend(incoming);
         queue.sort_by_key(|h| h.round);
 
         let mut inserted = 0usize;
         let mut max_seen_round: Option<u64> = None;
+        let mut max_non_empty_round: Option<u64> = None;
         let mut slash_txs = Vec::new();
+        let cap = self.epoch_rounds.saturating_sub(1);
 
         loop {
             let mut made_progress = false;
@@ -935,33 +1630,21 @@ impl NodeEngine {
                         inserted += 1;
                         made_progress = true;
                         max_seen_round = Some(max_seen_round.map_or(round, |m| m.max(round)));
+                        if hdr.tx_batch_root != empty_batch_root(hdr.epoch, round) {
+                            max_non_empty_round =
+                                Some(max_non_empty_round.map_or(round, |m| m.max(round)));
+                        }
                     }
                     Ok(Some(evidence)) => {
                         made_progress = true;
-                        if self.ledger.apply_tx(&evidence.slash_tx).is_ok() {
-                            if let Ok(digest) = Self::tx_digest(&evidence.slash_tx) {
-                                self.record_applied_digest(digest);
-                                self.push_tx_log_with_digest(
-                                    digest,
-                                    FinalizedTxRecord {
-                                        kind: String::from("Validator Slashed"),
-                                        epoch: self.epoch,
-                                        committed_round: round,
-                                        digest: encode_hex(&digest),
-                                        summary: String::from(
-                                            "Double-sign detected across peers — stake burned",
-                                        ),
-                                    },
-                                    Some(&evidence.slash_tx),
-                                );
+                        if let Ok(vtx) = VerifiedCryptoTx::verify(evidence.slash_tx.clone()) {
+                            if let Ok(digest) = Self::tx_digest(vtx.tx()) {
+                                self.store_pending_tx(digest, vtx);
+                                self.enqueue_mempool_digest(digest);
+                                self.confirm_until_round =
+                                    self.confirm_until_round.max((self.next_round + 4).min(cap));
+                                slash_txs.push(evidence.slash_tx);
                             }
-                            if let Some(s) = &self.store {
-                                let _ = s.persist_batch(
-                                    &self.ledger,
-                                    std::slice::from_ref(&evidence.slash_tx),
-                                );
-                            }
-                            slash_txs.push(evidence.slash_tx);
                         }
                     }
                     Err(ConsensusError::InvalidParent) => {
@@ -987,34 +1670,48 @@ impl NodeEngine {
 
         if let Some(r) = max_seen_round {
             if r > 0 {
-                let cap = self.epoch_rounds.saturating_sub(1);
                 self.confirm_until_round = self.confirm_until_round.max((r + 2).min(cap));
             }
         }
+        if let Some(r) = max_non_empty_round {
+            self.confirm_until_round = self.confirm_until_round.max((r + 4).min(cap));
+        }
 
         let mut emitted = Vec::new();
+        let mut emitted_manifests = Vec::new();
         if self.validator_slots.is_some() {
             while self.next_round <= self.confirm_until_round && self.next_round < self.epoch_rounds
             {
-                match self.propose_next_round_if_ready(&[]) {
-                    Ok(Some((_, hdrs))) => emitted.extend(hdrs),
+                let batch = self.peek_mempool_batch();
+                match self.propose_next_round_if_ready_with_manifest(&batch) {
+                    Ok(Some((_, hdrs, manifest_opt))) => {
+                        if !batch.is_empty() {
+                            self.remove_mempool_digests(&batch);
+                        }
+                        emitted.extend(hdrs);
+                        if let Some(m) = manifest_opt {
+                            emitted_manifests.push(m);
+                        }
+                    }
                     _ => break,
                 }
             }
         }
+        let _ = self.execute_committed_anchors_and_checkpoint();
+        if inserted > 0 && emitted.is_empty() {
+            let _ = self.persist_consensus_checkpoint();
+        }
 
-        (inserted, emitted, slash_txs)
+        (inserted, emitted, emitted_manifests, slash_txs)
     }
 
     fn record_applied_digest(&mut self, digest: [u8; 32]) {
-        if self.applied_tx_digests.insert(digest) {
-            if self.applied_tx_order.len() >= MAX_APPLIED_TX_DIGESTS {
-                if let Some(oldest) = self.applied_tx_order.pop_front() {
-                    self.applied_tx_digests.remove(&oldest);
-                }
-            }
-            self.applied_tx_order.push_back(digest);
-        }
+        Self::record_bounded_digest(
+            &mut self.applied_tx_order,
+            &mut self.applied_tx_digests,
+            MAX_APPLIED_TX_DIGESTS,
+            digest,
+        );
     }
 
     fn push_tx_log(&mut self, record: FinalizedTxRecord) {
@@ -1209,7 +1906,7 @@ impl NodeEngine {
             ),
             VeyTx::Slash { .. } => (
                 String::from("Validator Slashed"),
-                String::from("Double-sign detected — stake burned"),
+                String::from("Double-sign detected: stake burned"),
             ),
         }
     }
@@ -1223,26 +1920,18 @@ impl NodeEngine {
         Ok(resp)
     }
 
-    /// Commits a pre-verified public transaction under lock (`POST /api/tx`), enforcing Testnet `OpsGasFloat` prohibition.
+    /// Commits a pre-verified public transaction under lock (`POST /api/tx`), rejecting `VeyTx::Mixed` in testnet mode.
     pub fn submit_public_tx_verified_deferred(
         &mut self,
         vtx: VerifiedCryptoTx,
     ) -> DeferredHttpTxOutcome {
-        if self.mode == NodeMode::Testnet {
-            if let VeyTx::Mixed {
-                transparent_in_motes,
-                ..
-            } = vtx.tx()
-            {
-                if *transparent_in_motes > 0 {
-                    return Err((
-                        "403 Forbidden",
-                        String::from(
-                            "transparent OpsGasFloat spends are disabled on /api/tx in testnet mode; use POST /api/faucet",
-                        ),
-                    ));
-                }
-            }
+        if self.mode == NodeMode::Testnet && matches!(vtx.tx(), VeyTx::Mixed { .. }) {
+            return Err((
+                "403 Forbidden",
+                String::from(
+                    "VeyTx::Mixed is disabled on /api/tx in testnet mode; use POST /api/faucet",
+                ),
+            ));
         }
         self.submit_verified_tx_deferred(vtx, true)
             .map_err(|e| ("400 Bad Request", e))
@@ -1264,9 +1953,17 @@ impl NodeEngine {
         vtx: VerifiedCryptoTx,
         broadcast_p2p: bool,
     ) -> DeferredTxOutcome {
+        if self.mode == NodeMode::Testnet && matches!(vtx.tx(), VeyTx::Mixed { .. }) {
+            return Err(String::from(
+                "VeyTx::Mixed is disabled in testnet mode; use signed Shield/Transparent txs",
+            ));
+        }
         let digest = Self::tx_digest(vtx.tx())?;
         if self.applied_tx_digests.contains(&digest) {
             return Err(String::from("transaction already applied"));
+        }
+        if self.discarded_tx_digests.contains(&digest) {
+            return Err(String::from("transaction already discarded"));
         }
         if matches!(vtx.tx(), VeyTx::Slash { .. }) && self.active_validator_indices().len() <= 1 {
             return Err(String::from(
@@ -1274,53 +1971,55 @@ impl NodeEngine {
             ));
         }
         self.ledger
-            .validate_tx_fee(vtx.tx())
-            .map_err(|e| format!("ledger rejected fee: {e}"))?;
-        self.ledger
-            .apply_verified_tx(&vtx)
+            .check_verified_tx_admissible(&vtx)
             .map_err(|e| format!("ledger rejected transaction: {e}"))?;
 
-        let tx = vtx.into_tx();
-        let (final_round, emitted_headers) = self.commit_dag_wave_for_batch(&[digest])?;
-        self.ledger.fee_market.update_after_block(1);
-        let (kind, summary) = Self::summarize_tx(&tx);
-
-        self.record_applied_digest(digest);
-        self.push_tx_log_with_digest(
-            digest,
-            FinalizedTxRecord {
-                kind,
-                epoch: self.epoch,
-                committed_round: final_round,
-                digest: encode_hex(&digest),
-                summary,
-            },
-            Some(&tx),
-        );
-
-        if let Some(s) = &self.store {
-            s.persist_batch(&self.ledger, std::slice::from_ref(&tx))
-                .map_err(|e| format!("failed persisting ledger state: {e}"))?;
+        let tx_for_gossip = vtx.tx().clone();
+        self.store_pending_tx(digest, vtx);
+        if self.validator_slots.is_some() {
+            self.enqueue_mempool_digest(digest);
         }
 
+        let (final_round, emitted_headers, emitted_manifests) =
+            self.commit_dag_wave_for_batch(&[digest])?;
+        let _ = self.execute_committed_anchors()?;
+        let pending_quorum =
+            self.validator_slots.is_some() && !self.applied_tx_digests.contains(&digest);
+        if !pending_quorum && !self.applied_tx_digests.contains(&digest) {
+            return Err(String::from(
+                "ledger rejected transaction during DAG execution",
+            ));
+        }
+
+        let committed_round = self
+            .tx_by_digest
+            .get(&digest)
+            .map(|rec| rec.committed_round)
+            .unwrap_or(final_round);
         let gossip = PendingGossipBatch {
             p2p: self.p2p.clone(),
-            txs: if broadcast_p2p { vec![tx] } else { Vec::new() },
+            txs: if broadcast_p2p {
+                vec![tx_for_gossip]
+            } else {
+                Vec::new()
+            },
+            manifests: emitted_manifests,
             headers: emitted_headers,
+            pending_quorum,
         };
 
         Ok((
             SubmitTxResponse {
                 tx_digest: encode_hex(&digest),
                 epoch: self.epoch,
-                committed_round: final_round,
+                committed_round,
                 accumulator_root: encode_hex(&self.ledger.accumulator.root()),
             },
             gossip,
         ))
     }
 
-    /// Applies a pre-verified batch of transactions in a single DAG wave and a single WAL append.
+    /// Admits a pre-verified batch of transactions into VeyDAG for consensus-ordered execution.
     pub fn submit_verified_batch_deferred(
         &mut self,
         batch: Vec<VerifiedCryptoTx>,
@@ -1333,31 +2032,29 @@ impl NodeEngine {
                 format!("batch size {} exceeds maximum {MAX_BATCH_TXS}", batch.len()),
             ));
         }
-        let mut applied_txs = Vec::with_capacity(batch.len());
-        let mut applied_digests = Vec::with_capacity(batch.len());
-        let mut accepted_hex = Vec::with_capacity(batch.len());
+        let mut admitted_txs = Vec::with_capacity(batch.len());
+        let mut admitted_digests = Vec::with_capacity(batch.len());
+        let mut seen_in_batch = HashSet::with_capacity(batch.len());
         let mut rejected = 0usize;
         let mut forbidden_count = 0usize;
 
         for vtx in batch {
-            if enforce_testnet_ops_guard && self.mode == NodeMode::Testnet {
-                if let VeyTx::Mixed {
-                    transparent_in_motes,
-                    ..
-                } = vtx.tx()
-                {
-                    if *transparent_in_motes > 0 {
-                        rejected += 1;
-                        forbidden_count += 1;
-                        continue;
-                    }
-                }
+            if enforce_testnet_ops_guard
+                && self.mode == NodeMode::Testnet
+                && matches!(vtx.tx(), VeyTx::Mixed { .. })
+            {
+                rejected += 1;
+                forbidden_count += 1;
+                continue;
             }
             let Ok(digest) = Self::tx_digest(vtx.tx()) else {
                 rejected += 1;
                 continue;
             };
-            if self.applied_tx_digests.contains(&digest) {
+            if !seen_in_batch.insert(digest)
+                || self.applied_tx_digests.contains(&digest)
+                || self.discarded_tx_digests.contains(&digest)
+            {
                 rejected += 1;
                 continue;
             }
@@ -1366,72 +2063,83 @@ impl NodeEngine {
                 rejected += 1;
                 continue;
             }
-            if self.ledger.validate_tx_fee(vtx.tx()).is_err() {
+            if self.ledger.check_verified_tx_admissible(&vtx).is_err() {
                 rejected += 1;
                 continue;
             }
-            if self.ledger.apply_verified_tx(&vtx).is_err() {
-                rejected += 1;
-                continue;
+            let tx_clone = vtx.tx().clone();
+            self.store_pending_tx(digest, vtx);
+            if self.validator_slots.is_some() {
+                self.enqueue_mempool_digest(digest);
             }
-            applied_txs.push(vtx.into_tx());
-            applied_digests.push(digest);
-            accepted_hex.push(encode_hex(&digest));
+            admitted_txs.push(tx_clone);
+            admitted_digests.push(digest);
         }
 
-        if applied_txs.is_empty() {
+        if admitted_digests.is_empty() {
             if forbidden_count > 0 && forbidden_count == rejected {
                 return Err((
                     "403 Forbidden",
                     String::from(
-                        "transparent OpsGasFloat spends are disabled on /api/tx in testnet mode; use POST /api/faucet",
+                        "VeyTx::Mixed is disabled on /api/tx in testnet mode; use POST /api/faucet",
                     ),
                 ));
             }
             return Err((
                 "400 Bad Request",
-                String::from("no transactions in batch could be applied"),
+                String::from("no transactions in batch could be admitted"),
             ));
         }
 
-        let (committed_round, emitted_headers) = self
-            .commit_dag_wave_for_batch(&applied_digests)
+        let (committed_round, emitted_headers, emitted_manifests) = self
+            .commit_dag_wave_for_batch(&admitted_digests)
             .map_err(|e| ("400 Bad Request", e))?;
-        self.ledger.fee_market.update_after_block(applied_txs.len());
+        self.execute_committed_anchors_and_checkpoint()
+            .map_err(|e| ("500 Internal Server Error", e))?;
 
-        for (tx, digest) in applied_txs.iter().zip(applied_digests.iter()) {
-            let (kind, summary) = Self::summarize_tx(tx);
-            self.record_applied_digest(*digest);
-            self.push_tx_log_with_digest(
-                *digest,
-                FinalizedTxRecord {
-                    kind,
-                    epoch: self.epoch,
-                    committed_round,
-                    digest: encode_hex(digest),
-                    summary,
-                },
-                Some(tx),
-            );
-        }
+        let pending_quorum = self.validator_slots.is_some()
+            && !admitted_digests
+                .iter()
+                .any(|d| self.applied_tx_digests.contains(d));
+        let mut surviving_txs = Vec::with_capacity(admitted_txs.len());
+        let mut accepted_hex = Vec::with_capacity(admitted_digests.len());
 
-        if let Some(s) = &self.store {
-            s.persist_batch(&self.ledger, &applied_txs).map_err(|e| {
-                (
-                    "500 Internal Server Error",
-                    format!("failed persisting batch: {e}"),
-                )
-            })?;
+        if self.validator_slots.is_none() {
+            for (tx, d) in admitted_txs.into_iter().zip(admitted_digests.iter()) {
+                if self.applied_tx_digests.contains(d) {
+                    accepted_hex.push(encode_hex(d));
+                    surviving_txs.push(tx);
+                } else {
+                    rejected = rejected.saturating_add(1);
+                }
+            }
+            if accepted_hex.is_empty() {
+                return Err((
+                    "400 Bad Request",
+                    String::from("no transactions in batch could be applied"),
+                ));
+            }
+        } else {
+            for (tx, d) in admitted_txs.into_iter().zip(admitted_digests.iter()) {
+                if !self.discarded_tx_digests.contains(d) {
+                    accepted_hex.push(encode_hex(d));
+                    surviving_txs.push(tx);
+                } else {
+                    rejected = rejected.saturating_add(1);
+                }
+            }
         }
 
         let gossip = PendingGossipBatch {
             p2p: self.p2p.clone(),
             txs: if broadcast_txs {
-                applied_txs
+                surviving_txs
             } else {
                 Vec::new()
             },
+            manifests: emitted_manifests,
             headers: emitted_headers,
+            pending_quorum,
         };
         Ok((
             BatchSubmitResponse {
@@ -1446,34 +2154,8 @@ impl NodeEngine {
         ))
     }
 
-    fn allow_external_gossip_tx(&mut self, tx: &VeyTx) -> bool {
-        if self.mode != NodeMode::Testnet {
-            return true;
-        }
-        if let VeyTx::Mixed {
-            transparent_in_motes,
-            ..
-        } = tx
-        {
-            if *transparent_in_motes > 0 {
-                let max_allowed = self
-                    .max_faucet_vylt
-                    .saturating_mul(MOTES_PER_VYLT)
-                    .saturating_add(self.ledger.fee_market.base_fee_motes.max(DEFAULT_FEE_MOTES));
-                if *transparent_in_motes > max_allowed {
-                    return false;
-                }
-                if self.faucet_cooldown_secs > 0 {
-                    if let Some(prev) = self.last_p2p_shield {
-                        if prev.elapsed().as_secs() < self.faucet_cooldown_secs {
-                            return false;
-                        }
-                    }
-                    self.last_p2p_shield = Some(Instant::now());
-                }
-            }
-        }
-        true
+    fn allow_external_gossip_tx(&self, tx: &VeyTx) -> bool {
+        !(self.mode == NodeMode::Testnet && matches!(tx, VeyTx::Mixed { .. }))
     }
 
     /// Drains newly received P2P transactions starting at `cursor` and applies unseen ones in batch.
@@ -1497,29 +2179,61 @@ impl NodeEngine {
         applied
     }
 
-    /// Applies pre-verified gossiped transactions in one batch under lock, returning headers to gossip.
+    /// Stores verified gossiped transactions for availability, admits admissible ones, and returns headers/manifests to gossip.
     pub fn apply_external_verified_batch(
         &mut self,
         verified: Vec<VerifiedCryptoTx>,
     ) -> (usize, PendingGossipBatch) {
-        let mut allowed = Vec::with_capacity(verified.len());
+        let mut admitted_digests = Vec::with_capacity(verified.len());
         for vtx in verified {
             let Ok(digest) = Self::tx_digest(vtx.tx()) else {
                 continue;
             };
-            if self.applied_tx_digests.contains(&digest) || !self.allow_external_gossip_tx(vtx.tx())
+            if self.applied_tx_digests.contains(&digest)
+                || self.discarded_tx_digests.contains(&digest)
             {
                 continue;
             }
-            allowed.push(vtx);
+            let admissible = self.allow_external_gossip_tx(vtx.tx())
+                && !(matches!(vtx.tx(), VeyTx::Slash { .. })
+                    && self.active_validator_indices().len() <= 1)
+                && self.ledger.check_verified_tx_admissible(&vtx).is_ok();
+            // Store every cryptographically valid unseen tx so headers in committed causal history never stall.
+            self.store_pending_tx(digest, vtx);
+            if admissible {
+                if self.validator_slots.is_some() {
+                    self.enqueue_mempool_digest(digest);
+                }
+                admitted_digests.push(digest);
+            }
         }
-        if allowed.is_empty() {
-            return (0, PendingGossipBatch::default());
+
+        let mut gossip = PendingGossipBatch::default();
+        if !admitted_digests.is_empty() {
+            if self.validator_slots.is_none() {
+                if let Ok((_, hdrs, manifests)) = self.commit_dag_wave_for_batch(&admitted_digests)
+                {
+                    gossip.headers = hdrs;
+                    gossip.manifests = manifests;
+                }
+            } else {
+                let cap = self.epoch_rounds.saturating_sub(1);
+                self.confirm_until_round =
+                    self.confirm_until_round.max((self.next_round + 4).min(cap));
+                let batch = self.peek_mempool_batch();
+                if !batch.is_empty() {
+                    if let Ok(Some((_, hdrs, manifest_opt))) =
+                        self.propose_next_round_if_ready_with_manifest(&batch)
+                    {
+                        self.remove_mempool_digests(&batch);
+                        gossip.headers = hdrs;
+                        gossip.manifests = manifest_opt.into_iter().collect();
+                    }
+                }
+            }
         }
-        match self.submit_verified_batch_deferred(allowed, false, false) {
-            Ok((resp, gossip)) => (resp.accepted, gossip),
-            Err(_) => (0, PendingGossipBatch::default()),
-        }
+        let _ = self.execute_committed_anchors_and_checkpoint();
+        (admitted_digests.len(), gossip)
     }
 
     /// Shields test VYLT from `OpsGasFloat` to any external stealth address under rate limiting.
@@ -1600,25 +2314,67 @@ impl NodeEngine {
         let out = ShieldedOutput::new(stealth, commit, range_proof, memo);
 
         let anchor = self.ledger.accumulator.root();
-        let binding = compute_tx_binding(
-            1,
-            anchor,
-            transparent_in,
-            0,
-            fee_motes,
-            &[],
-            &[out.commitment_hash],
-        );
-        let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
-
-        let raw_tx = VeyTx::Mixed {
-            anchor_root: anchor,
-            transparent_in_motes: transparent_in,
-            transparent_out_motes: 0,
-            shielded_inputs: vec![],
-            shielded_outputs: vec![out],
-            fee_motes,
-            excess_proof,
+        let (raw_tx, used_nonce) = match self.mode {
+            NodeMode::Demo => {
+                let binding = compute_tx_binding(
+                    1,
+                    anchor,
+                    transparent_in,
+                    0,
+                    fee_motes,
+                    &[],
+                    &[out.commitment_hash],
+                );
+                let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
+                (
+                    VeyTx::Mixed {
+                        anchor_root: anchor,
+                        transparent_in_motes: transparent_in,
+                        transparent_out_motes: 0,
+                        shielded_inputs: vec![],
+                        shielded_outputs: vec![out],
+                        fee_motes,
+                        excess_proof,
+                    },
+                    None,
+                )
+            }
+            NodeMode::Testnet => {
+                let from_pk = self.faucet_key.public_key();
+                let ledger_nonce = self
+                    .ledger
+                    .transparent_accounts
+                    .get(&from_pk)
+                    .map(|a| a.nonce)
+                    .unwrap_or(0);
+                let nonce = ledger_nonce.max(self.faucet_next_nonce);
+                let binding = compute_shield_tx_binding(
+                    anchor,
+                    &from_pk,
+                    nonce,
+                    transparent_in,
+                    &[out.commitment_hash],
+                    fee_motes,
+                );
+                let (sig_r, sig_s) =
+                    self.faucet_key
+                        .sign(&mut OsRng, SHIELD_TX_SIG_DOMAIN, &binding);
+                let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
+                (
+                    VeyTx::Shield {
+                        anchor_root: anchor,
+                        from_pubkey: from_pk,
+                        nonce,
+                        transparent_in_motes: transparent_in,
+                        outputs: vec![out],
+                        fee_motes,
+                        excess_proof,
+                        sig_r,
+                        sig_s,
+                    },
+                    Some(nonce),
+                )
+            }
         };
         let vtx = VerifiedCryptoTx::verify(raw_tx)
             .map_err(|e| ("400 Bad Request", format!("faucet proof error: {e}")))?;
@@ -1627,6 +2383,9 @@ impl NodeEngine {
             .submit_verified_tx_deferred(vtx, true)
             .map_err(|e| ("400 Bad Request", e))?;
 
+        if let Some(n) = used_nonce {
+            self.faucet_next_nonce = self.faucet_next_nonce.max(n.saturating_add(1));
+        }
         if cooldown > 0 {
             self.faucet_last_claim
                 .insert(requester_key.to_owned(), Instant::now());
@@ -2049,7 +2808,7 @@ impl NodeEngine {
                 committed_round: target_round,
                 digest: encode_hex(&digest),
                 summary: format!(
-                    "Validator {} double-signed — {} VYLT slashed ({} VYLT burned, {} VYLT bounty)",
+                    "Validator {} double-signed: {} VYLT slashed ({} VYLT burned, {} VYLT bounty)",
                     idx + 1,
                     slashed_motes / MOTES_PER_VYLT,
                     burned_motes / MOTES_PER_VYLT,
@@ -2114,12 +2873,7 @@ impl NodeEngine {
             })
             .collect();
 
-        let valid_roots = self
-            .ledger
-            .valid_roots
-            .iter()
-            .map(|r| encode_hex(r))
-            .collect();
+        let valid_root_count = self.ledger.valid_roots.len();
         let spent_nullifiers = self
             .ledger
             .spent_nullifiers
@@ -2134,7 +2888,7 @@ impl NodeEngine {
             committee_size: self.dag.committee.len(),
             accumulator_root: encode_hex(&self.ledger.accumulator.root()),
             poseidon2_root: encode_hex(&self.ledger.poseidon2_accumulator.root()),
-            valid_roots,
+            valid_root_count,
             spent_nullifiers,
             transparent_pool_motes: self.ledger.transparent_pool_motes,
             shielded_pool_motes: self.ledger.shielded_pool_motes,
@@ -2184,10 +2938,20 @@ impl NodeEngine {
 
     /// Returns all committed shielded notes along with demo-wallet scan metadata.
     pub fn notes_snapshot(&self) -> NotesResponse {
+        self.notes_snapshot_range(0, None)
+    }
+
+    /// Returns a paginated slice of committed shielded notes starting at `from_leaf` (`limit` clamped to `1..=MAX_NOTES_PAGE_LIMIT`).
+    pub fn notes_snapshot_range(&self, from_leaf: usize, limit: Option<usize>) -> NotesResponse {
+        let cap = limit
+            .map(|n| n.clamp(1, MAX_NOTES_PAGE_LIMIT))
+            .unwrap_or(usize::MAX);
         let outputs = self
             .ledger
             .committed_outputs
             .iter()
+            .skip(from_leaf)
+            .take(cap)
             .map(|item| {
                 let mut demo_owner = None;
                 let mut demo_value_motes = None;
@@ -2271,20 +3035,31 @@ impl NodeEngine {
 
 /// Spawns a background polling loop that verifies P2P txs in parallel outside locks and syncs multi-operator DAG headers.
 pub fn spawn_p2p_sync_loop(
-    engine: Arc<Mutex<NodeEngine>>,
+    engine: Arc<RwLock<NodeEngine>>,
     shutdown: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut tx_cursor = 0usize;
+        let mut manifest_cursor = 0usize;
         let mut hdr_cursor = 0usize;
         let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
         while !shutdown.load(Ordering::Acquire) {
-            let p2p_opt = engine.lock().ok().and_then(|e| e.p2p_node());
+            let p2p_opt = engine.read().ok().and_then(|e| e.p2p_node());
             if let Some(p2p) = p2p_opt {
-                let raw_txs = p2p.received_txs_since(tx_cursor);
-                let raw_hdrs = p2p.received_headers_since(hdr_cursor);
-                tx_cursor = tx_cursor.saturating_add(raw_txs.len());
-                hdr_cursor = hdr_cursor.saturating_add(raw_hdrs.len());
+                let (raw_txs, next_tx_cursor, tx_dropped) =
+                    p2p.received_txs_since_with_cursor(tx_cursor);
+                let (raw_manifests, next_manifest_cursor, manifest_dropped) =
+                    p2p.received_manifests_since_with_cursor(manifest_cursor);
+                let (raw_hdrs, next_hdr_cursor, hdr_dropped) =
+                    p2p.received_headers_since_with_cursor(hdr_cursor);
+                tx_cursor = next_tx_cursor;
+                manifest_cursor = next_manifest_cursor;
+                hdr_cursor = next_hdr_cursor;
+                if tx_dropped || manifest_dropped || hdr_dropped {
+                    eprintln!(
+                        "p2p sync cursor eviction gap detected (tx_dropped={tx_dropped}, manifest_dropped={manifest_dropped}, hdr_dropped={hdr_dropped}); checkpoint sync required to recover missed history"
+                    );
+                }
 
                 let verified_txs: Vec<VerifiedCryptoTx> = if raw_txs.is_empty() {
                     Vec::new()
@@ -2297,22 +3072,39 @@ pub fn spawn_p2p_sync_loop(
 
                 let should_rebroadcast = last_rebroadcast.elapsed() >= Duration::from_millis(250);
                 let mut rebroadcast_hdrs = Vec::new();
+                let mut rebroadcast_manifests = Vec::new();
+                let mut rebroadcast_txs = Vec::new();
                 let mut outgoing_txs = Vec::new();
+                let mut outgoing_manifests = Vec::new();
                 let mut outgoing_hdrs = Vec::new();
 
-                if !verified_txs.is_empty() || !raw_hdrs.is_empty() || should_rebroadcast {
-                    if let Ok(mut guard) = engine.lock() {
+                if !verified_txs.is_empty()
+                    || !raw_manifests.is_empty()
+                    || !raw_hdrs.is_empty()
+                    || should_rebroadcast
+                {
+                    if let Ok(mut guard) = engine.write() {
+                        if !raw_manifests.is_empty() {
+                            guard.apply_remote_manifests(raw_manifests);
+                        }
                         if !verified_txs.is_empty() {
                             let (_, gossip) = guard.apply_external_verified_batch(verified_txs);
+                            outgoing_manifests.extend(gossip.manifests);
                             outgoing_hdrs.extend(gossip.headers);
                         }
                         if !raw_hdrs.is_empty() {
-                            let (_, hdrs, slash_txs) = guard.apply_remote_headers(raw_hdrs);
+                            let (_, hdrs, manifests, slash_txs) =
+                                guard.apply_remote_headers(raw_hdrs);
+                            outgoing_manifests.extend(manifests);
                             outgoing_hdrs.extend(hdrs);
                             outgoing_txs.extend(slash_txs);
                         }
                         if should_rebroadcast {
                             rebroadcast_hdrs = guard.uncertified_local_headers();
+                            let (uncommitted_manifests, uncommitted_txs) =
+                                guard.uncommitted_manifests_and_txs();
+                            rebroadcast_manifests = uncommitted_manifests;
+                            rebroadcast_txs = uncommitted_txs;
                             last_rebroadcast = Instant::now();
                         }
                     }
@@ -2321,8 +3113,17 @@ pub fn spawn_p2p_sync_loop(
                 if !rebroadcast_hdrs.is_empty() {
                     p2p.rebroadcast_headers(&rebroadcast_hdrs);
                 }
+                if !rebroadcast_manifests.is_empty() {
+                    p2p.rebroadcast_manifests(&rebroadcast_manifests);
+                }
+                if !rebroadcast_txs.is_empty() {
+                    p2p.rebroadcast_txs(&rebroadcast_txs);
+                }
                 for tx in outgoing_txs {
                     let _ = p2p.submit_local_tx(tx);
+                }
+                for (batch_root, tx_digests) in outgoing_manifests {
+                    let _ = p2p.broadcast_manifest(batch_root, tx_digests);
                 }
                 for hdr in outgoing_hdrs {
                     let _ = p2p.broadcast_header(hdr);

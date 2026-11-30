@@ -1,7 +1,7 @@
 //! HTTP/HTTPS/WebSocket JSON-RPC transport adapters for `NodeEngine`.
 
 use std::net::{SocketAddr, TcpListener};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -37,11 +37,11 @@ impl RpcReply {
         }
     }
 
-    fn json_ok<T: Serialize>(value: &T) -> Self {
+    fn json_status<T: Serialize>(status_code: u16, status_line: &'static str, value: &T) -> Self {
         match serde_json::to_vec(value) {
             Ok(body) => Self {
-                status_code: 200,
-                status_line: "200 OK",
+                status_code,
+                status_line,
                 content_type: "application/json",
                 body,
             },
@@ -51,6 +51,14 @@ impl RpcReply {
                 &format!("json serialize failed: {e}"),
             ),
         }
+    }
+
+    fn json_ok<T: Serialize>(value: &T) -> Self {
+        Self::json_status(200, "200 OK", value)
+    }
+
+    fn json_accepted<T: Serialize>(value: &T) -> Self {
+        Self::json_status(202, "202 Accepted", value)
     }
 
     fn from_engine_err(status_line: &'static str, msg: String) -> Self {
@@ -89,14 +97,25 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|kv| kv.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
 }
 
-fn dispatch_node_rpc(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+/// Returns the strict maximum HTTP/WebSocket payload limit for node endpoint `path`.
+pub fn node_route_max_body_bytes(path: &str) -> usize {
+    match path {
+        "/api/tx/batch" => MAX_HTTP_BODY_BYTES,
+        "/api/tx" => 1024 * 1024,
+        "/api/onion" => 128 * 1024,
+        "/api/verify_disclosure" | "/api/demo/verify_disclosure" => 64 * 1024,
+        _ => 16 * 1024,
+    }
+}
+
+fn dispatch_node_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     if let Err((status_line, msg)) = http::validate_post_security(req) {
         return RpcReply::json_err(status_code_from_line(status_line), status_line, msg);
     }
 
     if req.path.starts_with("/api/demo/") && req.path != "/api/demo/verify_disclosure" {
         let is_testnet = engine
-            .lock()
+            .read()
             .map(|g| g.mode() == NodeMode::Testnet)
             .unwrap_or(true);
         if is_testnet {
@@ -115,10 +134,10 @@ fn dispatch_node_rpc(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -
     }
 }
 
-fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     match path {
         "/" => {
-            let mode = engine.lock().map(|g| g.mode()).unwrap_or(NodeMode::Testnet);
+            let mode = engine.read().map(|g| g.mode()).unwrap_or(NodeMode::Testnet);
             match mode {
                 NodeMode::Demo => RpcReply {
                     status_code: 200,
@@ -127,7 +146,7 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) ->
                     body: EMBEDDED_UI_HTML.as_bytes().to_vec(),
                 },
                 NodeMode::Testnet => {
-                    let Ok(guard) = engine.lock() else {
+                    let Ok(guard) = engine.read() else {
                         return RpcReply::poisoned_lock();
                     };
                     RpcReply::json_ok(&guard.health_snapshot())
@@ -135,29 +154,55 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) ->
             }
         }
         "/api/health" => {
-            let Ok(guard) = engine.lock() else {
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
             RpcReply::json_ok(&guard.health_snapshot())
         }
         "/api/state" => {
-            let Ok(guard) = engine.lock() else {
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
             RpcReply::json_ok(&guard.state_snapshot())
         }
         "/api/notes" => {
-            let Ok(guard) = engine.lock() else {
+            let from_leaf = match query_param(query, "from_leaf") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return RpcReply::json_err(
+                            400,
+                            "400 Bad Request",
+                            "invalid from_leaf query parameter",
+                        );
+                    }
+                },
+                None => 0,
+            };
+            let limit = match query_param(query, "limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        return RpcReply::json_err(
+                            400,
+                            "400 Bad Request",
+                            "invalid limit query parameter",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
-            RpcReply::json_ok(&guard.notes_snapshot())
+            RpcReply::json_ok(&guard.notes_snapshot_range(from_leaf, limit))
         }
         "/api/proof" => {
             let Some(leaf_index) = query_param(query, "leaf_index").and_then(|s| s.parse().ok())
             else {
                 return RpcReply::json_err(400, "400 Bad Request", "missing or invalid leaf_index");
             };
-            let Ok(guard) = engine.lock() else {
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.merkle_proof(leaf_index) {
@@ -177,7 +222,7 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) ->
                     );
                 }
             };
-            let Ok(guard) = engine.lock() else {
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
             RpcReply::json_ok(&guard.transparent_account_snapshot(&pubkey))
@@ -187,7 +232,7 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) ->
             let Some(digest) = decode_hex32(digest_raw) else {
                 return RpcReply::json_err(400, "400 Bad Request", "missing or invalid tx digest");
             };
-            let Ok(guard) = engine.lock() else {
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.tx_by_digest(&digest) {
@@ -196,7 +241,7 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) ->
             }
         }
         "/api/bridges" => {
-            let Ok(mut guard) = engine.lock() else {
+            let Ok(guard) = engine.read() else {
                 return RpcReply::poisoned_lock();
             };
             RpcReply::json_ok(&guard.list_bridges())
@@ -205,7 +250,7 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<Mutex<NodeEngine>>) ->
     }
 }
 
-fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     match req.path.as_str() {
         "/api/tx" => handle_post_tx(req, engine),
         "/api/tx/batch" => handle_post_tx_batch(req, engine),
@@ -224,7 +269,7 @@ fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -
     }
 }
 
-fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let tx = if is_binary_content_type(req) {
         match VeyTx::decode_binary(&req.body) {
             Ok(tx) => tx,
@@ -254,24 +299,31 @@ fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> R
     };
     submit_verified_tx_rpc(engine, vtx).map_or_else(
         |(status, msg)| RpcReply::from_engine_err(status, msg),
-        |(resp, gossip)| {
-            gossip.flush();
-            RpcReply::json_ok(&resp)
-        },
+        |(resp, gossip)| reply_with_gossip(&resp, gossip),
     )
 }
 
+fn reply_with_gossip<T: Serialize>(resp: &T, gossip: PendingGossipBatch) -> RpcReply {
+    let pending = gossip.pending_quorum;
+    gossip.flush();
+    if pending {
+        RpcReply::json_accepted(resp)
+    } else {
+        RpcReply::json_ok(resp)
+    }
+}
+
 fn submit_verified_tx_rpc(
-    engine: &Arc<Mutex<NodeEngine>>,
+    engine: &Arc<RwLock<NodeEngine>>,
     vtx: VerifiedCryptoTx,
 ) -> Result<(crate::types::SubmitTxResponse, PendingGossipBatch), (&'static str, String)> {
-    let Ok(mut guard) = engine.lock() else {
+    let Ok(mut guard) = engine.write() else {
         return Err(("500 Internal Server Error", String::from("poisoned lock")));
     };
     guard.submit_public_tx_verified_deferred(vtx)
 }
 
-fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let txs = if is_binary_content_type(req) {
         match VeyTx::decode_batch_binary(&req.body, MAX_BATCH_TXS) {
             Ok(v) => v,
@@ -320,7 +372,7 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>
     }
 
     let result = {
-        let Ok(mut guard) = engine.lock() else {
+        let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         guard.submit_verified_batch_deferred(valid, true, true)
@@ -328,17 +380,16 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>
     match result {
         Ok((mut resp, gossip)) => {
             resp.rejected = resp.rejected.saturating_add(pre_rejected);
-            gossip.flush();
-            RpcReply::json_ok(&resp)
+            reply_with_gossip(&resp, gossip)
         }
         Err((status, msg)) => RpcReply::from_engine_err(status, msg),
     }
 }
 
-fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let requester_key = requester_ip_key(req);
     let (onion_key, p2p_opt) = {
-        let Ok(mut guard) = engine.lock() else {
+        let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         if let Err((status, msg)) = guard.check_onion_rate_limit(&requester_key) {
@@ -381,7 +432,7 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -
         }
     };
     let fresh_tag = {
-        let Ok(mut guard) = engine.lock() else {
+        let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         guard.record_onion_tag(replay_tag)
@@ -473,14 +524,14 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -
 
 fn handle_post_bridge_announce(
     req: &http::HttpRequest,
-    engine: &Arc<Mutex<NodeEngine>>,
+    engine: &Arc<RwLock<NodeEngine>>,
 ) -> RpcReply {
     let Ok(ticket) = serde_json::from_slice::<BridgeTicket>(&req.body) else {
         return RpcReply::json_err(400, "400 Bad Request", "invalid BridgeTicket JSON");
     };
     let requester_key = requester_ip_key(req);
     let result = {
-        let Ok(mut guard) = engine.lock() else {
+        let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         guard.announce_bridge_with_limit(&requester_key, ticket)
@@ -491,32 +542,29 @@ fn handle_post_bridge_announce(
     }
 }
 
-fn handle_post_faucet(req: &http::HttpRequest, engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn handle_post_faucet(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let Ok(freq) = serde_json::from_slice::<FaucetRequest>(&req.body) else {
         return RpcReply::json_err(400, "400 Bad Request", "invalid faucet request JSON");
     };
     let requester_key = requester_ip_key(req);
     let amount = freq.amount_vylt.unwrap_or(100);
     let result = {
-        let Ok(mut guard) = engine.lock() else {
+        let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         guard.faucet_shield_with_status_deferred(&requester_key, &freq.address, amount)
     };
     match result {
-        Ok((resp, gossip)) => {
-            gossip.flush();
-            RpcReply::json_ok(&resp)
-        }
+        Ok((resp, gossip)) => reply_with_gossip(&resp, gossip),
         Err((status, msg)) => RpcReply::from_engine_err(status, msg),
     }
 }
 
-fn handle_post_verify_disclosure(body: &[u8], engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn handle_post_verify_disclosure(body: &[u8], engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(body) else {
         return RpcReply::json_err(400, "400 Bad Request", "invalid verify_disclosure JSON");
     };
-    let Ok(guard) = engine.lock() else {
+    let Ok(guard) = engine.read() else {
         return RpcReply::poisoned_lock();
     };
     match guard.verify_disclosure(&vreq) {
@@ -525,13 +573,13 @@ fn handle_post_verify_disclosure(body: &[u8], engine: &Arc<Mutex<NodeEngine>>) -
     }
 }
 
-fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) -> RpcReply {
+fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     match path {
         "/api/demo/shield" => {
             let Ok(sreq) = serde_json::from_slice::<DemoShieldRequest>(body) else {
                 return RpcReply::json_err(400, "400 Bad Request", "invalid shield request JSON");
             };
-            let Ok(mut guard) = engine.lock() else {
+            let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.demo_shield(
@@ -547,7 +595,7 @@ fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) ->
             let Ok(sreq) = serde_json::from_slice::<DemoSendRequest>(body) else {
                 return RpcReply::json_err(400, "400 Bad Request", "invalid send request JSON");
             };
-            let Ok(mut guard) = engine.lock() else {
+            let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.demo_send(
@@ -564,7 +612,7 @@ fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) ->
             let Ok(dreq) = serde_json::from_slice::<DemoDiscloseRequest>(body) else {
                 return RpcReply::json_err(400, "400 Bad Request", "invalid disclose request JSON");
             };
-            let Ok(mut guard) = engine.lock() else {
+            let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.demo_disclose(&dreq.wallet, dreq.leaf_index, &dreq.auditor) {
@@ -573,7 +621,7 @@ fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) ->
             }
         }
         "/api/demo/equivocate" => {
-            let Ok(mut guard) = engine.lock() else {
+            let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.trigger_equivocation() {
@@ -582,7 +630,7 @@ fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) ->
             }
         }
         "/api/demo/step_round" => {
-            let Ok(mut guard) = engine.lock() else {
+            let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
             match guard.advance_round(&[]) {
@@ -597,7 +645,7 @@ fn handle_demo_post(path: &str, body: &[u8], engine: &Arc<Mutex<NodeEngine>>) ->
 fn handle_node_ws_upgrade(
     req: &http::HttpRequest,
     stream: &mut http::ServerStream,
-    engine: &Arc<Mutex<NodeEngine>>,
+    engine: &Arc<RwLock<NodeEngine>>,
     allowed_hosts: &[String],
 ) -> std::io::Result<()> {
     use std::io::Write;
@@ -643,6 +691,12 @@ fn handle_node_ws_upgrade(
                                     "400 Bad Request",
                                     "nested websocket upgrade disallowed",
                                 )
+                            } else if inner_body.len() > node_route_max_body_bytes(inner_path) {
+                                RpcReply::json_err(
+                                    413,
+                                    "413 Payload Too Large",
+                                    "request body too large",
+                                )
                             } else {
                                 let mut headers = Vec::new();
                                 if let Some(h) = &host_hdr {
@@ -687,7 +741,7 @@ fn handle_node_ws_upgrade(
 fn handle_node_request(
     req: http::HttpRequest,
     stream: &mut http::ServerStream,
-    engine: &Arc<Mutex<NodeEngine>>,
+    engine: &Arc<RwLock<NodeEngine>>,
     allowed_hosts: &[String],
 ) -> std::io::Result<()> {
     if req.method == "GET" && req.path == "/api/ws" {
@@ -700,9 +754,12 @@ fn handle_node_request(
 /// Runs the blocking HTTP/HTTPS/WebSocket node server on `bind_addr` with custom `options`.
 pub fn run_http_server_with_options(
     bind_addr: &str,
-    options: http::HttpServerOptions,
-    engine: Arc<Mutex<NodeEngine>>,
+    mut options: http::HttpServerOptions,
+    engine: Arc<RwLock<NodeEngine>>,
 ) -> std::io::Result<()> {
+    options
+        .route_body_limit
+        .get_or_insert(node_route_max_body_bytes);
     let listener = TcpListener::bind(bind_addr)?;
     let allowed = options.allowed_hosts.clone();
     http::serve_http_with_options(
@@ -716,9 +773,12 @@ pub fn run_http_server_with_options(
 /// Spawns the HTTP/HTTPS/WebSocket node server on a background thread with custom `options`.
 pub fn spawn_http_server_with_options(
     bind_addr: &str,
-    options: http::HttpServerOptions,
-    engine: Arc<Mutex<NodeEngine>>,
+    mut options: http::HttpServerOptions,
+    engine: Arc<RwLock<NodeEngine>>,
 ) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    options
+        .route_body_limit
+        .get_or_insert(node_route_max_body_bytes);
     let allowed = options.allowed_hosts.clone();
     http::spawn_http_with_options(
         bind_addr,
@@ -729,14 +789,14 @@ pub fn spawn_http_server_with_options(
 }
 
 /// Runs the blocking HTTP/JSON-RPC node server on `bind_addr`.
-pub fn run_http_server(bind_addr: &str, engine: Arc<Mutex<NodeEngine>>) -> std::io::Result<()> {
+pub fn run_http_server(bind_addr: &str, engine: Arc<RwLock<NodeEngine>>) -> std::io::Result<()> {
     run_http_server_with_options(bind_addr, http::HttpServerOptions::default(), engine)
 }
 
 /// Spawns the HTTP/JSON-RPC node server on a background thread and returns its bound socket address.
 pub fn spawn_http_server(
     bind_addr: &str,
-    engine: Arc<Mutex<NodeEngine>>,
+    engine: Arc<RwLock<NodeEngine>>,
 ) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
     spawn_http_server_with_options(bind_addr, http::HttpServerOptions::default(), engine)
 }

@@ -17,6 +17,8 @@ pub use types::*;
 pub const DEFAULT_FEE_MOTES: u64 = 10_000;
 /// Maximum number of transactions accepted in one batched RPC or DAG wave.
 pub const MAX_BATCH_TXS: usize = 256;
+/// Maximum number of committed shielded notes returned per paginated `/api/notes` query.
+pub const MAX_NOTES_PAGE_LIMIT: usize = 4_096;
 
 pub(crate) const EPOCH_ROUNDS: u64 = 64;
 pub(crate) const VALIDATOR_STAKE_VYLT: u64 = 50_000;
@@ -32,3 +34,5 @@ pub(crate) const ONION_RATE_MAX_REQS: usize = 120;
 pub(crate) const BRIDGE_ANNOUNCE_WINDOW_SECS: u64 = 60;
 pub(crate) const BRIDGE_ANNOUNCE_MAX_REQS: usize = 30;
 pub(crate) const MAX_PENDING_REMOTE_HEADERS: usize = 512;
+pub const MAX_PENDING_TXS: usize = 4_096;
+pub const MAX_BATCH_MANIFESTS: usize = 4_096;

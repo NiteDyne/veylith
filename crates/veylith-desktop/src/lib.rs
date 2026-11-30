@@ -13,7 +13,7 @@ use veylith_node::{
     SubmitTxResponse, TransparentTxRecord, VerifyDisclosureResponse, DEFAULT_FEE_MOTES,
 };
 use veylith_wallet::{
-    build_local_accumulator, build_shield_from_public_tx, build_shielded_send_tx,
+    build_local_accumulator, build_preferred_private_send_tx, build_shield_from_public_tx,
     build_transparent_send_tx, build_unshield_tx, create_disclosure, parse_vylt_motes, scan_notes,
     verify_disclosure_via_node, RpcClient, WalletStore,
 };
@@ -186,7 +186,7 @@ impl WalletController {
         }
         if Self::path_has_keystore(&wallet_path) {
             return Err(format!(
-                "keystore '{}' already exists — choose a new filename or use Unlock Existing",
+                "keystore '{}' already exists: choose a new filename or use Unlock Existing",
                 wallet_path.display()
             ));
         }
@@ -330,7 +330,7 @@ impl WalletController {
             .ok_or_else(|| String::from("wallet is locked"))?;
         let sender = store.get_keypair(from)?;
         let recipient = store.resolve_address(to.trim())?;
-        let tx = build_shielded_send_tx(
+        let tx = build_preferred_private_send_tx(
             &mut OsRng,
             &self.client,
             &sender,
@@ -342,7 +342,7 @@ impl WalletController {
         self.client.submit_tx(&tx)
     }
 
-    /// Parses decimal VYLT text (`amount_raw`) and submits a private `VeyTx::Shielded` spend.
+    /// Parses decimal VYLT text (`amount_raw`) and submits a private transfer (preferring `VeyTx::RingShielded`).
     pub fn send_private_decimal(
         &self,
         from: &str,
@@ -355,7 +355,7 @@ impl WalletController {
         Ok((motes, resp))
     }
 
-    /// Builds, proves, and signs a private `VeyTx::Shielded` spend for whole `amount_vylt`.
+    /// Builds, proves, and signs a private transfer (preferring `VeyTx::RingShielded`) for whole `amount_vylt`.
     pub fn send_private(
         &self,
         from: &str,
@@ -538,14 +538,14 @@ impl WalletController {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, RwLock};
 
     use super::*;
     use veylith_node::{spawn_http_server, NodeConfig, NodeEngine, NodeMode};
 
     #[test]
     fn wallet_controller_e2e_encrypted_faucet_decimal_send_new_keystore_and_disclosure() {
-        let node_engine = Arc::new(Mutex::new(
+        let node_engine = Arc::new(RwLock::new(
             NodeEngine::new_with_config(
                 NodeConfig {
                     seed: 20261125,

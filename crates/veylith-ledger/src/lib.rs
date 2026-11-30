@@ -1,7 +1,7 @@
 //! Veylith ledger accounting, Multi-Asset Shielded Pool (MASP),
 //! genesis vault split, encrypted memos, mixed turnstile enforcement, and blind slashing.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use veylith_crypto::poseidon2::Poseidon2Accumulator;
@@ -42,7 +42,7 @@ pub const EPOCHS_PER_YEAR: u64 = 365;
 pub const BPS_DENOMINATOR: u64 = 10_000;
 /// Minimum validator round participation required to receive epoch staking rewards (`80.00%`).
 pub const MIN_VALIDATOR_LIVENESS_BPS: u64 = 8_000;
-/// Annual validator emission schedule in whole VYLT (Years 1–4 + permanent Year 5+ flat tail).
+/// Annual validator emission schedule in whole VYLT (Years 1-4 + permanent Year 5+ flat tail).
 pub const YEAR_1_EMISSION_VYLT: u64 = 4_000_000;
 pub const YEAR_2_EMISSION_VYLT: u64 = 3_000_000;
 pub const YEAR_3_EMISSION_VYLT: u64 = 2_250_000;
@@ -59,6 +59,8 @@ pub const DEFAULT_MIN_BASE_FEE_MOTES: u64 = 10_000;
 pub const DEFAULT_TARGET_BATCH_TXS: usize = 128;
 /// Maximum dynamic base fee aligned with `veylith-prover` `FEE_VALUE_BITS = 40`.
 pub const MAX_BASE_FEE_MOTES: u64 = (1u64 << 40) - 1;
+/// Maximum recent accumulator roots retained in the sliding anchor window.
+pub const MAX_VALID_ROOTS: usize = 512;
 
 /// Canonical serializable snapshot of `LedgerState` for crash-safe persistence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +105,7 @@ pub struct LedgerState {
     pub poseidon2_accumulator: Poseidon2Accumulator,
     pub committed_outputs: Vec<IndexedOutput>,
     pub valid_roots: HashSet<[u8; 32]>,
+    valid_roots_order: VecDeque<[u8; 32]>,
     pub spent_nullifiers: HashSet<[u8; 32]>,
     committed_commitments: HashSet<[u8; 32]>,
     committed_output_pubkeys: HashSet<[u8; 32]>,
@@ -131,7 +134,10 @@ impl LedgerState {
         let accumulator = MerkleAccumulator::default();
         let poseidon2_accumulator = Poseidon2Accumulator::default();
         let mut valid_roots = HashSet::new();
-        valid_roots.insert(accumulator.root());
+        let initial_root = accumulator.root();
+        valid_roots.insert(initial_root);
+        let mut valid_roots_order = VecDeque::new();
+        valid_roots_order.push_back(initial_root);
         Ok(Self {
             transparent_pool_motes: genesis.ops_gas_float_motes,
             transparent_accounts: BTreeMap::new(),
@@ -144,6 +150,7 @@ impl LedgerState {
             poseidon2_accumulator,
             committed_outputs: Vec::new(),
             valid_roots,
+            valid_roots_order,
             spent_nullifiers: HashSet::new(),
             committed_commitments: HashSet::new(),
             committed_output_pubkeys: HashSet::new(),
@@ -167,10 +174,50 @@ impl LedgerState {
             .fold(0u64, |acc, a| acc.saturating_add(a.balance_motes))
     }
 
-    /// Exports a deterministic `LedgerSnapshot` (sorted roots, nullifiers, and asset map).
+    /// Assigns genesis `ops_gas_float_motes` into a named transparent account prior to any shielded state transitions.
+    pub fn assign_ops_gas_float_to_account(&mut self, pubkey: [u8; 32]) -> Result<(), LedgerError> {
+        if !is_valid_non_identity_point(&pubkey) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        if !self.committed_outputs.is_empty()
+            || !self.transparent_accounts.is_empty()
+            || self.transparent_pool_motes != self.genesis.ops_gas_float_motes
+        {
+            return Err(LedgerError::CorruptSnapshot(
+                "ops_gas_float already allocated",
+            ));
+        }
+        let amount = self.transparent_pool_motes;
+        self.transparent_pool_motes = 0;
+        self.transparent_accounts.insert(
+            pubkey,
+            TransparentAccount {
+                balance_motes: amount,
+                nonce: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns `valid_roots` in exact chronological FIFO insertion order.
+    pub fn valid_roots_ordered(&self) -> Vec<[u8; 32]> {
+        self.valid_roots_order.iter().copied().collect()
+    }
+
+    fn record_valid_root(&mut self, root: [u8; 32]) {
+        if self.valid_roots.insert(root) {
+            self.valid_roots_order.push_back(root);
+            while self.valid_roots_order.len() > MAX_VALID_ROOTS {
+                if let Some(evicted) = self.valid_roots_order.pop_front() {
+                    self.valid_roots.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    /// Exports a deterministic `LedgerSnapshot` (chronological roots, sorted nullifiers, and asset map).
     pub fn to_snapshot(&self) -> LedgerSnapshot {
-        let mut valid_roots: Vec<[u8; 32]> = self.valid_roots.iter().copied().collect();
-        valid_roots.sort();
+        let valid_roots = self.valid_roots_ordered();
         let mut spent_nullifiers: Vec<[u8; 32]> = self.spent_nullifiers.iter().copied().collect();
         spent_nullifiers.sort();
         let shielded_asset_pools: Vec<(AssetId, u64)> = self
@@ -230,6 +277,7 @@ impl LedgerState {
             committed_commitments,
             committed_output_pubkeys,
             valid_roots,
+            valid_roots_order,
         ) = rebuild_snapshot_accumulators(&snap.committed_outputs, snap.valid_roots)?;
 
         let spent_nullifiers: HashSet<[u8; 32]> = snap.spent_nullifiers.into_iter().collect();
@@ -253,6 +301,7 @@ impl LedgerState {
             poseidon2_accumulator,
             committed_outputs: snap.committed_outputs,
             valid_roots,
+            valid_roots_order,
             spent_nullifiers,
             committed_commitments,
             committed_output_pubkeys,
@@ -284,7 +333,7 @@ impl LedgerState {
             .insert(output.stealth.output_pubkey);
         self.committed_outputs
             .push(IndexedOutput { leaf_index, output });
-        self.valid_roots.insert(self.accumulator.root());
+        self.record_valid_root(self.accumulator.root());
         Ok(leaf_index)
     }
 
@@ -510,6 +559,234 @@ impl LedgerState {
         })
     }
 
+    /// Validates fee and read-only stateful admissibility of a `VerifiedCryptoTx` against current
+    /// `LedgerState` without mutating any state or cloning the ledger.
+    pub fn check_verified_tx_admissible(&self, vtx: &VerifiedCryptoTx) -> Result<(), LedgerError> {
+        let tx = vtx.tx();
+        self.validate_tx_fee(tx)?;
+        match tx {
+            VeyTx::Shielded {
+                anchor_root,
+                inputs,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                if inputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                self.shielded_pool_motes
+                    .checked_sub(*fee_motes)
+                    .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                self.next_fee_totals(*fee_motes)?;
+                self.check_spends_stateful(*anchor_root, inputs)?;
+                self.check_outputs_unique(outputs)?;
+                Ok(())
+            }
+            VeyTx::Mixed {
+                anchor_root,
+                transparent_in_motes,
+                transparent_out_motes,
+                shielded_inputs,
+                shielded_outputs,
+                fee_motes,
+                ..
+            } => {
+                if *transparent_in_motes > 0 && *transparent_out_motes > 0 {
+                    return Err(LedgerError::MixedPassthroughForbidden);
+                }
+                if shielded_inputs.len() > MAX_TX_INPUTS || shielded_outputs.len() > MAX_TX_OUTPUTS
+                {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                if *transparent_in_motes == 0
+                    && *transparent_out_motes == 0
+                    && shielded_inputs.is_empty()
+                    && shielded_outputs.is_empty()
+                    && *fee_motes == 0
+                {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if !shielded_inputs.is_empty() {
+                    self.check_spends_stateful(*anchor_root, shielded_inputs)?;
+                }
+                self.check_outputs_unique(shielded_outputs)?;
+                if *transparent_in_motes > self.transparent_pool_motes {
+                    return Err(LedgerError::InsufficientTransparentPool);
+                }
+                self.transparent_pool_motes
+                    .checked_sub(*transparent_in_motes)
+                    .and_then(|v| v.checked_add(*transparent_out_motes))
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.shielded_pool_motes
+                    .checked_add(*transparent_in_motes)
+                    .ok_or(LedgerError::ArithmeticOverflow)?
+                    .checked_sub(*transparent_out_motes)
+                    .ok_or(LedgerError::ShieldedPoolUnderflow)?
+                    .checked_sub(*fee_motes)
+                    .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+            VeyTx::RingShielded {
+                anchor_root,
+                inputs,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                let _ = self.prepare_ring_shielded_stateful(
+                    tx,
+                    *anchor_root,
+                    inputs,
+                    outputs,
+                    *fee_motes,
+                )?;
+                Ok(())
+            }
+            VeyTx::Slash { .. } => {
+                let _ = self.validate_slash_stateful(tx)?;
+                Ok(())
+            }
+            VeyTx::Transparent {
+                from_pubkey,
+                nonce,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                if outputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if outputs.len() > MAX_TX_OUTPUTS {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                if !is_valid_non_identity_point(from_pubkey) {
+                    return Err(LedgerError::InvalidTransparentAddress);
+                }
+                let total_out = sum_transparent_outputs(outputs)?;
+                let total_debit = total_out
+                    .checked_add(*fee_motes)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                let sender = self
+                    .transparent_accounts
+                    .get(from_pubkey)
+                    .copied()
+                    .unwrap_or_default();
+                if sender.nonce != *nonce {
+                    return Err(LedgerError::InvalidTransparentNonce {
+                        expected: sender.nonce,
+                        got: *nonce,
+                    });
+                }
+                let remaining_sender = sender
+                    .balance_motes
+                    .checked_sub(total_debit)
+                    .ok_or(LedgerError::InsufficientTransparentBalance)?;
+                let next_nonce = sender
+                    .nonce
+                    .checked_add(1)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                let mut deltas = BTreeMap::new();
+                deltas.insert(
+                    *from_pubkey,
+                    TransparentAccount {
+                        balance_motes: remaining_sender,
+                        nonce: next_nonce,
+                    },
+                );
+                self.credit_transparent_outputs(&mut deltas, outputs)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+            VeyTx::Unshield {
+                anchor_root,
+                inputs,
+                shielded_change,
+                transparent_outputs,
+                fee_motes,
+                ..
+            } => {
+                if inputs.is_empty() || transparent_outputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if inputs.len() > MAX_TX_INPUTS
+                    || shielded_change.len() > MAX_TX_OUTPUTS
+                    || transparent_outputs.len() > MAX_TX_OUTPUTS
+                {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                let total_t_out = sum_transparent_outputs(transparent_outputs)?;
+                let total_pool_debit = total_t_out
+                    .checked_add(*fee_motes)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.shielded_pool_motes
+                    .checked_sub(total_pool_debit)
+                    .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                let mut deltas = BTreeMap::new();
+                self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
+                self.next_fee_totals(*fee_motes)?;
+                self.check_spends_stateful(*anchor_root, inputs)?;
+                self.check_outputs_unique(shielded_change)?;
+                Ok(())
+            }
+            VeyTx::Shield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                transparent_in_motes,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                if outputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if outputs.len() > MAX_TX_OUTPUTS {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                if !is_valid_non_identity_point(from_pubkey) {
+                    return Err(LedgerError::InvalidTransparentAddress);
+                }
+                let net_shielded = transparent_in_motes
+                    .checked_sub(*fee_motes)
+                    .filter(|&v| v > 0)
+                    .ok_or(LedgerError::ZeroAmount)?;
+                self.check_outputs_unique(outputs)?;
+                if !self.valid_roots.contains(anchor_root) {
+                    return Err(LedgerError::UnknownAnchorRoot);
+                }
+                let sender = self
+                    .transparent_accounts
+                    .get(from_pubkey)
+                    .copied()
+                    .unwrap_or_default();
+                if sender.nonce != *nonce {
+                    return Err(LedgerError::InvalidTransparentNonce {
+                        expected: sender.nonce,
+                        got: *nonce,
+                    });
+                }
+                sender
+                    .balance_motes
+                    .checked_sub(*transparent_in_motes)
+                    .ok_or(LedgerError::InsufficientTransparentBalance)?;
+                sender
+                    .nonce
+                    .checked_add(1)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.shielded_pool_motes
+                    .checked_add(net_shielded)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+        }
+    }
+
     /// Applies a previously `VerifiedCryptoTx` atomically using fast stateful checks only.
     pub fn apply_verified_tx(&mut self, vtx: &VerifiedCryptoTx) -> Result<(), LedgerError> {
         self.apply_tx_inner(vtx.tx(), false)
@@ -709,24 +986,21 @@ impl LedgerState {
         Ok(())
     }
 
-    fn apply_ring_shielded(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
-        let VeyTx::RingShielded {
-            anchor_root,
-            inputs,
-            outputs,
-            fee_motes,
-            excess_proof,
-        } = tx
-        else {
-            return Err(LedgerError::InvalidBalanceProof);
-        };
+    fn prepare_ring_shielded_stateful(
+        &self,
+        tx: &VeyTx,
+        anchor_root: [u8; 32],
+        inputs: &[RingSpend],
+        outputs: &[ShieldedOutput],
+        fee_motes: u64,
+    ) -> Result<(u64, u64, u64, [u8; 32]), LedgerError> {
         if inputs.is_empty() {
             return Err(LedgerError::EmptyInputs);
         }
         if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
             return Err(LedgerError::TxBatchTooLarge);
         }
-        if !self.valid_roots.contains(anchor_root) {
+        if !self.valid_roots.contains(&anchor_root) {
             return Err(LedgerError::UnknownAnchorRoot);
         }
         let mut seen_nf = HashSet::with_capacity(inputs.len());
@@ -739,22 +1013,14 @@ impl LedgerState {
 
         let new_shielded_pool = self
             .shielded_pool_motes
-            .checked_sub(*fee_motes)
+            .checked_sub(fee_motes)
             .ok_or(LedgerError::ShieldedPoolUnderflow)?;
-        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
-
-        if verify_crypto {
-            self.verify_outputs(outputs)?;
-        } else {
-            self.check_outputs_unique(outputs)?;
-        }
+        let (new_burned_fees, new_tips) = self.next_fee_totals(fee_motes)?;
+        self.check_outputs_unique(outputs)?;
 
         let binding = tx
             .binding_digest()
             .ok_or(LedgerError::InvalidBalanceProof)?;
-
-        // Always verify ring membership proofs statefully against committed_outputs
-        // because VerifiedCryptoTx does not hold ledger state.
         let mut rings: Vec<Vec<RingMember>> = Vec::with_capacity(inputs.len());
         for sp in inputs {
             let mut ring = Vec::with_capacity(sp.ring_indices.len());
@@ -788,8 +1054,25 @@ impl LedgerState {
         if !RingSpendProof::verify_batch(&batch_items) {
             return Err(LedgerError::InvalidSpendAuthorization);
         }
+        Ok((new_shielded_pool, new_burned_fees, new_tips, binding))
+    }
+
+    fn apply_ring_shielded(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        let VeyTx::RingShielded {
+            anchor_root,
+            inputs,
+            outputs,
+            fee_motes,
+            excess_proof,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidBalanceProof);
+        };
+        let (new_shielded_pool, new_burned_fees, new_tips, binding) =
+            self.prepare_ring_shielded_stateful(tx, *anchor_root, inputs, outputs, *fee_motes)?;
 
         if verify_crypto {
+            self.verify_outputs(outputs)?;
             let in_commits: Vec<ValueCommitment> = inputs.iter().map(|i| i.pseudo_commit).collect();
             let out_commits: Vec<ValueCommitment> =
                 outputs.iter().map(|o| o.value_commit).collect();
@@ -816,7 +1099,7 @@ impl LedgerState {
         Ok(())
     }
 
-    fn apply_slash(&mut self, tx: &VeyTx) -> Result<(), LedgerError> {
+    fn validate_slash_stateful(&self, tx: &VeyTx) -> Result<(usize, u64, u64, u64), LedgerError> {
         let VeyTx::Slash {
             burn_commitment,
             digest_a,
@@ -827,10 +1110,11 @@ impl LedgerState {
         else {
             return Err(LedgerError::InvalidSlashProof);
         };
-        let stake = self
+        let (stake_idx, stake) = self
             .stakes
-            .iter_mut()
-            .find(|s| s.burn_commitment == *burn_commitment && s.epoch == sig_a.epoch)
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.burn_commitment == *burn_commitment && s.epoch == sig_a.epoch)
             .ok_or(LedgerError::UnknownStake)?;
         if stake.slashed {
             return Err(LedgerError::StakeAlreadySlashed);
@@ -860,10 +1144,16 @@ impl LedgerState {
             .slash_bounty_motes
             .checked_add(bounty)
             .ok_or(LedgerError::ArithmeticOverflow)?;
+        Ok((stake_idx, next_slashed, next_burned, next_bounty))
+    }
+
+    fn apply_slash(&mut self, tx: &VeyTx) -> Result<(), LedgerError> {
+        let (stake_idx, next_slashed, next_burned, next_bounty) =
+            self.validate_slash_stateful(tx)?;
         self.total_slashed_motes = next_slashed;
         self.slash_burned_motes = next_burned;
         self.slash_bounty_motes = next_bounty;
-        stake.slashed = true;
+        self.stakes[stake_idx].slashed = true;
         Ok(())
     }
 
@@ -1187,7 +1477,7 @@ impl LedgerState {
             });
         }
         if !outputs.is_empty() {
-            self.valid_roots.insert(self.accumulator.root());
+            self.record_valid_root(self.accumulator.root());
         }
     }
 }
@@ -1316,6 +1606,7 @@ type RebuiltAccumulators = (
     HashSet<[u8; 32]>,
     HashSet<[u8; 32]>,
     HashSet<[u8; 32]>,
+    VecDeque<[u8; 32]>,
 );
 
 fn rebuild_snapshot_accumulators(
@@ -1384,11 +1675,22 @@ fn rebuild_snapshot_accumulators(
         }
     }
 
-    let valid_roots: HashSet<[u8; 32]> = valid_roots_raw.into_iter().collect();
-    if valid_roots.len() > committed_outputs.len().saturating_add(1) {
+    if valid_roots_raw.len() > MAX_VALID_ROOTS
+        || valid_roots_raw.len() > committed_outputs.len().saturating_add(1)
+    {
         return Err(LedgerError::CorruptSnapshot(
-            "valid_roots count exceeds committed note history",
+            "valid_roots count exceeds committed note history or window limit",
         ));
+    }
+    let mut valid_roots = HashSet::with_capacity(valid_roots_raw.len());
+    let mut valid_roots_order = VecDeque::with_capacity(valid_roots_raw.len());
+    for root in valid_roots_raw {
+        if !valid_roots.insert(root) {
+            return Err(LedgerError::CorruptSnapshot(
+                "duplicate entry in valid_roots",
+            ));
+        }
+        valid_roots_order.push_back(root);
     }
     if !valid_roots.contains(&accumulator.root()) {
         return Err(LedgerError::CorruptSnapshot(
@@ -1402,6 +1704,7 @@ fn rebuild_snapshot_accumulators(
         committed_commitments,
         committed_output_pubkeys,
         valid_roots,
+        valid_roots_order,
     ))
 }
 

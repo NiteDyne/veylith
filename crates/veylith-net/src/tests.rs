@@ -978,3 +978,185 @@ fn onion_relay_blocks_ssrf_to_unknown_next_hop() {
     let _ = trap_thread.join();
     relay.shutdown();
 }
+
+#[test]
+fn p2p_cursor_eviction_reports_gap_and_resyncs_next_cursor() {
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+
+    let mut node = P2pNode::spawn("127.0.0.1:0", 777, 1, DandelionConfig::default(), vec![])
+        .expect("spawn p2p node");
+
+    let mut rng = DeterministicRng::from_seed(778);
+    let key = TrapdoorValidatorKey::generate(&mut rng);
+    let sched = key.prepare_epoch(1, 64).unwrap();
+    let placeholder = key.sign_round_header(&sched, 0, [0u8; 32]).unwrap();
+    let mut hdr = DagHeader {
+        epoch: 1,
+        round: 0,
+        author_burn_commitment: key.burn_commitment,
+        parents: Vec::new(),
+        tx_batch_root: [0x11; 32],
+        round_sig: placeholder,
+    };
+    let d = hdr.digest();
+    hdr.round_sig = key.sign_round_header(&sched, 0, d).unwrap();
+    let sample_tx = sample_shielded_tx(779);
+
+    {
+        let mut guard = node.inner.lock().unwrap();
+        for _ in 0..(MAX_TRACKED_HEADERS + 5) {
+            guard.push_header(hdr.clone());
+        }
+        for _ in 0..(MAX_TRACKED_TXS + 3) {
+            guard.push_tx(sample_tx.clone());
+        }
+    }
+
+    let (hdrs, next_hdr, hdr_dropped) = node.received_headers_since_with_cursor(0);
+    assert!(hdr_dropped);
+    assert_eq!(hdrs.len(), MAX_TRACKED_HEADERS);
+    assert_eq!(next_hdr, MAX_TRACKED_HEADERS + 5);
+
+    let (hdrs2, next_hdr2, hdr_dropped2) = node.received_headers_since_with_cursor(next_hdr);
+    assert!(!hdr_dropped2);
+    assert!(hdrs2.is_empty());
+    assert_eq!(next_hdr2, next_hdr);
+
+    let (txs, next_tx, tx_dropped) = node.received_txs_since_with_cursor(0);
+    assert!(tx_dropped);
+    assert_eq!(txs.len(), MAX_TRACKED_TXS);
+    assert_eq!(next_tx, MAX_TRACKED_TXS + 3);
+
+    let (txs2, next_tx2, tx_dropped2) = node.received_txs_since_with_cursor(next_tx);
+    assert!(!tx_dropped2);
+    assert!(txs2.is_empty());
+    assert_eq!(next_tx2, next_tx);
+
+    node.shutdown();
+}
+
+#[test]
+fn batch_manifest_wire_codec_and_p2p_relay_rejects_mismatched_root() {
+    use veylith_consensus::compute_batch_root;
+
+    let d1 = [0x11; 32];
+    let d2 = [0x22; 32];
+    let digests = vec![d1, d2];
+    let root = compute_batch_root(&digests);
+
+    let msg = WireMessage::BatchManifest {
+        batch_root: root,
+        tx_digests: digests.clone(),
+    };
+    let encoded = encode_wire_message(&msg).expect("encode valid manifest");
+    assert_eq!(decode_wire_message(&encoded).unwrap(), msg);
+
+    let mut bad_root = encoded.clone();
+    bad_root[1] ^= 0x01;
+    assert!(decode_wire_message(&bad_root).is_err());
+
+    let empty = WireMessage::BatchManifest {
+        batch_root: compute_batch_root(&[]),
+        tx_digests: vec![],
+    };
+    assert!(encode_wire_message(&empty).is_err());
+
+    let bad_msg = WireMessage::BatchManifest {
+        batch_root: [0x99; 32],
+        tx_digests: digests.clone(),
+    };
+    assert!(encode_wire_message(&bad_msg).is_err());
+
+    let mut node_a = P2pNode::spawn("127.0.0.1:0", 901, 1, DandelionConfig::default(), vec![])
+        .expect("spawn node_a");
+    let mut node_b = P2pNode::spawn("127.0.0.1:0", 902, 1, DandelionConfig::default(), vec![])
+        .expect("spawn node_b");
+    node_a.set_peers(vec![node_b.local_addr()]);
+
+    node_a
+        .broadcast_manifest(root, digests.clone())
+        .expect("broadcast manifest");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    while Instant::now() < deadline {
+        let (items, next, dropped) = node_b.received_manifests_since_with_cursor(0);
+        assert!(!dropped);
+        if !items.is_empty() {
+            got = items;
+            assert_eq!(next, 1);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(got, vec![(root, digests)]);
+
+    node_a.shutdown();
+    node_b.shutdown();
+}
+
+#[test]
+fn quic_mtls_authenticates_pinned_peers_and_blocks_mitm_impersonation() {
+    let mut node_a = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::Quic,
+        911,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .expect("spawn QUIC node_a");
+    let mut node_b = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::Quic,
+        912,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .expect("spawn QUIC node_b");
+
+    let addr_b = node_b.local_addr();
+    let id_b = node_b.local_quic_peer_id().expect("node_b QUIC peer id");
+    assert_ne!(
+        node_a.local_quic_peer_id().expect("node_a QUIC peer id"),
+        id_b
+    );
+
+    // Unauthenticated client lacking an mTLS client cert must be rejected.
+    assert_eq!(
+        quic::test_support::raw_unauthenticated_client_connect(addr_b),
+        Err(NetError::InvalidHandshake)
+    );
+
+    // Pinned legitimate peer ID allows authenticated delivery.
+    node_a.set_peers(vec![addr_b]);
+    node_a.pin_quic_peer(addr_b, id_b);
+    let tx_ok = sample_shielded_tx(1001);
+    node_a
+        .submit_local_tx(tx_ok.clone())
+        .expect("submit authenticated tx");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !node_b.received_txs().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(node_b.received_txs(), vec![tx_ok]);
+
+    // Wrong peer ID pin (MITM / cert swap) blocks outbound relay and penalizes peer.
+    let mut wrong_id = id_b;
+    wrong_id[0] ^= 0xFF;
+    node_a.pin_quic_peer(addr_b, wrong_id);
+    let tx_blocked = sample_shielded_tx(1002);
+    let err = node_a
+        .sender
+        .send_wire(&addr_b, &WireMessage::TxFluff(Box::new(tx_blocked)));
+    assert_eq!(err, Err(NetError::InvalidHandshake));
+    assert!(node_a.peer_score(&addr_b) < 0);
+
+    node_a.shutdown();
+    node_b.shutdown();
+}

@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use veylith_consensus::DagHeader;
-use veylith_crypto::is_valid_non_identity_point;
+use veylith_consensus::{compute_batch_root, BatchManifestEntry, DagHeader, MAX_BATCH_TX_DIGESTS};
 use veylith_crypto::onion::{peel_onion_packet, OnionKeypair, OnionPacket, OnionPeelResult};
+use veylith_crypto::{hash32, is_valid_non_identity_point};
 use veylith_ledger::VeyTx;
 
 mod bridge;
@@ -62,6 +62,7 @@ const MAX_TRACKED_TXS: usize = 16_384;
 const MAX_FLUFF_DIGESTS: usize = 32_768;
 /// Maximum tracked DAG headers retained in node memory.
 const MAX_TRACKED_HEADERS: usize = 4_096;
+const MAX_TRACKED_MANIFESTS: usize = 4_096;
 /// Maximum peer addresses advertised in a single `PeerExchange` message.
 pub const MAX_PEX_PEERS: usize = 32;
 /// Maximum discovered peers retained by `P2pNode`.
@@ -81,6 +82,7 @@ pub enum NetError {
     Serialization(String),
     PeerBanned(SocketAddr),
     DuplicateMessage([u8; 32]),
+    InvalidHandshake,
     InvalidTransaction(String),
     InvalidHeader(String),
 }
@@ -97,6 +99,7 @@ impl fmt::Display for NetError {
             Self::Serialization(msg) => write!(f, "P2P serialization error: {msg}"),
             Self::PeerBanned(addr) => write!(f, "peer {addr} is banned"),
             Self::DuplicateMessage(_) => f.write_str("duplicate P2P message"),
+            Self::InvalidHandshake => f.write_str("peer authentication handshake failed"),
             Self::InvalidTransaction(msg) => write!(f, "stateless tx pre-verify failed: {msg}"),
             Self::InvalidHeader(msg) => write!(f, "stateless header pre-verify failed: {msg}"),
         }
@@ -124,6 +127,20 @@ pub(crate) struct NodeInner {
     fluffed_digests: HashSet<[u8; 32]>,
     received_header_base: usize,
     received_headers: VecDeque<DagHeader>,
+    received_manifest_base: usize,
+    received_manifests: VecDeque<BatchManifestEntry>,
+}
+
+fn manifest_seen_key(batch_root: [u8; 32]) -> [u8; 32] {
+    hash32(b"veylith.p2p.manifest_seen.v1", &[&batch_root])
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>, base: &mut usize, cap: usize, item: T) {
+    if queue.len() >= cap {
+        queue.pop_front();
+        *base = base.saturating_add(1);
+    }
+    queue.push_back(item);
 }
 
 fn is_known_relay_peer_with(
@@ -197,11 +214,12 @@ impl NodeInner {
     }
 
     fn push_tx(&mut self, tx: VeyTx) {
-        if self.received_txs.len() >= MAX_TRACKED_TXS {
-            self.received_txs.pop_front();
-            self.received_tx_base = self.received_tx_base.saturating_add(1);
-        }
-        self.received_txs.push_back(tx);
+        push_bounded(
+            &mut self.received_txs,
+            &mut self.received_tx_base,
+            MAX_TRACKED_TXS,
+            tx,
+        );
     }
 
     fn record_fluffed(&mut self, digest: [u8; 32]) -> bool {
@@ -218,11 +236,21 @@ impl NodeInner {
     }
 
     fn push_header(&mut self, hdr: DagHeader) {
-        if self.received_headers.len() >= MAX_TRACKED_HEADERS {
-            self.received_headers.pop_front();
-            self.received_header_base = self.received_header_base.saturating_add(1);
-        }
-        self.received_headers.push_back(hdr);
+        push_bounded(
+            &mut self.received_headers,
+            &mut self.received_header_base,
+            MAX_TRACKED_HEADERS,
+            hdr,
+        );
+    }
+
+    fn push_manifest(&mut self, batch_root: [u8; 32], tx_digests: Vec<[u8; 32]>) {
+        push_bounded(
+            &mut self.received_manifests,
+            &mut self.received_manifest_base,
+            MAX_TRACKED_MANIFESTS,
+            (batch_root, tx_digests),
+        );
     }
 
     fn record_onion_tag(&mut self, tag: [u8; 32]) -> bool {
@@ -369,6 +397,8 @@ impl P2pNode {
             fluffed_digests: HashSet::new(),
             received_header_base: 0,
             received_headers: VecDeque::new(),
+            received_manifest_base: 0,
+            received_manifests: VecDeque::new(),
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -521,6 +551,18 @@ impl P2pNode {
         is_known_relay_peer_with(&self.inner, &self.bridge_keys, addr)
     }
 
+    /// Returns the local QUIC mTLS identity fingerprint (`[u8; 32]`) when running `P2pTransport::Quic`.
+    pub fn local_quic_peer_id(&self) -> Option<[u8; 32]> {
+        self.quic.as_ref().map(|q| q.local_peer_id())
+    }
+
+    /// Pins an expected 32-byte mTLS certificate fingerprint for QUIC peer `peer`.
+    pub fn pin_quic_peer(&self, peer: SocketAddr, peer_id: [u8; 32]) {
+        if let Some(q) = &self.quic {
+            q.pin_peer(peer, peer_id);
+        }
+    }
+
     /// Updates the peer list after all mesh nodes have bound ephemeral ports.
     pub fn set_peers(&self, peers: Vec<SocketAddr>) {
         if let Ok(mut guard) = self.inner.lock() {
@@ -574,21 +616,63 @@ impl P2pNode {
         Ok(digest)
     }
 
+    fn send_messages_to_known_peers<I>(&self, msgs: I)
+    where
+        I: IntoIterator<Item = WireMessage>,
+    {
+        let peers = self.known_peers();
+        if peers.is_empty() {
+            return;
+        }
+        for msg in msgs {
+            for peer in &peers {
+                let _ = self.sender.send_wire(peer, &msg);
+            }
+        }
+    }
+
     /// Rebroadcasts local headers to currently connected non-banned peers without deduplicating locally.
     pub fn rebroadcast_headers(&self, headers: &[DagHeader]) {
         if headers.is_empty() {
             return;
         }
-        let peers = self.known_peers();
-        if peers.is_empty() {
+        self.send_messages_to_known_peers(
+            headers
+                .iter()
+                .map(|hdr| WireMessage::DagHeaderBroadcast(Box::new(hdr.clone()))),
+        );
+    }
+
+    /// Rebroadcasts local batch manifests to currently connected non-banned peers without deduplicating locally.
+    pub fn rebroadcast_manifests(&self, manifests: &[BatchManifestEntry]) {
+        if manifests.is_empty() {
             return;
         }
-        for hdr in headers {
-            let msg = WireMessage::DagHeaderBroadcast(Box::new(hdr.clone()));
-            for peer in &peers {
-                let _ = self.sender.send_wire(peer, &msg);
-            }
+        self.send_messages_to_known_peers(manifests.iter().filter_map(
+            |(batch_root, tx_digests)| {
+                if tx_digests.is_empty()
+                    || tx_digests.len() > MAX_BATCH_TX_DIGESTS
+                    || compute_batch_root(tx_digests) != *batch_root
+                {
+                    return None;
+                }
+                Some(WireMessage::BatchManifest {
+                    batch_root: *batch_root,
+                    tx_digests: tx_digests.clone(),
+                })
+            },
+        ));
+    }
+
+    /// Rebroadcasts pending transactions to currently connected non-banned peers without deduplicating locally.
+    pub fn rebroadcast_txs(&self, txs: &[VeyTx]) {
+        if txs.is_empty() {
+            return;
         }
+        self.send_messages_to_known_peers(
+            txs.iter()
+                .map(|tx| WireMessage::TxFluff(Box::new(tx.clone()))),
+        );
     }
 
     /// Submits a locally originated transaction; always enters Dandelion++ Stem phase first.
@@ -608,24 +692,104 @@ impl P2pNode {
 
     /// Returns unique validated transactions received starting at cursor `offset`.
     pub fn received_txs_since(&self, offset: usize) -> Vec<VeyTx> {
+        self.received_txs_since_with_cursor(offset).0
+    }
+
+    /// Returns unique validated transactions from `offset`, the updated cursor, and whether
+    /// earlier ring-buffered items were evicted before `offset`.
+    pub fn received_txs_since_with_cursor(&self, offset: usize) -> (Vec<VeyTx>, usize, bool) {
         self.inner
             .lock()
-            .map(|g| {
-                let rel = offset.saturating_sub(g.received_tx_base);
-                g.received_txs.iter().skip(rel).cloned().collect()
-            })
-            .unwrap_or_default()
+            .map(|g| Self::slice_queue_with_cursor(&g.received_txs, g.received_tx_base, offset))
+            .unwrap_or_else(|_| (Vec::new(), offset, false))
     }
 
     /// Returns unique validated DAG headers received starting at cursor `offset`.
     pub fn received_headers_since(&self, offset: usize) -> Vec<DagHeader> {
+        self.received_headers_since_with_cursor(offset).0
+    }
+
+    /// Returns unique validated DAG headers from `offset`, the updated cursor, and whether
+    /// earlier ring-buffered headers were evicted before `offset`.
+    pub fn received_headers_since_with_cursor(
+        &self,
+        offset: usize,
+    ) -> (Vec<DagHeader>, usize, bool) {
         self.inner
             .lock()
             .map(|g| {
-                let rel = offset.saturating_sub(g.received_header_base);
-                g.received_headers.iter().skip(rel).cloned().collect()
+                Self::slice_queue_with_cursor(&g.received_headers, g.received_header_base, offset)
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|_| (Vec::new(), offset, false))
+    }
+
+    /// Pre-verifies and broadcasts a batch manifest `(batch_root, tx_digests)` to peers.
+    pub fn broadcast_manifest(
+        &self,
+        batch_root: [u8; 32],
+        tx_digests: Vec<[u8; 32]>,
+    ) -> Result<(), NetError> {
+        if tx_digests.is_empty() || tx_digests.len() > MAX_BATCH_TX_DIGESTS {
+            return Err(NetError::Serialization(format!(
+                "BatchManifest digest count {} out of range 1..={MAX_BATCH_TX_DIGESTS}",
+                tx_digests.len()
+            )));
+        }
+        if compute_batch_root(&tx_digests) != batch_root {
+            return Err(NetError::Serialization(String::from(
+                "BatchManifest batch_root mismatch",
+            )));
+        }
+        let seen_key = manifest_seen_key(batch_root);
+        let peers = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NetError::Io(String::from("node state poisoned")))?;
+            if !guard.gate.record_seen(seen_key) {
+                return Ok(());
+            }
+            guard.push_manifest(batch_root, tx_digests.clone());
+            guard.non_banned_peers()
+        };
+        let msg = WireMessage::BatchManifest {
+            batch_root,
+            tx_digests,
+        };
+        for peer in peers {
+            let _ = self.sender.send_wire(&peer, &msg);
+        }
+        Ok(())
+    }
+
+    /// Returns unique validated batch manifests from `offset`, the updated cursor, and whether
+    /// earlier ring-buffered manifests were evicted before `offset`.
+    pub fn received_manifests_since_with_cursor(
+        &self,
+        offset: usize,
+    ) -> (Vec<BatchManifestEntry>, usize, bool) {
+        self.inner
+            .lock()
+            .map(|g| {
+                Self::slice_queue_with_cursor(
+                    &g.received_manifests,
+                    g.received_manifest_base,
+                    offset,
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), offset, false))
+    }
+
+    fn slice_queue_with_cursor<T: Clone>(
+        queue: &VecDeque<T>,
+        base: usize,
+        offset: usize,
+    ) -> (Vec<T>, usize, bool) {
+        let next_cursor = base.saturating_add(queue.len());
+        let dropped_gap = offset < base;
+        let rel = offset.saturating_sub(base);
+        let items = queue.iter().skip(rel).cloned().collect();
+        (items, next_cursor, dropped_gap)
     }
 
     /// Returns the number of configured peer addresses.
@@ -654,7 +818,7 @@ impl P2pNode {
             .unwrap_or(false)
     }
 
-    /// Stops listener, QUIC transport (if any), and background threads cleanly.
+    /// Stops listener, QUIC transport (if any), and background threads.
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(q) = self.quic.take() {
@@ -836,6 +1000,39 @@ pub(crate) fn dispatch_inbound_wire_message(
             }
             if let Ok(mut guard) = inner.lock() {
                 guard.add_discovered_peers(addrs);
+            }
+        }
+        WireMessage::BatchManifest {
+            batch_root,
+            tx_digests,
+        } => {
+            if tx_digests.is_empty()
+                || tx_digests.len() > MAX_BATCH_TX_DIGESTS
+                || compute_batch_root(&tx_digests) != batch_root
+            {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return;
+            }
+            let seen_key = manifest_seen_key(batch_root);
+            let relay_peers = {
+                let Ok(mut guard) = inner.lock() else {
+                    return;
+                };
+                if !guard.gate.record_seen(seen_key) {
+                    None
+                } else {
+                    guard.push_manifest(batch_root, tx_digests.clone());
+                    Some(guard.non_banned_peers())
+                }
+            };
+            if let Some(peers) = relay_peers {
+                let out = WireMessage::BatchManifest {
+                    batch_root,
+                    tx_digests,
+                };
+                for peer in peers {
+                    let _ = sender.send_wire(&peer, &out);
+                }
             }
         }
         WireMessage::OnionRelay(pkt_box) => {

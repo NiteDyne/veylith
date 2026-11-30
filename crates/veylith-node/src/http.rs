@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_HEADERS: usize = 64;
 pub const MAX_CONCURRENT_CONNS: usize = 64;
-pub const MAX_CONNS_PER_IP: usize = 32;
+pub const MAX_CONNS_PER_IP: usize = 8;
 const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_TLS_PEM_BYTES: u64 = 1024 * 1024;
 pub(crate) const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -461,11 +461,12 @@ impl TlsServerConfig {
     }
 }
 
-/// Optional TLS and CDN/domain-fronting host allowlist configuration for HTTP servers.
+/// Optional TLS, CDN/domain-fronting host allowlist, and per-route body limit configuration.
 #[derive(Clone, Default)]
 pub struct HttpServerOptions {
     pub tls: Option<TlsServerConfig>,
     pub allowed_hosts: Vec<String>,
+    pub route_body_limit: Option<fn(&str) -> usize>,
 }
 
 /// Unified plain TCP or `rustls` TLS server socket stream.
@@ -1023,7 +1024,12 @@ where
                 }
             }
 
-            if head.content_length > max_body_bytes || head.initial_body.len() > max_body_bytes {
+            let (req_path, req_query) = head.target.split_once('?').unwrap_or((&head.target, ""));
+            let route_limit = opt_ref
+                .route_body_limit
+                .map(|f| f(req_path).min(max_body_bytes))
+                .unwrap_or(max_body_bytes);
+            if head.content_length > route_limit || head.initial_body.len() > route_limit {
                 let _ = json_err(
                     &mut stream,
                     "413 Payload Too Large",
@@ -1056,11 +1062,10 @@ where
                 }
             }
 
-            let (path, query) = head.target.split_once('?').unwrap_or((&head.target, ""));
             let req = HttpRequest {
                 method: head.method,
-                path: path.to_owned(),
-                query: query.to_owned(),
+                path: req_path.to_owned(),
+                query: req_query.to_owned(),
                 headers: head.headers,
                 body,
                 peer_addr,

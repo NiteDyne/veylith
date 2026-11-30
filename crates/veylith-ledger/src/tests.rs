@@ -2102,3 +2102,239 @@ fn transparent_exchange_unshield_transfer_and_reshield_enforce_nonces_sigs_and_c
         Err(LedgerError::CorruptSnapshot(_))
     ));
 }
+
+#[test]
+fn sliding_valid_roots_window_evicts_oldest_and_preserves_chronological_order() {
+    use veylith_crypto::TransparentKeypair;
+
+    let mut rng = DeterministicRng::from_seed(512_001);
+    let (mut ledger, _, bob, _, _, priv_tx) = build_valid_shield_and_spend(&mut rng);
+    ledger.apply_tx(&priv_tx).unwrap();
+
+    let fee = DEFAULT_MIN_BASE_FEE_MOTES;
+    let bob_indexed = &ledger.committed_outputs[1];
+    let (bob_spend_sk, shared_b) = bob.recover_output(&bob_indexed.output.stealth).unwrap();
+    let plain_b = decrypt_note_memo(
+        shared_b,
+        &bob_indexed.output.stealth,
+        &bob_indexed.output.memo,
+    )
+    .unwrap();
+
+    let bob_t = TransparentKeypair::derive_from_spend_key(&bob.spend_sk);
+    let unshield_amt = 600 * MOTES_PER_VYLT;
+    let change_amt = plain_b.value_motes - unshield_amt - fee;
+    let (chg_st, chg_sh) =
+        derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let chg_blind = random_scalar(&mut rng);
+    let (chg_cm, chg_rp) = RangeProof64::prove(&mut rng, change_amt, chg_blind);
+    let chg_out = ShieldedOutput::new(
+        chg_st,
+        chg_cm,
+        chg_rp,
+        encrypt_note_memo(chg_sh, &chg_st, change_amt, chg_blind, "window-chg"),
+    );
+    let anchor1 = ledger.accumulator.root();
+    let nf1 = derive_key_image_nullifier(bob_spend_sk, &bob_indexed.output.commitment_hash);
+    let mem1 = ledger.accumulator.prove(1).unwrap();
+    let t_out = TransparentOutput {
+        to_pubkey: bob_t.public_key(),
+        amount_motes: unshield_amt,
+        memo_tag: None,
+    };
+    let u_bind = compute_unshield_tx_binding(
+        anchor1,
+        &[(bob_indexed.output.commitment_hash, nf1)],
+        &[chg_out.commitment_hash],
+        &[t_out],
+        fee,
+    );
+    let (_, auth1) = prove_spend_auth(
+        &mut rng,
+        bob_spend_sk,
+        &bob_indexed.output.commitment_hash,
+        &u_bind,
+    );
+    let unshield_tx = VeyTx::Unshield {
+        anchor_root: anchor1,
+        inputs: vec![ShieldedSpend {
+            asset_id: bob_indexed.output.asset_id,
+            stealth: bob_indexed.output.stealth,
+            value_commit: bob_indexed.output.value_commit,
+            memo_digest: bob_indexed.output.memo.digest(),
+            nullifier: nf1,
+            membership_proof: mem1,
+            spend_auth: auth1,
+        }],
+        shielded_change: vec![chg_out],
+        transparent_outputs: vec![t_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, chg_blind - plain_b.blinding, &u_bind),
+    };
+    ledger.apply_tx(&unshield_tx).unwrap();
+
+    let mut history = ledger.valid_roots_ordered();
+    let evicted_anchor = history[3];
+    let mut surviving_note: Option<(usize, ShieldedOutput, Scalar, u64, [u8; 32])> = None;
+
+    for nonce in 0..515u64 {
+        let amt = 20_000u64;
+        let gross = amt + fee;
+        let (st, sh) = derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+        let blind = random_scalar(&mut rng);
+        let (cm, rp) = RangeProof64::prove(&mut rng, amt, blind);
+        let out = ShieldedOutput::new(
+            st,
+            cm,
+            rp,
+            encrypt_note_memo(sh, &st, amt, blind, "window-step"),
+        );
+        let cur_anchor = ledger.accumulator.root();
+        let bind = compute_shield_tx_binding(
+            cur_anchor,
+            &bob_t.public_key(),
+            nonce,
+            gross,
+            &[out.commitment_hash],
+            fee,
+        );
+        let (sr, ss) = bob_t.sign(&mut rng, SHIELD_TX_SIG_DOMAIN, &bind);
+        let shield_tx = VeyTx::Shield {
+            anchor_root: cur_anchor,
+            from_pubkey: bob_t.public_key(),
+            nonce,
+            transparent_in_motes: gross,
+            outputs: vec![out.clone()],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+            sig_r: sr,
+            sig_s: ss,
+        };
+        ledger.apply_tx(&shield_tx).unwrap();
+        let root_after = ledger.accumulator.root();
+        history.push(root_after);
+        if nonce == 20 {
+            let leaf_index = ledger.committed_outputs.len() - 1;
+            surviving_note = Some((leaf_index, out, blind, amt, root_after));
+        }
+    }
+
+    assert_eq!(ledger.valid_roots.len(), MAX_VALID_ROOTS);
+    assert_eq!(
+        ledger.valid_roots_ordered(),
+        history[history.len() - MAX_VALID_ROOTS..].to_vec()
+    );
+    assert!(!ledger.valid_roots.contains(&evicted_anchor));
+
+    // Spending against an evicted historical anchor must be rejected even if the note is unspent.
+    let (ev_st, ev_sh) = derive_stealth_output(&bob.address(), random_scalar(&mut rng), 0).unwrap();
+    let ev_blind = random_scalar(&mut rng);
+    let (ev_cm, ev_rp) = RangeProof64::prove(&mut rng, 10_000, ev_blind);
+    let ev_out = ShieldedOutput::new(
+        ev_st,
+        ev_cm,
+        ev_rp,
+        encrypt_note_memo(ev_sh, &ev_st, 10_000, ev_blind, "evicted"),
+    );
+    let ev_bind = compute_shield_tx_binding(
+        evicted_anchor,
+        &bob_t.public_key(),
+        515,
+        10_000 + fee,
+        &[ev_out.commitment_hash],
+        fee,
+    );
+    let (ev_sr, ev_ss) = bob_t.sign(&mut rng, SHIELD_TX_SIG_DOMAIN, &ev_bind);
+    let evicted_tx = VeyTx::Shield {
+        anchor_root: evicted_anchor,
+        from_pubkey: bob_t.public_key(),
+        nonce: 515,
+        transparent_in_motes: 10_000 + fee,
+        outputs: vec![ev_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, ev_blind, &ev_bind),
+        sig_r: ev_sr,
+        sig_s: ev_ss,
+    };
+    let evicted_vtx = VerifiedCryptoTx::verify(evicted_tx.clone()).unwrap();
+    assert_eq!(
+        ledger.check_verified_tx_admissible(&evicted_vtx),
+        Err(LedgerError::UnknownAnchorRoot)
+    );
+    assert_eq!(
+        ledger.apply_tx(&evicted_tx),
+        Err(LedgerError::UnknownAnchorRoot)
+    );
+
+    // A non-latest historical anchor inside the 512-root window remains admissible and spendable.
+    let (surv_idx, surv_out, surv_blind, surv_amt, surv_anchor) = surv_note_parts(surviving_note);
+    assert!(ledger.valid_roots.contains(&surv_anchor));
+    assert_ne!(surv_anchor, ledger.accumulator.root());
+    let (surv_sk, _) = bob.recover_output(&surv_out.stealth).unwrap();
+    let surv_nf = derive_key_image_nullifier(surv_sk, &surv_out.commitment_hash);
+    let mut temp_tree = MerkleAccumulator::default();
+    for item in &ledger.committed_outputs[..=surv_idx] {
+        temp_tree.append(item.output.commitment_hash);
+    }
+    assert_eq!(temp_tree.root(), surv_anchor);
+    let surv_mem = temp_tree.prove(surv_idx).unwrap();
+    let surv_out_amt = surv_amt - fee;
+    let surv_t_out = TransparentOutput {
+        to_pubkey: bob_t.public_key(),
+        amount_motes: surv_out_amt,
+        memo_tag: None,
+    };
+    let surv_bind = compute_unshield_tx_binding(
+        surv_anchor,
+        &[(surv_out.commitment_hash, surv_nf)],
+        &[],
+        &[surv_t_out],
+        fee,
+    );
+    let (_, surv_auth) = prove_spend_auth(&mut rng, surv_sk, &surv_out.commitment_hash, &surv_bind);
+    let surviving_tx = VeyTx::Unshield {
+        anchor_root: surv_anchor,
+        inputs: vec![ShieldedSpend {
+            asset_id: surv_out.asset_id,
+            stealth: surv_out.stealth,
+            value_commit: surv_out.value_commit,
+            memo_digest: surv_out.memo.digest(),
+            nullifier: surv_nf,
+            membership_proof: surv_mem,
+            spend_auth: surv_auth,
+        }],
+        shielded_change: vec![],
+        transparent_outputs: vec![surv_t_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, -surv_blind, &surv_bind),
+    };
+    let surviving_vtx = VerifiedCryptoTx::verify(surviving_tx).unwrap();
+    let nf_len_before = ledger.spent_nullifiers.len();
+    ledger
+        .check_verified_tx_admissible(&surviving_vtx)
+        .expect("read-only admissibility check must succeed");
+    assert_eq!(ledger.spent_nullifiers.len(), nf_len_before);
+    ledger
+        .apply_verified_tx(&surviving_vtx)
+        .expect("historical window root must remain spendable");
+    assert_eq!(
+        ledger.check_verified_tx_admissible(&surviving_vtx),
+        Err(LedgerError::DuplicateNullifier)
+    );
+
+    let restored = LedgerState::from_snapshot(ledger.to_snapshot()).unwrap();
+    assert_eq!(restored.valid_roots_ordered(), ledger.valid_roots_ordered());
+
+    let mut oversized = ledger.to_snapshot();
+    oversized.valid_roots.push([0xAA; 32]);
+    assert!(matches!(
+        LedgerState::from_snapshot(oversized),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+}
+
+fn surv_note_parts(
+    opt: Option<(usize, ShieldedOutput, Scalar, u64, [u8; 32])>,
+) -> (usize, ShieldedOutput, Scalar, u64, [u8; 32]) {
+    opt.expect("surviving note captured")
+}

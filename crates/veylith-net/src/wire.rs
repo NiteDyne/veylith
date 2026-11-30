@@ -8,7 +8,7 @@ use curve25519_dalek::{
 };
 use rand_core::{CryptoRngCore, OsRng};
 use serde::{Deserialize, Serialize};
-use veylith_consensus::DagHeader;
+use veylith_consensus::{compute_batch_root, DagHeader, MAX_BATCH_TX_DIGESTS};
 use veylith_crypto::is_valid_non_identity_point;
 use veylith_crypto::onion::OnionPacket;
 use veylith_ledger::codec::{BinReader, BinWriter};
@@ -37,6 +37,11 @@ pub enum WireMessage {
     PeerExchange(Vec<SocketAddr>),
     /// Constant-size 2-to-4-hop Sphinx onion ingress packet (`ONION_PACKET_BYTES` bytes).
     OnionRelay(Box<OnionPacket>),
+    /// Ordered transaction-digest manifest matching a `DagHeader::tx_batch_root`.
+    BatchManifest {
+        batch_root: [u8; 32],
+        tx_digests: Vec<[u8; 32]>,
+    },
 }
 
 /// Encodes a `WireMessage` into canonical compact binary framing (eliminating ASCII JSON tags).
@@ -101,6 +106,30 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, NetError> {
             out.push(4);
             out.extend_from_slice(&body);
             Ok(out)
+        }
+        WireMessage::BatchManifest {
+            batch_root,
+            tx_digests,
+        } => {
+            if tx_digests.is_empty() || tx_digests.len() > MAX_BATCH_TX_DIGESTS {
+                return Err(NetError::Serialization(format!(
+                    "BatchManifest digest count {} out of range 1..={MAX_BATCH_TX_DIGESTS}",
+                    tx_digests.len()
+                )));
+            }
+            if compute_batch_root(tx_digests) != *batch_root {
+                return Err(NetError::Serialization(String::from(
+                    "BatchManifest batch_root mismatch against tx_digests",
+                )));
+            }
+            let mut w = BinWriter::with_capacity(1 + 32 + 5 + tx_digests.len() * 32);
+            w.write_u8(5);
+            w.write_bytes32(batch_root);
+            w.write_u32(tx_digests.len() as u32);
+            for d in tx_digests {
+                w.write_bytes32(d);
+            }
+            Ok(w.into_vec())
         }
     }
 }
@@ -170,6 +199,38 @@ pub fn decode_wire_message(bytes: &[u8]) -> Result<WireMessage, NetError> {
         4 => OnionPacket::decode_bytes(body)
             .map(|pkt| WireMessage::OnionRelay(Box::new(pkt)))
             .map_err(|e| NetError::Serialization(e.to_string())),
+        5 => {
+            let mut r = BinReader::new(body);
+            let batch_root = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let count = r
+                .read_len(MAX_BATCH_TX_DIGESTS)
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            if count == 0 {
+                return Err(NetError::Serialization(String::from(
+                    "BatchManifest cannot contain zero tx_digests",
+                )));
+            }
+            let mut tx_digests = Vec::with_capacity(count);
+            for _ in 0..count {
+                tx_digests.push(
+                    r.read_bytes32()
+                        .map_err(|e| NetError::Serialization(e.to_string()))?,
+                );
+            }
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            if compute_batch_root(&tx_digests) != batch_root {
+                return Err(NetError::Serialization(String::from(
+                    "BatchManifest batch_root verification failed",
+                )));
+            }
+            Ok(WireMessage::BatchManifest {
+                batch_root,
+                tx_digests,
+            })
+        }
         _ => Err(NetError::Serialization(format!(
             "unknown binary WireMessage tag {tag}"
         ))),

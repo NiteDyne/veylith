@@ -117,7 +117,7 @@ fn build_stealth_note_output(
     ))
 }
 
-fn build_canonical_two_outputs(
+pub(crate) fn build_canonical_two_outputs(
     rng: &mut impl CryptoRngCore,
     sender: &StealthKeypair,
     recipient: &StealthAddress,
@@ -125,26 +125,50 @@ fn build_canonical_two_outputs(
     change_motes: u64,
     memo_text: &str,
 ) -> Result<(Vec<ShieldedOutput>, Scalar), String> {
-    let (recv_out, recv_blind) = build_stealth_note_output(
-        rng,
-        recipient,
-        amount_motes,
-        memo_text,
-        0,
-        "invalid recipient stealth address",
-    )?;
-    // Always emit a canonical 2-output transaction (change or 0-mote dummy padding)
-    // to eliminate 1-out vs 2-out exact-spend arity fingerprinting.
+    // Randomly permute output slot ordering (0 vs 1) while keeping `stealth.output_index`
+    // equal to the final slot so recipient and change/dummy positions stay indistinguishable.
+    let sender_addr = sender.address();
     let chg_label = if change_motes > 0 { "change" } else { "dummy" };
-    let (chg_out, chg_blind) = build_stealth_note_output(
-        rng,
-        &sender.address(),
-        change_motes,
-        chg_label,
-        1,
-        "failed deriving change stealth address",
-    )?;
-    Ok((vec![recv_out, chg_out], recv_blind + chg_blind))
+    let change_first = (rng.next_u32() & 1) == 1;
+    let specs = if change_first {
+        [
+            (
+                &sender_addr,
+                change_motes,
+                chg_label,
+                "failed deriving change stealth address",
+            ),
+            (
+                recipient,
+                amount_motes,
+                memo_text,
+                "invalid recipient stealth address",
+            ),
+        ]
+    } else {
+        [
+            (
+                recipient,
+                amount_motes,
+                memo_text,
+                "invalid recipient stealth address",
+            ),
+            (
+                &sender_addr,
+                change_motes,
+                chg_label,
+                "failed deriving change stealth address",
+            ),
+        ]
+    };
+    let mut outputs = Vec::with_capacity(2);
+    let mut blind_sum = Scalar::ZERO;
+    for (idx, (addr, motes, label, err_msg)) in specs.into_iter().enumerate() {
+        let (out, blind) = build_stealth_note_output(rng, addr, motes, label, idx as u32, err_msg)?;
+        blind_sum += blind;
+        outputs.push(out);
+    }
+    Ok((outputs, blind_sum))
 }
 
 fn prepare_merkle_spends(
@@ -198,13 +222,37 @@ fn finalize_merkle_spends(
     Ok(inputs)
 }
 
-fn pick_ring_members(
+/// Samples a decoy leaf index with pure-integer cubic skew toward recent outputs (80%)
+/// blended with full-history uniform sampling (20%), avoiding floating-point arithmetic.
+pub(crate) fn sample_recency_weighted_index(
+    rng: &mut impl CryptoRngCore,
+    total_outputs: usize,
+) -> usize {
+    if total_outputs <= 1 {
+        return 0;
+    }
+    if sample_uniform_index(rng, 5) != 0 {
+        let a = sample_uniform_index(rng, total_outputs);
+        let b = sample_uniform_index(rng, total_outputs);
+        let c = sample_uniform_index(rng, total_outputs);
+        let newest_offset = a.min(b).min(c);
+        return (total_outputs - 1) - newest_offset;
+    }
+    sample_uniform_index(rng, total_outputs)
+}
+
+pub(crate) fn pick_ring_members(
     rng: &mut impl CryptoRngCore,
     notes: &NotesResponse,
     own_leaf_index: usize,
     ring_size: usize,
 ) -> Result<(Vec<u64>, Vec<RingMember>, usize), String> {
     let total_outputs = notes.outputs.len();
+    if ring_size == 0 || total_outputs < ring_size || own_leaf_index >= total_outputs {
+        return Err(format!(
+            "invalid ring selection parameters (own_leaf={own_leaf_index}, ring_size={ring_size}, outputs={total_outputs})"
+        ));
+    }
     let mut picked = HashSet::with_capacity(ring_size);
     picked.insert(own_leaf_index);
     if ring_size == total_outputs {
@@ -213,7 +261,7 @@ fn pick_ring_members(
         }
     } else {
         while picked.len() < ring_size {
-            picked.insert(sample_uniform_index(rng, total_outputs));
+            picked.insert(sample_recency_weighted_index(rng, total_outputs));
         }
     }
     let mut ring_indices: Vec<u64> = picked.into_iter().map(|i| i as u64).collect();
@@ -221,16 +269,25 @@ fn pick_ring_members(
     let secret_index = ring_indices
         .binary_search(&(own_leaf_index as u64))
         .map_err(|_| String::from("selected leaf index absent from sorted ring"))?;
-    let ring = ring_indices
-        .iter()
-        .map(|&idx| {
-            let item = &notes.outputs[idx as usize].output;
-            RingMember {
-                output_pubkey: item.stealth.output_pubkey,
-                value_commit: item.value_commit,
-            }
-        })
-        .collect();
+    let mut ring = Vec::with_capacity(ring_indices.len());
+    for &idx in &ring_indices {
+        let idx_usize = usize::try_from(idx)
+            .map_err(|_| String::from("ring index exceeds platform pointer size"))?;
+        let item = notes
+            .outputs
+            .get(idx_usize)
+            .ok_or_else(|| format!("missing ring output at index {idx_usize}"))?;
+        if item.leaf_index != idx_usize {
+            return Err(format!(
+                "non-contiguous ring output leaf_index {} (expected {idx_usize})",
+                item.leaf_index
+            ));
+        }
+        ring.push(RingMember {
+            output_pubkey: item.output.stealth.output_pubkey,
+            value_commit: item.output.value_commit,
+        });
+    }
     Ok((ring_indices, ring, secret_index))
 }
 
@@ -271,25 +328,21 @@ fn prepare_ring_inputs(
     Ok((prepared, pseudo_blind_sum))
 }
 
-/// Builds a hidden-leaf-index `VeyTx::RingShielded` transfer using logarithmic 1-of-`2^m` Triptych
-/// ring proofs (`target_ring_size` clamped to `[2, 64]` power-of-two available on-chain).
 #[allow(clippy::too_many_arguments)]
-pub fn build_ring_shielded_send_tx(
+fn build_ring_shielded_send_tx_with_notes(
     rng: &mut impl CryptoRngCore,
-    client: &RpcClient,
+    notes: &NotesResponse,
     sender: &StealthKeypair,
     recipient: &StealthAddress,
     amount_motes: u64,
+    needed: u64,
     fee_motes: u64,
     memo_text: &str,
     target_ring_size: usize,
 ) -> Result<VeyTx, String> {
-    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
-
-    let notes = client.fetch_notes()?;
     let anchor_root = decode_hex32(&notes.anchor_root)
         .ok_or_else(|| String::from("node returned invalid anchor_root hex"))?;
-    let _local_acc = build_local_accumulator(&notes)?;
+    let _local_acc = build_local_accumulator(notes)?;
     if notes.outputs.len() < MIN_RING_SIZE {
         return Err(format!(
             "need at least {MIN_RING_SIZE} committed notes on-chain for ring anonymity set (found {})",
@@ -301,7 +354,7 @@ pub fn build_ring_shielded_send_tx(
     let max_avail = notes.outputs.len().min(capped_target);
     let ring_size = 1usize << max_avail.ilog2();
 
-    let (selected, total_in) = select_unspent_vylt_notes(sender, &notes, needed, "balance")?;
+    let (selected, total_in) = select_unspent_vylt_notes(sender, notes, needed, "balance")?;
     let change_motes = total_in - needed;
     let (outputs, out_blind_sum) = build_canonical_two_outputs(
         rng,
@@ -313,7 +366,7 @@ pub fn build_ring_shielded_send_tx(
     )?;
 
     let (prepared, pseudo_blind_sum) =
-        prepare_ring_inputs(rng, sender, &notes, selected, ring_size)?;
+        prepare_ring_inputs(rng, sender, notes, selected, ring_size)?;
 
     let binding_refs: Vec<(&[u64], [u8; 32], ValueCommitment)> = prepared
         .iter()
@@ -353,6 +406,34 @@ pub fn build_ring_shielded_send_tx(
         fee_motes,
         excess_proof,
     })
+}
+
+/// Builds a hidden-leaf-index `VeyTx::RingShielded` transfer using logarithmic 1-of-`2^m` Triptych
+/// ring proofs (`target_ring_size` clamped to `[2, 64]` power-of-two available on-chain).
+#[allow(clippy::too_many_arguments)]
+pub fn build_ring_shielded_send_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &StealthKeypair,
+    recipient: &StealthAddress,
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_text: &str,
+    target_ring_size: usize,
+) -> Result<VeyTx, String> {
+    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    let notes = client.fetch_notes()?;
+    build_ring_shielded_send_tx_with_notes(
+        rng,
+        &notes,
+        sender,
+        recipient,
+        amount_motes,
+        needed,
+        fee_motes,
+        memo_text,
+        target_ring_size,
+    )
 }
 
 /// Builds a `VeyTx::Mixed` shielding `amount_motes` from `OpsGasFloat` to `recipient`.
@@ -395,23 +476,22 @@ pub fn build_shield_tx(
     })
 }
 
-/// Builds a real `VeyTx::Shielded` spending `sender`'s scanned notes to `recipient` with change.
-pub fn build_shielded_send_tx(
+#[allow(clippy::too_many_arguments)]
+fn build_shielded_send_tx_with_notes(
     rng: &mut impl CryptoRngCore,
-    client: &RpcClient,
+    notes: &NotesResponse,
     sender: &StealthKeypair,
     recipient: &StealthAddress,
     amount_motes: u64,
+    needed: u64,
     fee_motes: u64,
     memo_text: &str,
 ) -> Result<VeyTx, String> {
-    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
-    let notes = client.fetch_notes()?;
     let anchor_root = decode_hex32(&notes.anchor_root)
         .ok_or_else(|| String::from("node returned invalid anchor_root hex"))?;
-    let local_acc = build_local_accumulator(&notes)?;
+    let local_acc = build_local_accumulator(notes)?;
 
-    let (selected, total_in) = select_unspent_vylt_notes(sender, &notes, needed, "balance")?;
+    let (selected, total_in) = select_unspent_vylt_notes(sender, notes, needed, "balance")?;
     let change_motes = total_in - needed;
     let (outputs, out_blind_sum) = build_canonical_two_outputs(
         rng,
@@ -446,6 +526,69 @@ pub fn build_shielded_send_tx(
     })
 }
 
+/// Builds a real `VeyTx::Shielded` spending `sender`'s scanned notes to `recipient` with change.
+pub fn build_shielded_send_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &StealthKeypair,
+    recipient: &StealthAddress,
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_text: &str,
+) -> Result<VeyTx, String> {
+    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    let notes = client.fetch_notes()?;
+    build_shielded_send_tx_with_notes(
+        rng,
+        &notes,
+        sender,
+        recipient,
+        amount_motes,
+        needed,
+        fee_motes,
+        memo_text,
+    )
+}
+
+/// Builds a private transfer preferring hidden-index `VeyTx::RingShielded` whenever the chain has
+/// at least `MIN_RING_SIZE` notes, falling back to `VeyTx::Shielded` on fresh chains.
+pub fn build_preferred_private_send_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &StealthKeypair,
+    recipient: &StealthAddress,
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_text: &str,
+) -> Result<VeyTx, String> {
+    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    let notes = client.fetch_notes()?;
+    if notes.outputs.len() >= MIN_RING_SIZE {
+        build_ring_shielded_send_tx_with_notes(
+            rng,
+            &notes,
+            sender,
+            recipient,
+            amount_motes,
+            needed,
+            fee_motes,
+            memo_text,
+            MAX_RING_SIZE,
+        )
+    } else {
+        build_shielded_send_tx_with_notes(
+            rng,
+            &notes,
+            sender,
+            recipient,
+            amount_motes,
+            needed,
+            fee_motes,
+            memo_text,
+        )
+    }
+}
+
 /// Builds a `VeyTx::Unshield` spending shielded notes owned by `sender` into a public `vylt_t...`
 /// destination (`to_pubkey`) with optional exchange `memo_tag` and shielded change back to `sender`.
 pub fn build_unshield_tx(
@@ -466,20 +609,18 @@ pub fn build_unshield_tx(
     let (selected, total_in) =
         select_unspent_vylt_notes(sender, &notes, needed, "private balance")?;
     let change_motes = total_in - needed;
-    let mut shielded_change = Vec::new();
-    let mut out_blind_sum = Scalar::ZERO;
-    if change_motes > 0 {
-        let (chg_out, chg_blind) = build_stealth_note_output(
-            rng,
-            &sender.address(),
-            change_motes,
-            "change",
-            0,
-            "failed deriving change stealth address",
-        )?;
-        out_blind_sum += chg_blind;
-        shielded_change.push(chg_out);
-    }
+    // Always emit a canonical 1-output shielded change note (real change or 0-mote dummy)
+    // to eliminate exact-unshield vs split-unshield output-arity fingerprinting.
+    let chg_label = if change_motes > 0 { "change" } else { "dummy" };
+    let (chg_out, out_blind_sum) = build_stealth_note_output(
+        rng,
+        &sender.address(),
+        change_motes,
+        chg_label,
+        0,
+        "failed deriving change stealth address",
+    )?;
+    let shielded_change = vec![chg_out];
 
     let transparent_outputs = vec![TransparentOutput {
         to_pubkey,
