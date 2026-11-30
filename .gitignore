@@ -25,3 +25,6 @@ data/
 .env*
 *.log
 *.zip
+
+# Local workspace agent instructions
+AGENTS.md

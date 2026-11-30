@@ -1,0 +1,123 @@
+# Veylith Roadmap
+
+> **Current Release:** `v0.1.0-alpha` (Experimental / Unaudited Prototype)  
+> **Scope Boundary:** No third-party cryptography or security audits have been performed yet, and hosted testnet tokens have zero monetary value. See [README.md](README.md) for local build/test instructions.
+
+---
+
+## Baseline Completed in `v0.1.0-alpha`
+
+- **12-Crate Rust Workspace & CI:** `unsafe_code = "forbid"` and `clippy::all = "warn"` enforced workspace-wide in `Cargo.toml`, uniform `rustfmt`, `135` unit tests passing, plus Linux (`ubuntu-latest`) & Windows (`windows-latest`) GitHub Actions CI (`ci.yml`) and cross-platform tagged release packaging (`release.yml`).
+- **Dual-Lane Confidential & Exchange-Ready Ledger (`veylith-crypto`, `veylith-ledger`):**
+  - Ristretto255 DKSAP-v2 stealth addresses, Pedersen `ValueCommitment`s, 64-bit `RangeProof64` Bulletproofs, 1-of-64 `triptych` ring proofs (`VeyTx::RingShielded`), unified `U` nullifier key images preventing cross-mode double-spending, ECVRF beacons, and 2..4-hop Sphinx onions.
+  - Exchange-compatible transparent account lane (`TransparentKeypair`, alpha hex `vylt_t...` addresses, `derive_child` HD sub-addresses, `VeyTx::{Transparent, Unshield, Shield}`, `memo_tag: Option<u64>`, `GET /api/account`, `GET /api/tx?digest=...`).
+  - Explicit `shielded_pool_motes` turnstile (`LedgerError::ShieldedPoolUnderflow`) capping net unshielded withdrawals to the shielded pool's tracked balance, plus `MixedPassthroughForbidden`.
+  - Finalized monetary rules: `100,000,000 VYLT` genesis (`55%` Fair-Launch + POL, `30%` 365-day `RestitutionVault` with `10%` liquid / `90%` `720`-day linear stakeable vesting and Day-365 burn, `8%` cliff-locked core dev, `4%` ecosystem/infra, `2.5%` audit vault, `0.5%` transparent `OpsGasFloat`), decaying validator emission (`4M -> 3M -> 2.25M -> 1.5M -> 1M VYLT/yr` tail gated at `>= 80%` round participation), EIP-1559 dynamic base-fee floor (`10,000` motes) + validator tips, and `90%` burn / `10%` whistleblower slash split.
+- **Consensus, Storage & Censorship-Resistant Networking (`veylith-consensus`, `veylith-storage`, `veylith-net`, `veylith-node`):**
+  - `VeyDag` 3-round causal DAG-BFT with `VeilStake` 2-of-2 blind equivocation trapdoor extraction (`RoundTrapdoorSig` + `epoch_slope_root`) and Quint specifications (`specs/veydag.qnt`, `specs/veil_stake.qnt`).
+  - Embedded ACID `RedbLedgerStore` (`redb 5.0.0`, MAC-authenticated headers/accounts) and atomic checkpoint/WAL `FileLedgerStore`.
+  - Dandelion++ stem/fluff relay, TCP/QUIC/`ObfsBridge` transports, Schnorr-signed `BridgeDirectory`, `rustls` HTTPS/WSS RPC with CDN fronting, RFC 1928 SOCKS5/Tor client dialing, and per-IP rate limiting.
+- **Standalone Prover, Clients & Forensics (`veylith-prover`, `veylith-wallet`, `veylith-desktop`, `veylith-explorer`, `veylith-sim`, `tools/bsc-forensics`):**
+  - `Plonky3 0.9.0-rc.2` Goldilocks FRI-STARK circuits (`116`-bit baseline in `v0.1.0-alpha`): `VeyBatchAir` (59-bit batch conservation) and `fcmp::VeyFcmpAir` (in-circuit depth-32 Poseidon2-12 full-chain membership over $2^{32}$ note slots).
+  - Encrypted 8 MiB Balloon-BLAKE3 keystores, local Merkle verification, dual-lane CLI + native `egui` desktop app, read-only archival explorer, adversarial simulator (`veylith-sim`), and deterministic BSC log indexer (`bsc-forensics`).
+
+---
+
+## Exchange Compliance Invariant (Fixed Design Contract)
+
+Every privacy, consensus, and post-quantum upgrade on this roadmap **must preserve** the exchange integration surface established in `v0.1.0-alpha`:
+
+1. **Public Account Addresses & Sub-Addresses:** Canonical public keys derived deterministically or via `derive_child` HD paths for per-user CEX deposit attribution. In **Milestone 1**—strictly *before* Milestone 3 exchange staging sign-off—the unchecksummed alpha hex encoding (`vylt_t<64hex>`) upgrades to checksummed **`VYLTP...`** (Crockford Base32 + BLAKE3-40), with temporary `vylt_t` parse compatibility during Milestone 1–2 development transitions.
+2. **Transparent Accounting & Replay Protection:** Plaintext `TransparentAccount { balance_motes, nonce }` and `TransparentOutput { to_pubkey, amount_motes, memo_tag }`.
+3. **Cross-Lane & Exchange RPC Endpoints:** `VeyTx::Transparent`, `VeyTx::Unshield`, and `VeyTx::Shield`, plus `GET /api/account?address=...`, `GET /api/tx?digest=...`, and `POST /api/verify_disclosure` (`PaymentDisclosureProof`).
+4. **Supply Turnstile Circuit-Breaker:** Strict conservation across `transparent_pool_motes`, `transparent_accounts`, and `shielded_pool_motes` (`ShieldedPoolUnderflow` enforcement).
+
+Upgrading shielded *inputs* (hiding spent note leaf indices on `Unshield` and moving post-mainnet to unified Poseidon2 STARKs) leaves public exit addresses, amounts, `memo_tag` routing, and turnstile caps untouched—improving user privacy without disrupting exchange deposits, withdrawals, or auditability at public endpoints.
+
+---
+
+## Gate 0 — Pre-Testnet Architectural & Stability Repair (Mandatory Before Public Testnet)
+
+No public multi-operator testnet or new L1 feature track ships until these core correctness, restart-safety, and scaling blockers are resolved:
+
+1. **Decouple Consensus Ordering from Execution (`veylith-node`, `veylith-consensus`):**
+   - Remove eager `LedgerState::apply_verified_tx` execution upon HTTP or P2P arrival (`submit_verified_tx_deferred`, `submit_verified_batch_deferred`, `apply_external_verified_batch`).
+   - Enforce a single deterministic state-machine replication pipeline across all replicas: `Mempool -> DagHeader (available batch payload) -> try_commit_anchors -> VeyDag::ordered_causal_history -> Deterministic LedgerState Transition`.
+2. **Crash-Safe Validator Restart & Persistent Exchange History (`veylith-node`, `veylith-storage`):**
+   - Remove the unilateral `rollover_epoch()` call during persisted node restart (`assemble_and_warmup`), so restarting nodes stay synchronized on the network epoch.
+   - Persist a crash-safe `(epoch, round, signed_header_digest)` anti-equivocation WAL in `RedbLedgerStore` to eliminate restart self-slashing, alongside persistent `tx_by_digest` and `transparent_history` indexes so restarts never wipe `GET /api/tx` or `GET /api/account` exchange history.
+3. **Bounded State, Paginated Sync & Epoch Settlement (`veylith-ledger`, `veylith-node`, `veylith-wallet`):**
+   - Replace unpaginated `GET /api/notes` snapshots (`notes_snapshot` double-serialization + per-poll `demo_wallets` decryption under `24 MiB` `MAX_HTTP_BODY_BYTES`) with cursor-based delta sync (`GET /api/notes?from_leaf=...&limit=...`) and incremental client `MerkleAccumulator` updates instead of rebuilding from leaf `0`.
+   - Bound `LedgerState.valid_roots` to a sliding finality window, drop the full historical `valid_roots` array from `GET /api/state`, tune `EPOCH_ROUNDS` (currently `64`) for live networks, and wire `LedgerState::settle_epoch_rewards` into epoch rollover so active validators settle emissions and tips cleanly.
+4. **P2P Cursor Safety, QUIC Peer Authentication & RPC DoS Isolation (`veylith-net`, `veylith-node`):**
+   - Return `(items, next_cursor, dropped_gap)` from bounded `veylith-net` queues (`received_txs_since` / `received_headers_since`) so `spawn_p2p_sync_loop` detects ring-buffer evictions (`MAX_TRACKED_TXS` / `MAX_TRACKED_HEADERS`) and triggers state sync rather than desynchronizing.
+   - Authenticate persistent peer identities on `P2pTransport::Quic` (replacing accept-any self-signed `"localhost"` certs with `with_no_client_auth()`) so active MITM attackers cannot intercept Dandelion++ stem relays.
+   - Lower `MAX_CONNS_PER_IP` (currently `32` vs `MAX_CONCURRENT_CONNS = 64`), enforce per-route HTTP body limits, and replace coarse `Arc<Mutex<NodeEngine>>` contention on read endpoints with snapshot / `RwLock` separation.
+5. **Deprecate `VeyTx::Mixed` from Public RPC & Faucet:**
+   - Retire `VeyTx::Mixed` from live RPC/gossip (`allow_external_gossip_tx` special-casing) and execute testnet faucet grants as standard signed `VeyTx::Shield` transactions from a dedicated transparent faucet keypair.
+
+---
+
+## Milestone 1 — Shielded Privacy Closeout & Native Address Cutover (`VYLTP` / `VYLTZ`)
+
+1. **Hidden-Index `VeyTx::Unshield` & Finite `v1` ECC Freeze:**
+   - Upgrade `VeyTx::Unshield` inputs (`veylith-ledger`, `veylith-wallet`) from leaf-revealing `ShieldedSpend` to hidden-index `RingSpend` using the existing `1`-of-`64` Triptych implementation (`triptych.rs`) and unified `U` nullifiers, leaving `TransparentOutput` and `shielded_pool_motes` identical for exchanges.
+   - Switch default private transfers in `veylith-wallet` and `veylith-desktop` to `VeyTx::RingShielded` whenever `outputs.len() >= MIN_RING_SIZE`, and **freeze all further Ristretto/ECC feature engineering** (no Ristretto FCMP).
+2. **Wallet Metadata & Decoy Privacy Fixes (`veylith-wallet`, `veylith-desktop`):**
+   - Randomly permute output order in `build_canonical_two_outputs` (eliminate deterministic index-`0` recipient / index-`1` change leakage).
+   - Replace uniform `pick_ring_members` sampling (`sample_uniform_index`) with a recency-weighted Gamma/log-normal spend-age distribution matching empirical spend patterns.
+   - Enforce canonical padded change arity in `build_unshield_tx` (eliminating `0` vs `1` output arity leakage) alongside turnstile amount/timing hygiene warnings.
+3. **Non-Bech32m Native Address & Retail POS QR Standard:**
+   - Adopt an unmistakable Veylith encoding with **zero Bech32m heritage**: **UPPERCASE Crockford Base32** (case-insensitive input parser normalizing `O->0` and `I/L->1`, excluding `U`, zero mid-address hyphens so double-click copy-paste stays unbroken, 100% compatible with ISO/IEC 18004 **QR Alphanumeric mode**) paired with a **40-bit domain-separated `BLAKE3` checksum (`5` bytes, `1 in 2^40` undetected random typo rate)**:
+     - **Public / Exchange Address:** `32B` pubkey + `1B` suite/version + `5B` BLAKE3-40 (`38B` -> `61` chars) prefixed **`VYLTP...`** on mainnet (`66` chars total) and **`VYTTP...`** on testnet.
+     - **Shielded `v1` Address:** `64B` DKSAP-v2 + `1B` suite/version + `5B` BLAKE3-40 (`70B` -> `112` chars) prefixed **`VYLTZ...`** on mainnet (`117` chars total) and **`VYTZ...`** on testnet (retaining transitional `vylt_t` parse tolerance only through Milestone 2).
+   - Define compact **QR-Alphanumeric POS payment URIs**: `VYLT:<ADDR>/<AMOUNT>/M<TAG>` (strictly within `0–9 A–Z $ % * + - . / :` with zero lowercase, `?`, or `=` characters so countertop and thermal-receipt QR matrices stay minimal).
+4. **Expanded Adversarial Simulation (`veylith-sim`):**
+   - Add adversarial tests for out-of-order DAG batch convergence, validator restart anti-equivocation, decoy age-distribution resistance, hidden-index `Unshield`, canonical change padding, and turnstile pool exhaustion boundaries.
+
+---
+
+## Milestone 2 — Permissionless `VeilStake`, `PQ-0` & Incentivized Public Testnet Soak
+
+1. **Dynamic `VeilStake` Consensus & Authenticated State Sync (`veylith-consensus`, `veylith-node`):**
+   - Replace static startup committees (`VALIDATOR_STAKE_VYLT = 50_000`) with permissionless on-chain validator registration/unbonding, ECVRF stake-weighted sortition, lower minimum operator self-bond + capped slashable delegation pools, automated `VeyTx::Slash` relay, checkpoint/snapshot state sync for late joiners, and persistent peer/DNS discovery.
+   - Wire `VeyBatchAir` wave certification directly into live DAG commit certification.
+2. **Performance-Bonded Validator Onboarding (Zero PoW Minting):**
+   - Reject PoW coin issuance (`0 VYLT` minted via hashing; cheap stateless Hashcash/Argon2 used strictly for anti-DDoS/faucet spam throttling if needed).
+   - Fund verified Milestone 2 testnet operators exclusively from the existing **`4%` (`4,000,000 VYLT`) `ecosystem_infra_motes`** genesis tranche as **non-transferable, slashable validator self-bonds** vesting strictly across sustained live validation (`>= 80%` epoch liveness); only earned PoS block rewards (`4M -> 1M/yr`) become liquid.
+3. **`PQ-0` Cryptographic Agility & Pre-Mainnet Quantum Guardrails (`veylith-crypto`, `veylith-prover`, `veylith-ledger`):**
+   - Enforce explicit cryptographic suite/version bytes across addresses, `VeyTx`, and `DagHeader` so consensus supports live algorithm transitions.
+   - Upgrade `veylith-prover` FRI parameterization from `116`-bit baseline to **`128`-bit post-quantum soundness** (`FRI_NUM_QUERIES` / `FRI_QUERY_POW_BITS`).
+   - Add opt-in hybrid **`X25519 + ML-KEM-768`** stealth key encapsulation to defeat harvest-now/decrypt-later passive surveillance prior to full `v2` STARK migration.
+   - Implement a protocol **Pool Freeze & PQ Seed-Preimage Recovery Switch** guarded by `shielded_pool_motes` in case ECDLP weakens faster than expected.
+4. **Long-Lived Multi-Operator Public Testnet Soak:**
+   - Operate geographically distributed Linux and Windows validator/bridge/explorer operators measuring restart determinism, `redb` growth, DAG finality latency under packet loss, QUIC stem privacy, and CEX custody/withdrawal automation.
+
+---
+
+## Milestone 3 — Mandatory External Pre-Mainnet Gates
+
+Mainnet Genesis and live claim activation remain strictly blocked until all three external gates complete:
+
+1. **Independent Third-Party Security Audits:**
+   - External cryptographic, consensus, P2P transport, and wallet audits covering `veylith-crypto`, `veylith-prover`, `veylith-ledger`, `veylith-consensus`, `veylith-net`, `veylith-node`, and `veylith-wallet`, with zero unresolved Critical or High findings.
+2. **Offline `tools/bsc-forensics` Archive Audit & 7-Day Challenge Window:**
+   - Keep `tools/bsc-forensics` strictly quarantined as a pre-genesis artifact generator with zero runtime consensus coupling. Lock community-ratified legacy contracts, abandonment cutoff block, and exclusions across at least two independent archive node operators producing identical Genesis Merkle roots and CSV digests, followed by a 7-day public challenge window.
+3. **Exchange Custody Staging Sign-Off:**
+   - End-to-end CEX staging verification of **`VYLTP...`** HD `derive_child` sweeping, `memo_tag` attribution, `GET /api/account`, `GET /api/tx?digest=...`, and optional `POST /api/verify_disclosure` proofs.
+
+---
+
+## Milestone 4 — Post-Mainnet `VeyNote v2` (Unified PQ STARK Pool) & Verifiable Retail Aliases
+
+1. **`PQ-1` / `VeyNote v2` — Unified Poseidon2 STARK Shielded Pool:**
+   - Supersede `v1` Ristretto Pedersen commitments, `RangeProof64` Bulletproofs, and Triptych `RingSpend` with a unified **Goldilocks Poseidon2-12 FRI-STARK note pool** (evolving `fcmp::VeyFcmpAir` + `VeyBatchAir` at `128`-bit PQ soundness).
+   - Introduce **post-finality witness pruning** and **wave/block-level STARK folding/aggregation** so archival validators retain note commitments, nullifiers, and encrypted memos without storing `~400 KB` proofs per transaction, paired with uniformly padded multi-chunk onion streams (removing the `32,764`-byte `MAX_ONION_PAYLOAD_LEN` ceiling) or compacted Dandelion++ stem dissemination.
+2. **Post-Quantum Consensus & Public-Lane Sunset:**
+   - Deprecate Ristretto-based 2-of-2 blind trapdoors (`trapdoor.rs`) in favor of post-quantum header signatures (`ML-DSA` / epoch hash-based signatures) using direct BFT double-sign fraud proofs `(digest_a, sig_a, digest_b, sig_b)` against bonded stake, plus `ML-DSA` public-account address migration (`VYLTP...` suite bump).
+3. **On-Chain Verifiable Aliases & Compact PQ POS Invoices:**
+   - Add protocol-native short alias registration (`VeyTx::RegisterAlias` gated by anti-squatting burn/rent fees) mapping handles to verified public-key/KEM hash commitments.
+   - Add compact QR-Alphanumeric POS invoice tokens (**`VYLTI...`**, ~`55` chars embedding invoice ID/amount/relay hint + BLAKE3 commitment to full `VYLTZ` + `ML-KEM-768` bundle), allowing wallets to fetch full PQ payment bundles over P2P/onion and verify them locally against the QR commitment without trusting relays or DNS.
+4. **Explicit Scope Cuts (Removed / Deferred):**
+   - **`VeyVM` (client zkVM actors & public WASM) is dropped from the active roadmap** to keep L1 security, consensus correctness, and STARK audit scope tight and shippable.
+   - **Cross-chain MASP bridges remain deferred indefinitely** until `VeyNote v2` and post-mainnet L1 stability are proven in production.

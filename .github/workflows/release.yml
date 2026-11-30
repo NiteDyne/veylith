@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional tag label for manual artifact build
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Run release smoke checks
+        run: |
+          ./target/release/veylith-sim --scenario all
+          ./target/release/veylith-sim --scenario stark
+          ./target/release/veylith-sim --scenario fcmp
+          ./target/release/bsc-forensics --demo
+
+      - name: Package Linux archive
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist/stage
+          for bin in veylith-node veylith-explorer veylith-desktop veylith-wallet veylith-sim bsc-forensics; do
+            cp "target/release/$bin" "dist/stage/$bin"
+            chmod +x "dist/stage/$bin"
+          done
+          cp scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh dist/stage/
+          chmod +x dist/stage/start-alpha-testnet.sh dist/stage/stop-alpha-testnet.sh
+          cat <<'EOF' > dist/stage/QUICKSTART.txt
+          Veylith Alpha Testnet (Linux x86_64 Prebuilt Bundle)
+          ====================================================
+
+          NOTICE: Experimental / Unaudited Prototype
+          Building from source (`cargo build --workspace --release`) is strongly recommended.
+          Inspect the repository source code before running any prebuilt binary.
+          Testnet VYLT has zero monetary value; never reuse real passwords or keys.
+
+          Included Files
+          --------------
+          - veylith-node          : Validator node (VeyDAG + VeilStake + HTTP/WS/P2P)
+          - veylith-explorer      : Local read-only block explorer (http://127.0.0.1:8080)
+          - veylith-desktop       : Native desktop GUI wallet (Dual-lane Private + Public/Exchange)
+          - veylith-wallet        : CLI wallet and transaction builder
+          - veylith-sim           : Deterministic protocol and proof simulator
+          - bsc-forensics         : Read-only BSC snapshot forensics and proof builder
+          - start-alpha-testnet.sh / stop-alpha-testnet.sh : Launch & stop local 2-node testnet
+
+          Quickstart
+          ----------
+          1. Verify SHA-256 of this archive against its .sha256 file.
+          2. Run ./start-alpha-testnet.sh to launch 2 local validators, explorer, and wallet GUI.
+          3. Run ./stop-alpha-testnet.sh when finished.
+          EOF
+          ARCHIVE="veylith-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          tar -C dist/stage -czf "dist/$ARCHIVE" .
+          (cd dist && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+          rm -rf dist/stage
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Run release smoke checks
+        shell: pwsh
+        run: |
+          .\target\release\veylith-sim.exe --scenario all
+          .\target\release\veylith-sim.exe --scenario stark
+          .\target\release\veylith-sim.exe --scenario fcmp
+          .\target\release\bsc-forensics.exe --demo
+
+      - name: Package Windows archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $stage = New-Item -ItemType Directory -Force -Path "dist\stage"
+          $bins = @(
+            "veylith-node.exe",
+            "veylith-explorer.exe",
+            "veylith-desktop.exe",
+            "veylith-wallet.exe",
+            "veylith-sim.exe",
+            "bsc-forensics.exe"
+          )
+          foreach ($bin in $bins) {
+            Copy-Item -Force "target\release\$bin" "$stage\$bin"
+          }
+          Copy-Item -Force "scripts\start-alpha-testnet.bat", "scripts\stop-alpha-testnet.bat" "$stage\"
+          @'
+          Veylith Alpha Testnet (Windows Prebuilt Bundle)
+          =================================================
+
+          NOTICE: Experimental / Unaudited Prototype
+          Building from source (`cargo build --workspace --release`) is strongly recommended.
+          Inspect the repository source code before running any prebuilt binary.
+          Testnet VYLT has zero monetary value; never reuse real passwords or keys.
+
+          Included Files
+          --------------
+          - veylith-node.exe       : Validator node (VeyDAG + VeilStake + HTTP/WS/P2P)
+          - veylith-explorer.exe   : Local read-only block explorer (http://127.0.0.1:8080)
+          - veylith-desktop.exe    : Native desktop GUI wallet (Dual-lane Private + Public/Exchange)
+          - veylith-wallet.exe     : CLI wallet and transaction builder
+          - veylith-sim.exe        : Deterministic protocol and proof simulator
+          - bsc-forensics.exe      : Read-only BSC snapshot forensics and proof builder
+          - start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop local 2-node testnet
+
+          Quickstart
+          ----------
+          1. Verify SHA-256 of this archive against its .sha256 file.
+          2. Run start-alpha-testnet.bat to launch 2 local validators, explorer, and wallet GUI.
+          3. Run stop-alpha-testnet.bat when finished.
+          '@ | Set-Content -Encoding utf8NoBOM "$stage\QUICKSTART.txt"
+
+          $archive = "veylith-$($env:RELEASE_TAG)-win64.zip"
+          $archivePath = Join-Path "dist" $archive
+          Compress-Archive -Path "$stage\*" -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$archivePath.sha256", "$hash  $archive`n", [System.Text.UTF8Encoding]::new($false))
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-win64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          case "$TAG" in
+            *-alpha*|*-beta*|*-rc*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GH_REPO" --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GH_REPO" \
+              --title "Veylith $TAG" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
