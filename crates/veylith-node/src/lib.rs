@@ -17,12 +17,21 @@ pub use types::*;
 pub const DEFAULT_FEE_MOTES: u64 = 10_000;
 /// Maximum number of transactions accepted in one batched RPC or DAG wave.
 pub const MAX_BATCH_TXS: usize = 256;
+/// Default number of committed shielded notes returned per `/api/notes` query.
+pub const DEFAULT_NOTES_PAGE_LIMIT: usize = 512;
 /// Maximum number of committed shielded notes returned per paginated `/api/notes` query.
-pub const MAX_NOTES_PAGE_LIMIT: usize = 4_096;
+pub const MAX_NOTES_PAGE_LIMIT: usize = 1_024;
+/// Default number of consensus rounds per epoch in `NodeMode::Demo`.
+pub const DEFAULT_DEMO_EPOCH_ROUNDS: u64 = 64;
+/// Default number of consensus rounds per epoch in `NodeMode::Testnet`.
+pub const DEFAULT_TESTNET_EPOCH_ROUNDS: u64 = 1_024;
+/// Minimum allowed epoch length in consensus rounds.
+pub const MIN_EPOCH_ROUNDS: u64 = 4;
+/// Maximum allowed epoch length in consensus rounds.
+pub const MAX_EPOCH_ROUNDS: u64 = 65_536;
 
-pub(crate) const EPOCH_ROUNDS: u64 = 64;
 pub(crate) const VALIDATOR_STAKE_VYLT: u64 = 50_000;
-pub(crate) const MAX_HTTP_BODY_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_APPLIED_TX_DIGESTS: usize = 16_384;
 pub(crate) const MAX_TX_LOG: usize = 2_048;
 pub(crate) const MAX_TRANSPARENT_HISTORY: usize = 64;

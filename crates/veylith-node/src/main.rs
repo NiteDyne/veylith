@@ -39,6 +39,7 @@ struct NodeCliConfig {
     data_dir: Option<PathBuf>,
     storage: StorageBackend,
     validator_slots: Option<Vec<usize>>,
+    epoch_rounds: Option<u64>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tls_self_signed: bool,
@@ -62,6 +63,7 @@ fn print_usage() {
          \t--bridge-peer <addr>:<hex_pk>   Authenticated ObfsBridge peer endpoint & static 32B hex pubkey (repeatable)\n\
          \t--quic-peer <addr>:<hex_id>     Pinned QUIC peer address & 32B hex mTLS identity fingerprint (repeatable)\n\
          \t--validator-slot <index>        Committee validator index owned by this node (repeatable; multi-operator)\n\
+         \t--epoch-rounds <u64>            Consensus rounds per epoch (default: 64 demo, 1024 testnet)\n\
          \t--tls-cert <path>               PEM TLS certificate chain for native HTTPS/WSS (requires --tls-key)\n\
          \t--tls-key <path>                PEM TLS private key for native HTTPS/WSS (requires --tls-cert)\n\
          \t--tls-self-signed               Generate ephemeral self-signed HTTPS/WSS cert (written to data dir if set)\n\
@@ -91,6 +93,7 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         data_dir: None,
         storage: StorageBackend::Redb,
         validator_slots: None,
+        epoch_rounds: None,
         tls_cert: None,
         tls_key: None,
         tls_self_signed: false,
@@ -243,6 +246,15 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                     .map_err(|_| format!("invalid --seed '{raw}': expected u64"))?;
                 cfg.explicit_seed = true;
             }
+            "--epoch-rounds" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--epoch-rounds requires a u64"))?;
+                cfg.epoch_rounds = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --epoch-rounds '{raw}': expected u64"))?,
+                );
+            }
             "--data-dir" => {
                 let raw = args
                     .next()
@@ -369,6 +381,7 @@ fn main() -> ExitCode {
         faucet_cooldown_secs: cfg.faucet_cooldown_secs,
         max_faucet_vylt: 100,
         validator_slots: cfg.validator_slots,
+        epoch_rounds: cfg.epoch_rounds,
     };
     let (onion_key, p2p_seed) = if cfg.mode == NodeMode::Testnet && !cfg.explicit_seed {
         match load_or_generate_onion_key(cfg.data_dir.as_deref()) {

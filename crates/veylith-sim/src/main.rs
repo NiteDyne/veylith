@@ -886,6 +886,7 @@ fn build_deterministic_shielded_wave(
         faucet_cooldown_secs: 0,
         max_faucet_vylt: 100,
         validator_slots: None,
+        ..NodeConfig::default()
     };
     let redb_store = Arc::new(RedbLedgerStore::open(dir).expect("open redb bench store"));
     let mut node = NodeEngine::new_with_store_default(
@@ -1185,6 +1186,7 @@ fn run_bench(rng: &mut DeterministicRng) {
             faucet_cooldown_secs: 0,
             max_faucet_vylt: 100,
             validator_slots: None,
+            ..NodeConfig::default()
         },
         Some(file_store.clone()),
     )

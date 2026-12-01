@@ -1,5 +1,8 @@
 //! Public configuration and JSON-RPC DTO types for `veylith-node`.
 
+use crate::{
+    DEFAULT_DEMO_EPOCH_ROUNDS, DEFAULT_TESTNET_EPOCH_ROUNDS, MAX_EPOCH_ROUNDS, MIN_EPOCH_ROUNDS,
+};
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{
     decode_hex32, is_valid_non_identity_point, MerkleProof, PaymentDisclosureProof, StealthAddress,
@@ -23,6 +26,7 @@ pub struct NodeConfig {
     pub faucet_cooldown_secs: u64,
     pub max_faucet_vylt: u64,
     pub validator_slots: Option<Vec<usize>>,
+    pub epoch_rounds: Option<u64>,
 }
 
 impl Default for NodeConfig {
@@ -34,7 +38,27 @@ impl Default for NodeConfig {
             faucet_cooldown_secs: 60,
             max_faucet_vylt: 100,
             validator_slots: None,
+            epoch_rounds: None,
         }
+    }
+}
+
+impl NodeConfig {
+    /// Resolves and validates configured consensus rounds per epoch for `self.mode`.
+    pub fn resolved_epoch_rounds(&self) -> Result<u64, String> {
+        let rounds = match self.epoch_rounds {
+            Some(n) => n,
+            None => match self.mode {
+                NodeMode::Demo => DEFAULT_DEMO_EPOCH_ROUNDS,
+                NodeMode::Testnet => DEFAULT_TESTNET_EPOCH_ROUNDS,
+            },
+        };
+        if !(MIN_EPOCH_ROUNDS..=MAX_EPOCH_ROUNDS).contains(&rounds) {
+            return Err(format!(
+                "invalid epoch_rounds {rounds}: must be within {MIN_EPOCH_ROUNDS}..={MAX_EPOCH_ROUNDS}"
+            ));
+        }
+        Ok(rounds)
     }
 }
 
@@ -56,6 +80,12 @@ pub struct HealthResponse {
     pub faucet_enabled: bool,
     #[serde(default)]
     pub onion_pubkey: Option<String>,
+    #[serde(default)]
+    pub epoch_rounds: u64,
+    #[serde(default)]
+    pub p2p_sync_gaps: u64,
+    #[serde(default)]
+    pub needs_state_sync: bool,
 }
 
 /// Parses `<view_pk_hex>:<spend_pk_hex>` or 128-char hex into a validated non-identity `StealthAddress`.
@@ -207,6 +237,12 @@ pub struct NotesResponse {
     pub anchor_root: String,
     pub spent_nullifiers: Vec<String>,
     pub outputs: Vec<CommittedOutputDto>,
+    #[serde(default)]
+    pub from_leaf: usize,
+    #[serde(default)]
+    pub total_outputs: usize,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Response returned by `GET /api/proof?leaf_index=N`.

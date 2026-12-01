@@ -20,10 +20,10 @@ use veylith_node::http::ws;
 use veylith_node::{
     BatchSubmitResponse, BridgeAnnounceResponse, BridgesResponse, FaucetRequest, FinalizedTxRecord,
     HealthResponse, NodeStateResponse, NotesResponse, OnionSubmitResponse, SubmitTxResponse,
-    TransparentAccountResponse,
+    TransparentAccountResponse, DEFAULT_NOTES_PAGE_LIMIT,
 };
 
-const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CUSTOM_CA_PEM_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -959,9 +959,68 @@ impl RpcClient {
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON from {path}: {e}"))
     }
 
-    /// Fetches all committed notes from the node.
+    /// Fetches one bounded page of committed notes starting at `from_leaf`.
+    pub fn fetch_notes_page(
+        &self,
+        from_leaf: usize,
+        limit: usize,
+    ) -> Result<NotesResponse, String> {
+        let cap = limit.max(1);
+        self.get_json(&format!("/api/notes?from_leaf={from_leaf}&limit={cap}"))
+    }
+
+    /// Fetches all committed notes from the node across paginated `/api/notes` requests.
     pub fn fetch_notes(&self) -> Result<NotesResponse, String> {
-        self.get_json("/api/notes")
+        const MAX_SYNC_PAGES: usize = 1_024;
+        let mut outputs = Vec::new();
+        let mut anchor_root;
+        let mut spent_nullifiers;
+        let mut pages = 0usize;
+
+        loop {
+            if pages >= MAX_SYNC_PAGES {
+                return Err(String::from("exceeded maximum /api/notes pagination depth"));
+            }
+            pages += 1;
+            let cursor = outputs.len();
+            let page = self.fetch_notes_page(cursor, DEFAULT_NOTES_PAGE_LIMIT)?;
+            if page.total_outputs < cursor {
+                return Err(String::from(
+                    "node note count regressed during paginated fetch",
+                ));
+            }
+            if page.outputs.is_empty() && (page.has_more || cursor < page.total_outputs) {
+                return Err(String::from(
+                    "node returned empty non-terminal /api/notes page",
+                ));
+            }
+            for item in page.outputs {
+                if item.leaf_index != outputs.len() {
+                    return Err(format!(
+                        "non-contiguous note leaf_index {} (expected {})",
+                        item.leaf_index,
+                        outputs.len()
+                    ));
+                }
+                outputs.push(item);
+            }
+            anchor_root = page.anchor_root;
+            spent_nullifiers = page.spent_nullifiers;
+            let total_outputs = page.total_outputs;
+            if !page.has_more && outputs.len() >= total_outputs {
+                break;
+            }
+        }
+
+        let total_outputs = outputs.len();
+        Ok(NotesResponse {
+            anchor_root,
+            spent_nullifiers,
+            outputs,
+            from_leaf: 0,
+            total_outputs,
+            has_more: false,
+        })
     }
 
     /// Fetches public network/epoch summary from the node.

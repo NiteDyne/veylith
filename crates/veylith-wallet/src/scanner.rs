@@ -8,7 +8,11 @@ use veylith_crypto::{
     MerkleAccumulator, StealthAddress, StealthKeypair, ValueCommitment,
 };
 use veylith_ledger::{ShieldedOutput, MOTES_PER_VYLT};
-use veylith_node::{parse_stealth_address_hex, NotesResponse};
+use veylith_node::{
+    parse_stealth_address_hex, CommittedOutputDto, NotesResponse, DEFAULT_NOTES_PAGE_LIMIT,
+};
+
+use crate::transport::RpcClient;
 
 /// Formats `motes` in VYLT (`1 VYLT = 10^9 motes`).
 pub fn format_vylt(motes: u64) -> String {
@@ -104,11 +108,15 @@ pub struct ScannedNote {
     pub spent: bool,
 }
 
-/// Scans `NotesResponse` with `keypair`'s view/spend keys, verifying commitment and memo consistency.
-pub fn scan_notes(keypair: &StealthKeypair, notes: &NotesResponse) -> Vec<ScannedNote> {
-    let spent_set: HashSet<&str> = notes.spent_nullifiers.iter().map(String::as_str).collect();
+/// Scans `outputs` with `keypair`'s view/spend keys, verifying commitment and memo consistency.
+pub fn scan_outputs(
+    keypair: &StealthKeypair,
+    outputs: &[CommittedOutputDto],
+    spent_nullifiers: &[String],
+) -> Vec<ScannedNote> {
+    let spent_set: HashSet<&str> = spent_nullifiers.iter().map(String::as_str).collect();
     let mut found = Vec::new();
-    for item in &notes.outputs {
+    for item in outputs {
         let expected_cm = ShieldedOutput::compute_commitment(
             item.output.asset_id,
             &item.output.stealth,
@@ -147,6 +155,198 @@ pub fn scan_notes(keypair: &StealthKeypair, notes: &NotesResponse) -> Vec<Scanne
         });
     }
     found
+}
+
+/// Scans `NotesResponse` with `keypair`'s view/spend keys, verifying commitment and memo consistency.
+pub fn scan_notes(keypair: &StealthKeypair, notes: &NotesResponse) -> Vec<ScannedNote> {
+    scan_outputs(keypair, &notes.outputs, &notes.spent_nullifiers)
+}
+
+/// Client-side incremental note and Merkle accumulator state synchronized across paginated `/api/notes` fetches.
+#[derive(Clone, Debug, Default)]
+pub struct NoteSyncState {
+    accumulator: MerkleAccumulator,
+    outputs: Vec<CommittedOutputDto>,
+    spent_nullifiers: Vec<String>,
+    anchor_root: String,
+    generation: u64,
+}
+
+impl NoteSyncState {
+    /// Creates an empty incremental note sync state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears cached outputs and resets the local Merkle accumulator after a chain reset.
+    pub fn reset(&mut self) {
+        self.accumulator = MerkleAccumulator::default();
+        self.outputs.clear();
+        self.spent_nullifiers.clear();
+        self.anchor_root.clear();
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Returns the reset generation counter incremented whenever state resets to genesis.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the number of contiguous outputs already applied to the local accumulator.
+    pub fn synced_leaves(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// Returns the locally verified incremental Merkle accumulator.
+    pub fn accumulator(&self) -> &MerkleAccumulator {
+        &self.accumulator
+    }
+
+    /// Returns all locally synced committed note DTOs in contiguous leaf order.
+    pub fn outputs(&self) -> &[CommittedOutputDto] {
+        &self.outputs
+    }
+
+    /// Returns the latest set of spent nullifier hex strings reported by the node.
+    pub fn spent_nullifiers(&self) -> &[String] {
+        &self.spent_nullifiers
+    }
+
+    /// Returns the latest node anchor root hex string.
+    pub fn anchor_root(&self) -> &str {
+        &self.anchor_root
+    }
+
+    /// Materializes a full `NotesResponse` snapshot from locally cached sync state.
+    pub fn as_notes_response(&self) -> NotesResponse {
+        let total_outputs = self.outputs.len();
+        NotesResponse {
+            anchor_root: self.anchor_root.clone(),
+            spent_nullifiers: self.spent_nullifiers.clone(),
+            outputs: self.outputs.clone(),
+            from_leaf: 0,
+            total_outputs,
+            has_more: false,
+        }
+    }
+
+    /// Appends a contiguous `NotesResponse` page into the incremental Merkle accumulator.
+    pub fn apply_page(&mut self, page: NotesResponse) -> Result<usize, String> {
+        let mut added = 0usize;
+        for item in page.outputs {
+            let expected_idx = self.outputs.len();
+            if item.leaf_index != expected_idx {
+                return Err(format!(
+                    "non-contiguous note leaf_index {} (expected {expected_idx})",
+                    item.leaf_index
+                ));
+            }
+            let expected_cm = ShieldedOutput::compute_commitment(
+                item.output.asset_id,
+                &item.output.stealth,
+                &item.output.value_commit,
+                &item.output.memo,
+            );
+            if expected_cm != item.output.commitment_hash {
+                return Err(format!(
+                    "corrupted commitment hash at leaf_index {}",
+                    item.leaf_index
+                ));
+            }
+            self.accumulator.append(item.output.commitment_hash);
+            self.outputs.push(item);
+            added += 1;
+        }
+        self.anchor_root = page.anchor_root;
+        self.spent_nullifiers = page.spent_nullifiers;
+        Ok(added)
+    }
+
+    /// Verifies that the local incremental accumulator root matches the latest node `anchor_root`.
+    pub fn verify_anchor(&self) -> Result<(), String> {
+        let expected_root = decode_hex32(&self.anchor_root)
+            .ok_or_else(|| String::from("node returned invalid anchor_root hex"))?;
+        if self.accumulator.root() != expected_root {
+            return Err(String::from(
+                "local accumulator root mismatch against node anchor_root",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Incrementally synchronizes new committed outputs using `DEFAULT_NOTES_PAGE_LIMIT`.
+    pub fn sync_from_client(&mut self, client: &RpcClient) -> Result<usize, String> {
+        self.sync_from_client_with_page_size(client, DEFAULT_NOTES_PAGE_LIMIT)
+    }
+
+    /// Incrementally synchronizes new committed outputs in chunks of `page_limit`, resetting once on node re-genesis.
+    pub fn sync_from_client_with_page_size(
+        &mut self,
+        client: &RpcClient,
+        page_limit: usize,
+    ) -> Result<usize, String> {
+        const MAX_SYNC_PAGES: usize = 1_024;
+        let limit = page_limit.max(1);
+        let mut attempt_reset = false;
+
+        loop {
+            let had_prior_state = !self.outputs.is_empty();
+            let mut total_added = 0usize;
+            let mut needs_reset = false;
+            let mut pages = 0usize;
+
+            loop {
+                if pages >= MAX_SYNC_PAGES {
+                    return Err(String::from("exceeded maximum /api/notes pagination depth"));
+                }
+                pages += 1;
+                let cursor = self.outputs.len();
+                let page = client.fetch_notes_page(cursor, limit)?;
+                if page.total_outputs < cursor {
+                    needs_reset = true;
+                    break;
+                }
+                if page.outputs.is_empty() && (page.has_more || cursor < page.total_outputs) {
+                    return Err(String::from(
+                        "node returned empty non-terminal /api/notes page",
+                    ));
+                }
+                let more = page.has_more;
+                let expected_total = page.total_outputs;
+                total_added = total_added.saturating_add(self.apply_page(page)?);
+                if !more && self.outputs.len() >= expected_total {
+                    break;
+                }
+            }
+
+            if needs_reset {
+                if attempt_reset {
+                    return Err(String::from(
+                        "node note count regressed repeatedly during sync",
+                    ));
+                }
+                self.reset();
+                attempt_reset = true;
+                continue;
+            }
+
+            if let Err(err) = self.verify_anchor() {
+                if had_prior_state && !attempt_reset {
+                    self.reset();
+                    attempt_reset = true;
+                    continue;
+                }
+                return Err(err);
+            }
+
+            return Ok(total_added);
+        }
+    }
+
+    /// Scans all locally synced outputs for `keypair`.
+    pub fn scan_for_keypair(&self, keypair: &StealthKeypair) -> Vec<ScannedNote> {
+        scan_outputs(keypair, &self.outputs, &self.spent_nullifiers)
+    }
 }
 
 /// Reconstructs and authenticates the global Merkle accumulator locally so wallets never

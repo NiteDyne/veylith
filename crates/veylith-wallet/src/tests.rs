@@ -190,6 +190,9 @@ fn scan_notes_ignores_fake_memo_and_separates_masp_assets() {
         anchor_root: encode_hex(&acc.root()),
         spent_nullifiers: vec![],
         outputs: vec![dto(0, valid_vylt), dto(1, valid_btc), dto(2, spoofed)],
+        from_leaf: 0,
+        total_outputs: 3,
+        has_more: false,
     };
 
     let scanned = scan_notes(&alice, &resp);
@@ -482,6 +485,7 @@ fn rfc6455_accept_vector_and_https_over_socks5_proxy() {
                 faucet_cooldown_secs: 0,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -616,6 +620,7 @@ fn wallet_submits_shielded_tx_via_two_hop_onion_rpc() {
         faucet_cooldown_secs: 0,
         max_faucet_vylt: 100,
         validator_slots: None,
+        ..NodeConfig::default()
     };
     let entry_engine = Arc::new(RwLock::new(
         NodeEngine::new_with_config(test_cfg.clone(), None).expect("boot entry engine"),
@@ -803,6 +808,7 @@ fn live_wallet_ring_shielded_and_bridge_rendezvous_e2e() {
                 faucet_cooldown_secs: 0,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -1182,4 +1188,84 @@ fn wallet_pick_ring_members_rejects_out_of_bounds_without_panic() {
 
     notes.outputs[0].leaf_index = 99;
     assert!(crate::tx::pick_ring_members(&mut rng, &notes, 0, 1).is_err());
+}
+
+#[test]
+fn incremental_note_sync_paginates_appends_merkle_and_recovers_on_node_reset() {
+    use veylith_node::{NodeConfig, NodeMode};
+
+    let cfg = NodeConfig {
+        seed: 8080,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(64),
+    };
+    let engine_a = Arc::new(RwLock::new(
+        NodeEngine::new_with_config(cfg.clone(), None).expect("boot node A"),
+    ));
+    let (addr_a, _ha) = spawn_http_server("127.0.0.1:0", engine_a).expect("bind node A");
+    let client_a = RpcClient::new(addr_a.to_string());
+
+    let mut rng = DeterministicRng::from_seed(8081);
+    let alice = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+
+    for _ in 0..5 {
+        client_a
+            .request_faucet(&alice_addr, 10)
+            .expect("mint initial note");
+    }
+
+    let mut sync = NoteSyncState::new();
+    let added1 = sync
+        .sync_from_client_with_page_size(&client_a, 2)
+        .expect("initial multi-page sync");
+    assert_eq!(added1, 5);
+    assert_eq!(sync.synced_leaves(), 5);
+    assert_eq!(sync.generation(), 0);
+    assert!(sync.verify_anchor().is_ok());
+
+    for _ in 0..2 {
+        client_a
+            .request_faucet(&alice_addr, 15)
+            .expect("mint delta note");
+    }
+    let added2 = sync
+        .sync_from_client_with_page_size(&client_a, 2)
+        .expect("delta incremental sync");
+    assert_eq!(added2, 2);
+    assert_eq!(sync.synced_leaves(), 7);
+    assert_eq!(sync.generation(), 0);
+    assert!(sync.verify_anchor().is_ok());
+    let owned = sync.scan_for_keypair(&alice);
+    assert_eq!(owned.len(), 7);
+
+    // Syncing the same state against a fresh node with fewer notes resets and recovers.
+    let engine_b = Arc::new(RwLock::new(
+        NodeEngine::new_with_config(NodeConfig { seed: 9091, ..cfg }, None).expect("boot node B"),
+    ));
+    let (addr_b, _hb) = spawn_http_server("127.0.0.1:0", engine_b).expect("bind node B");
+    let client_b = RpcClient::new(addr_b.to_string());
+    client_b
+        .request_faucet(&alice_addr, 20)
+        .expect("mint node B note");
+
+    let added3 = sync
+        .sync_from_client_with_page_size(&client_b, 2)
+        .expect("reset recovery sync");
+    assert_eq!(added3, 1);
+    assert_eq!(sync.generation(), 1);
+    assert_eq!(sync.synced_leaves(), 1);
+    assert!(sync.verify_anchor().is_ok());
+    assert_eq!(
+        sync.scan_for_keypair(&alice)[0].value_motes,
+        20 * MOTES_PER_VYLT
+    );
 }

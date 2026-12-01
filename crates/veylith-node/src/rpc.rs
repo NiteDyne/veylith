@@ -101,9 +101,9 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 pub fn node_route_max_body_bytes(path: &str) -> usize {
     match path {
         "/api/tx/batch" => MAX_HTTP_BODY_BYTES,
-        "/api/tx" => 1024 * 1024,
-        "/api/onion" => 128 * 1024,
-        "/api/verify_disclosure" | "/api/demo/verify_disclosure" => 64 * 1024,
+        "/api/tx" => 512 * 1024,
+        "/api/onion" => 64 * 1024,
+        "/api/verify_disclosure" | "/api/demo/verify_disclosure" => 32 * 1024,
         _ => 16 * 1024,
     }
 }

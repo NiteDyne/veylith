@@ -35,10 +35,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::*;
 use crate::{
-    BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, DEFAULT_FEE_MOTES, EPOCH_ROUNDS,
-    MAX_APPLIED_TX_DIGESTS, MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_FAUCET_ENTRIES,
-    MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS, MAX_RATE_LIMIT_IPS,
-    MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
+    BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, DEFAULT_FEE_MOTES,
+    DEFAULT_NOTES_PAGE_LIMIT, MAX_APPLIED_TX_DIGESTS, MAX_BATCH_MANIFESTS, MAX_BATCH_TXS,
+    MAX_FAUCET_ENTRIES, MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS,
+    MAX_RATE_LIMIT_IPS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
     ONION_RATE_WINDOW_SECS, VALIDATOR_STAKE_VYLT,
 };
 
@@ -62,6 +62,8 @@ fn derive_testnet_faucet_keypair(seed: u64) -> TransparentKeypair {
 struct PersistedConsensusState {
     version: u32,
     epoch: u64,
+    #[serde(default)]
+    epoch_rounds: u64,
     next_round: u64,
     confirm_until_round: u64,
     dag_headers: Vec<DagHeader>,
@@ -95,6 +97,7 @@ impl BootstrappedChain {
     fn build_committee_and_schedules(
         ledger: &LedgerState,
         epoch: u64,
+        epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
     ) -> Result<(Vec<EpochValidator>, Vec<Option<EpochTrapdoorSchedule>>), String> {
         let mut committee = Vec::with_capacity(validators.len());
@@ -109,7 +112,7 @@ impl BootstrappedChain {
                 continue;
             }
             let sched = v
-                .prepare_epoch(epoch, EPOCH_ROUNDS)
+                .prepare_epoch(epoch, epoch_rounds)
                 .ok_or_else(|| String::from("invalid epoch schedule"))?;
             committee.push(EpochValidator {
                 burn_commitment: v.burn_commitment,
@@ -122,6 +125,7 @@ impl BootstrappedChain {
 
     fn from_persisted(
         persisted_ledger: LedgerState,
+        epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
     ) -> Result<Self, String> {
         let last_epoch = persisted_ledger
@@ -137,7 +141,7 @@ impl BootstrappedChain {
                 epoch_slope_root: [0u8; 32],
             })
             .collect();
-        let dummy_dag = VeyDag::new(last_epoch, EPOCH_ROUNDS, dummy_committee)
+        let dummy_dag = VeyDag::new(last_epoch, epoch_rounds, dummy_committee)
             .map_err(|e| format!("dag init failed: {e}"))?;
         Ok(Self {
             ledger: persisted_ledger,
@@ -153,6 +157,7 @@ impl BootstrappedChain {
         persisted_ledger: LedgerState,
         raw_consensus: &[u8],
         store: &dyn LedgerStore,
+        epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
     ) -> Result<Self, String> {
         let mut state: PersistedConsensusState = serde_json::from_slice(raw_consensus)
@@ -161,6 +166,12 @@ impl BootstrappedChain {
             return Err(format!(
                 "unsupported persisted consensus version {}",
                 state.version
+            ));
+        }
+        if state.epoch_rounds != 0 && state.epoch_rounds != epoch_rounds {
+            return Err(format!(
+                "persisted epoch_rounds {} mismatches configured {epoch_rounds}",
+                state.epoch_rounds
             ));
         }
         let persisted_epoch = persisted_ledger
@@ -175,16 +186,20 @@ impl BootstrappedChain {
                 state.epoch
             ));
         }
-        if state.next_round > EPOCH_ROUNDS {
+        if state.next_round > epoch_rounds {
             return Err(format!(
-                "persisted next_round {} exceeds epoch_rounds {EPOCH_ROUNDS}",
+                "persisted next_round {} exceeds epoch_rounds {epoch_rounds}",
                 state.next_round
             ));
         }
 
-        let (committee, schedules) =
-            Self::build_committee_and_schedules(&persisted_ledger, state.epoch, validators)?;
-        let mut dag = VeyDag::new(state.epoch, EPOCH_ROUNDS, committee)
+        let (committee, schedules) = Self::build_committee_and_schedules(
+            &persisted_ledger,
+            state.epoch,
+            epoch_rounds,
+            validators,
+        )?;
+        let mut dag = VeyDag::new(state.epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag restore init failed: {e}"))?;
         state
             .dag_headers
@@ -228,6 +243,7 @@ impl BootstrappedChain {
     }
 
     fn fresh_genesis(
+        epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
         testnet_faucet_pk: Option<[u8; 32]>,
     ) -> Result<Self, String> {
@@ -253,12 +269,12 @@ impl BootstrappedChain {
         let mut committee = Vec::with_capacity(validators.len());
         for v in validators {
             let sched = v
-                .prepare_epoch(epoch, EPOCH_ROUNDS)
+                .prepare_epoch(epoch, epoch_rounds)
                 .ok_or_else(|| String::from("invalid epoch schedule"))?;
             ledger
                 .register_stake(
                     epoch,
-                    EPOCH_ROUNDS,
+                    epoch_rounds,
                     v.burn_commitment,
                     sched.epoch_slope_root,
                     VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT,
@@ -270,7 +286,7 @@ impl BootstrappedChain {
             });
             schedules.push(Some(sched));
         }
-        let dag = VeyDag::new(epoch, EPOCH_ROUNDS, committee)
+        let dag = VeyDag::new(epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag init failed: {e}"))?;
         Ok(Self {
             ledger,
@@ -536,9 +552,11 @@ pub struct NodeEngine {
     round_log: Vec<RoundRecord>,
     pub(crate) store: Option<Arc<dyn LedgerStore>>,
     p2p: Option<Arc<P2pNode>>,
+    p2p_sync_gaps: u64,
+    needs_state_sync: bool,
 }
 
-/// Outbound transactions, batch manifests, and DAG headers produced under lock to flush after releasing `Mutex<NodeEngine>`.
+/// Outbound transactions, batch manifests, and DAG headers produced under lock to flush after releasing `RwLock<NodeEngine>`.
 #[derive(Clone, Default)]
 pub struct PendingGossipBatch {
     pub p2p: Option<Arc<P2pNode>>,
@@ -647,6 +665,7 @@ impl NodeEngine {
                 }
             }
         }
+        let epoch_rounds = config.resolved_epoch_rounds()?;
         let faucet_key = derive_testnet_faucet_keypair(config.seed);
         let testnet_faucet_pk = (config.mode == NodeMode::Testnet).then(|| faucet_key.public_key());
         let persisted_ledger = match &store {
@@ -667,11 +686,16 @@ impl NodeEngine {
                     ledger,
                     &raw_consensus,
                     s.as_ref(),
+                    epoch_rounds,
                     &validators,
                 )?
             }
-            (Some(ledger), _, _) => BootstrappedChain::from_persisted(ledger, &validators)?,
-            (None, _, _) => BootstrappedChain::fresh_genesis(&validators, testnet_faucet_pk)?,
+            (Some(ledger), _, _) => {
+                BootstrappedChain::from_persisted(ledger, epoch_rounds, &validators)?
+            }
+            (None, _, _) => {
+                BootstrappedChain::fresh_genesis(epoch_rounds, &validators, testnet_faucet_pk)?
+            }
         };
         Self::assemble_and_warmup(config, validators, store, faucet_key, chain)
     }
@@ -698,6 +722,7 @@ impl NodeEngine {
         };
         let is_full_local = config.validator_slots.is_none();
         let restored = chain.restored.take();
+        let epoch_rounds = chain.dag.epoch_rounds;
         let mut engine = Self {
             rng,
             mode: config.mode,
@@ -710,7 +735,7 @@ impl NodeEngine {
             ledger: chain.ledger,
             dag: chain.dag,
             epoch: chain.epoch,
-            epoch_rounds: EPOCH_ROUNDS,
+            epoch_rounds,
             next_round: 0,
             confirm_until_round: 0,
             validator_slots: config.validator_slots,
@@ -750,6 +775,8 @@ impl NodeEngine {
             round_log: Vec::new(),
             store,
             p2p: None,
+            p2p_sync_gaps: 0,
+            needs_state_sync: false,
         };
         if let Some(restored_data) = restored {
             let st = restored_data.state;
@@ -1154,6 +1181,7 @@ impl NodeEngine {
         let state = PersistedConsensusState {
             version: PERSISTED_CONSENSUS_VERSION,
             epoch: self.epoch,
+            epoch_rounds: self.epoch_rounds,
             next_round: self.next_round,
             confirm_until_round: self.confirm_until_round,
             dag_headers,
@@ -1982,7 +2010,7 @@ impl NodeEngine {
 
         let (final_round, emitted_headers, emitted_manifests) =
             self.commit_dag_wave_for_batch(&[digest])?;
-        let _ = self.execute_committed_anchors()?;
+        let _ = self.execute_committed_anchors_and_checkpoint()?;
         let pending_quorum =
             self.validator_slots.is_some() && !self.applied_tx_digests.contains(&digest);
         if !pending_quorum && !self.applied_tx_digests.contains(&digest) {
@@ -2385,12 +2413,25 @@ impl NodeEngine {
 
         if let Some(n) = used_nonce {
             self.faucet_next_nonce = self.faucet_next_nonce.max(n.saturating_add(1));
+            self.persist_consensus_checkpoint()
+                .map_err(|e| ("500 Internal Server Error", e))?;
         }
         if cooldown > 0 {
             self.faucet_last_claim
                 .insert(requester_key.to_owned(), Instant::now());
         }
         Ok((resp, gossip))
+    }
+
+    /// Records a P2P queue eviction gap detected by the sync loop so monitoring/sync clients can trigger checkpoint catch-up.
+    pub fn record_p2p_sync_gap(
+        &mut self,
+        _tx_dropped: bool,
+        _manifest_dropped: bool,
+        _hdr_dropped: bool,
+    ) {
+        self.p2p_sync_gaps = self.p2p_sync_gaps.saturating_add(1);
+        self.needs_state_sync = true;
     }
 
     /// Returns compact node health and connectivity metadata for `GET /api/health`.
@@ -2403,6 +2444,9 @@ impl NodeEngine {
             p2p_peers: self.p2p_peer_count(),
             faucet_enabled: self.faucet_enabled,
             onion_pubkey: Some(encode_hex(&self.onion_pubkey())),
+            epoch_rounds: self.epoch_rounds,
+            p2p_sync_gaps: self.p2p_sync_gaps,
+            needs_state_sync: self.needs_state_sync,
         }
     }
 
@@ -2941,51 +2985,53 @@ impl NodeEngine {
         self.notes_snapshot_range(0, None)
     }
 
-    /// Returns a paginated slice of committed shielded notes starting at `from_leaf` (`limit` clamped to `1..=MAX_NOTES_PAGE_LIMIT`).
+    /// Returns a paginated slice of committed shielded notes starting at `from_leaf` (`limit` defaults to `DEFAULT_NOTES_PAGE_LIMIT` and clamps to `1..=MAX_NOTES_PAGE_LIMIT`).
     pub fn notes_snapshot_range(&self, from_leaf: usize, limit: Option<usize>) -> NotesResponse {
         let cap = limit
-            .map(|n| n.clamp(1, MAX_NOTES_PAGE_LIMIT))
-            .unwrap_or(usize::MAX);
-        let outputs = self
-            .ledger
-            .committed_outputs
+            .unwrap_or(DEFAULT_NOTES_PAGE_LIMIT)
+            .clamp(1, MAX_NOTES_PAGE_LIMIT);
+        let total_outputs = self.ledger.committed_outputs.len();
+        let start = from_leaf.min(total_outputs);
+        let end = start.saturating_add(cap).min(total_outputs);
+        let outputs = self.ledger.committed_outputs[start..end]
             .iter()
-            .skip(from_leaf)
-            .take(cap)
             .map(|item| {
                 let mut demo_owner = None;
                 let mut demo_value_motes = None;
                 let mut demo_memo = None;
                 let mut spent = false;
 
-                for (name, kp) in &self.demo_wallets {
-                    if let Some((spend_sk, shared)) = kp.recover_output(&item.output.stealth) {
-                        let nf = derive_key_image_nullifier(spend_sk, &item.output.commitment_hash);
-                        spent = self.ledger.spent_nullifiers.contains(&nf);
-                        if let Some(plain) =
-                            decrypt_note_memo(shared, &item.output.stealth, &item.output.memo)
-                        {
-                            let valid_commit = plain.asset_id == AssetId::NATIVE_VYLT
-                                && item.output.asset_id == AssetId::NATIVE_VYLT
-                                && item.output.commitment_hash
-                                    == ShieldedOutput::compute_commitment(
-                                        item.output.asset_id,
-                                        &item.output.stealth,
-                                        &item.output.value_commit,
-                                        &item.output.memo,
-                                    )
-                                && ValueCommitment::commit_asset(
-                                    plain.asset_id,
-                                    plain.value_motes,
-                                    plain.blinding,
-                                ) == item.output.value_commit;
-                            if valid_commit && plain.value_motes > 0 {
-                                demo_owner = Some(name.clone());
-                                demo_value_motes = Some(plain.value_motes);
-                                demo_memo = Some(plain.note_text);
+                if self.mode == NodeMode::Demo && !self.demo_wallets.is_empty() {
+                    for (name, kp) in &self.demo_wallets {
+                        if let Some((spend_sk, shared)) = kp.recover_output(&item.output.stealth) {
+                            let nf =
+                                derive_key_image_nullifier(spend_sk, &item.output.commitment_hash);
+                            spent = self.ledger.spent_nullifiers.contains(&nf);
+                            if let Some(plain) =
+                                decrypt_note_memo(shared, &item.output.stealth, &item.output.memo)
+                            {
+                                let valid_commit = plain.asset_id == AssetId::NATIVE_VYLT
+                                    && item.output.asset_id == AssetId::NATIVE_VYLT
+                                    && item.output.commitment_hash
+                                        == ShieldedOutput::compute_commitment(
+                                            item.output.asset_id,
+                                            &item.output.stealth,
+                                            &item.output.value_commit,
+                                            &item.output.memo,
+                                        )
+                                    && ValueCommitment::commit_asset(
+                                        plain.asset_id,
+                                        plain.value_motes,
+                                        plain.blinding,
+                                    ) == item.output.value_commit;
+                                if valid_commit && plain.value_motes > 0 {
+                                    demo_owner = Some(name.clone());
+                                    demo_value_motes = Some(plain.value_motes);
+                                    demo_memo = Some(plain.note_text);
+                                }
                             }
+                            break;
                         }
-                        break;
                     }
                 }
 
@@ -3015,6 +3061,9 @@ impl NodeEngine {
                 .map(|n| encode_hex(n))
                 .collect(),
             outputs,
+            from_leaf: start,
+            total_outputs,
+            has_more: end < total_outputs,
         }
     }
 
@@ -3055,7 +3104,8 @@ pub fn spawn_p2p_sync_loop(
                 tx_cursor = next_tx_cursor;
                 manifest_cursor = next_manifest_cursor;
                 hdr_cursor = next_hdr_cursor;
-                if tx_dropped || manifest_dropped || hdr_dropped {
+                let gap_detected = tx_dropped || manifest_dropped || hdr_dropped;
+                if gap_detected {
                     eprintln!(
                         "p2p sync cursor eviction gap detected (tx_dropped={tx_dropped}, manifest_dropped={manifest_dropped}, hdr_dropped={hdr_dropped}); checkpoint sync required to recover missed history"
                     );
@@ -3070,7 +3120,8 @@ pub fn spawn_p2p_sync_loop(
                         .collect()
                 };
 
-                let should_rebroadcast = last_rebroadcast.elapsed() >= Duration::from_millis(250);
+                let should_rebroadcast =
+                    gap_detected || last_rebroadcast.elapsed() >= Duration::from_millis(250);
                 let mut rebroadcast_hdrs = Vec::new();
                 let mut rebroadcast_manifests = Vec::new();
                 let mut rebroadcast_txs = Vec::new();
@@ -3084,6 +3135,9 @@ pub fn spawn_p2p_sync_loop(
                     || should_rebroadcast
                 {
                     if let Ok(mut guard) = engine.write() {
+                        if gap_detected {
+                            guard.record_p2p_sync_gap(tx_dropped, manifest_dropped, hdr_dropped);
+                        }
                         if !raw_manifests.is_empty() {
                             guard.apply_remote_manifests(raw_manifests);
                         }

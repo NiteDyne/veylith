@@ -1,21 +1,23 @@
 //! Native desktop wallet controller for Veylith.
 //!
-//! Manages encrypted local keystores (`WalletStore`), verifies Merkle accumulators client-side
-//! (`build_local_accumulator`), constructs shielded transactions and scoped payment disclosures
+//! Manages encrypted local keystores (`WalletStore`), verifies incremental Merkle accumulators
+//! (`NoteSyncState`), constructs shielded transactions and scoped payment disclosures
 //! locally, and communicates with remote nodes exclusively via JSON-RPC (`RpcClient`).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rand_core::OsRng;
-use veylith_crypto::{AssetId, PaymentDisclosureProof};
+use veylith_crypto::{encode_hex, AssetId, PaymentDisclosureProof};
 use veylith_ledger::MOTES_PER_VYLT;
 use veylith_node::{
     SubmitTxResponse, TransparentTxRecord, VerifyDisclosureResponse, DEFAULT_FEE_MOTES,
 };
 use veylith_wallet::{
-    build_local_accumulator, build_preferred_private_send_tx, build_shield_from_public_tx,
-    build_transparent_send_tx, build_unshield_tx, create_disclosure, parse_vylt_motes, scan_notes,
-    verify_disclosure_via_node, RpcClient, WalletStore,
+    build_preferred_private_send_tx, build_shield_from_public_tx, build_transparent_send_tx,
+    build_unshield_tx, create_disclosure, parse_vylt_motes, scan_outputs,
+    verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote, WalletStore,
 };
 use zeroize::Zeroizing;
 
@@ -42,7 +44,9 @@ pub struct SyncSnapshot {
     pub notes: Vec<SyncNoteItem>,
 }
 
-/// Stateless/local controller backing the native `eframe` desktop UI and CLI tests.
+type AccountScannedCache = HashMap<String, (u64, usize, Vec<ScannedNote>)>;
+
+/// Local controller backing the native `eframe` desktop UI and CLI tests.
 pub struct WalletController {
     node_addr: String,
     client: RpcClient,
@@ -50,6 +54,8 @@ pub struct WalletController {
     wallet_path: PathBuf,
     passphrase: Option<Zeroizing<String>>,
     store: Option<WalletStore>,
+    sync_state: Mutex<NoteSyncState>,
+    scanned_cache: Mutex<AccountScannedCache>,
 }
 
 impl Drop for WalletController {
@@ -77,7 +83,31 @@ impl WalletController {
             wallet_path,
             passphrase: None,
             store: None,
+            sync_state: Mutex::new(NoteSyncState::new()),
+            scanned_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn clear_sync_cache(&self) {
+        if let Ok(mut sync) = self.sync_state.lock() {
+            sync.reset();
+        }
+        if let Ok(mut cache) = self.scanned_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Returns the number of contiguous outputs currently cached in the incremental sync state.
+    pub fn synced_note_count(&self) -> usize {
+        self.sync_state
+            .lock()
+            .map(|g| g.synced_leaves())
+            .unwrap_or(0)
+    }
+
+    /// Returns the incremental sync reset generation counter.
+    pub fn sync_generation(&self) -> u64 {
+        self.sync_state.lock().map(|g| g.generation()).unwrap_or(0)
     }
 
     /// Returns true when the configured RPC target resolves to loopback.
@@ -129,6 +159,9 @@ impl WalletController {
 
     /// Updates the target node RPC address, preserving proxy, fronting, and TLS CA settings.
     pub fn set_node_addr(&mut self, addr: String) {
+        if self.node_addr != addr {
+            self.clear_sync_cache();
+        }
         self.client.set_addr(&addr);
         self.node_addr = addr;
     }
@@ -164,10 +197,11 @@ impl WalletController {
         self.store.is_some()
     }
 
-    /// Locks the keystore, dropping decrypted key material from memory.
+    /// Locks the keystore, dropping decrypted key material and cached notes from memory.
     pub fn lock(&mut self) {
         self.store = None;
         self.passphrase = None;
+        self.clear_sync_cache();
     }
 
     /// Creates a brand-new encrypted keystore at `wallet_path` (refusing to clobber an existing file).
@@ -196,6 +230,7 @@ impl WalletController {
         self.wallet_path = wallet_path;
         self.passphrase = Some(Zeroizing::new(passphrase.to_owned()));
         self.store = Some(fresh);
+        self.clear_sync_cache();
         Ok(())
     }
 
@@ -223,6 +258,7 @@ impl WalletController {
         };
         self.passphrase = Some(Zeroizing::new(passphrase.to_owned()));
         self.store = Some(store);
+        self.clear_sync_cache();
         Ok(())
     }
 
@@ -257,7 +293,7 @@ impl WalletController {
         Ok(addr)
     }
 
-    /// Fetches notes from the remote node, verifies the local Merkle root, and scans `account`.
+    /// Incrementally fetches new note pages from the remote node, updates the local Merkle accumulator, and scans `account`.
     pub fn sync_account(&self, account: &str) -> Result<SyncSnapshot, String> {
         let store = self
             .store
@@ -266,9 +302,41 @@ impl WalletController {
         let entry = store.get_entry(account)?;
         let kp = entry.to_keypair()?;
         let public_address = entry.public_address()?;
-        let notes = self.client.fetch_notes()?;
-        let _acc = build_local_accumulator(&notes)?;
-        let scanned = scan_notes(&kp, &notes);
+        let scanned = {
+            let mut sync = self
+                .sync_state
+                .lock()
+                .map_err(|_| String::from("sync state lock poisoned"))?;
+            sync.sync_from_client(&self.client)?;
+            let generation = sync.generation();
+            let total_leaves = sync.synced_leaves();
+            let spent_set: HashSet<&str> =
+                sync.spent_nullifiers().iter().map(String::as_str).collect();
+
+            let mut cache = self
+                .scanned_cache
+                .lock()
+                .map_err(|_| String::from("scanned note cache lock poisoned"))?;
+            let (prev_len, mut notes) = match cache.get(account) {
+                Some((g, len, cached)) if *g == generation && *len <= total_leaves => {
+                    (*len, cached.clone())
+                }
+                _ => (0usize, Vec::new()),
+            };
+            if prev_len < total_leaves {
+                let delta = scan_outputs(&kp, &sync.outputs()[prev_len..], sync.spent_nullifiers());
+                notes.extend(delta);
+            }
+            for note in &mut notes {
+                let nf_hex = encode_hex(&note.nullifier);
+                note.spent = spent_set.contains(nf_hex.as_str());
+            }
+            cache.insert(
+                account.to_owned(),
+                (generation, total_leaves, notes.clone()),
+            );
+            notes
+        };
         let balance_motes: u64 = scanned
             .iter()
             .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
@@ -554,6 +622,7 @@ mod tests {
                     faucet_cooldown_secs: 0,
                     max_faucet_vylt: 100,
                     validator_slots: None,
+                    ..NodeConfig::default()
                 },
                 None,
             )
@@ -600,13 +669,17 @@ mod tests {
         assert_eq!(ctrl.accounts().len(), 2);
 
         ctrl.request_faucet("alice", 100).expect("faucet claim");
+        let gen_before = ctrl.sync_generation();
         let (sent_motes, _) = ctrl
             .send_private_decimal("alice", "bob", "12.345", "decimal-send-test")
             .expect("decimal private send");
         assert_eq!(sent_motes, 12_345_000_000);
 
         let alice_sync = ctrl.sync_account("alice").expect("sync alice");
+        let synced_mid = ctrl.synced_note_count();
+        assert!(synced_mid >= 3);
         let bob_sync = ctrl.sync_account("bob").expect("sync bob");
+        assert_eq!(ctrl.sync_generation(), gen_before);
         assert_eq!(
             alice_sync.balance_motes,
             100 * MOTES_PER_VYLT - sent_motes - DEFAULT_FEE_MOTES
@@ -635,6 +708,8 @@ mod tests {
             .expect("bob shield public back to private");
 
         let bob_after = ctrl.sync_account("bob").expect("sync bob dual-lane");
+        assert_eq!(ctrl.sync_generation(), gen_before);
+        assert!(ctrl.synced_note_count() > synced_mid);
         assert_eq!(
             bob_after.balance_motes,
             12_345_000_000 + 10 * MOTES_PER_VYLT
@@ -644,6 +719,9 @@ mod tests {
             30 * MOTES_PER_VYLT - 12_500_000_000 - 10 * MOTES_PER_VYLT - 2 * DEFAULT_FEE_MOTES
         );
         assert_eq!(bob_after.public_nonce, 2);
+
+        ctrl.lock();
+        assert_eq!(ctrl.synced_note_count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

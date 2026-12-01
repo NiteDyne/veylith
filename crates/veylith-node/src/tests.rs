@@ -167,6 +167,7 @@ fn http_onion_endpoint_blocks_ssrf_to_unknown_target_and_rejects_replay() {
         faucet_cooldown_secs: 60,
         max_faucet_vylt: 100,
         validator_slots: None,
+        ..NodeConfig::default()
     };
     let mut entry = NodeEngine::new_with_config(testnet_cfg.clone(), None).unwrap();
     let other = NodeEngine::new_with_config(testnet_cfg, None).unwrap();
@@ -348,6 +349,7 @@ fn testnet_mode_blocks_demo_routes_and_rate_limits_faucet() {
                 faucet_cooldown_secs: 60,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -404,6 +406,7 @@ fn multi_node_p2p_testnet_propagates_tx_and_converges_roots() {
         faucet_cooldown_secs: 0,
         max_faucet_vylt: 100,
         validator_slots: None,
+        ..NodeConfig::default()
     };
     let node1 = Arc::new(RwLock::new(
         NodeEngine::new_with_config(cfg.clone(), None).expect("boot node 1"),
@@ -479,6 +482,7 @@ fn testnet_blocks_unauth_ops_float_drain_csrf_and_dns_rebinding() {
                 faucet_cooldown_secs: 60,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -591,6 +595,7 @@ fn testnet_blocks_unauth_ops_float_drain_csrf_and_dns_rebinding() {
             faucet_cooldown_secs: 60,
             max_faucet_vylt: 100,
             validator_slots: None,
+            ..NodeConfig::default()
         },
         None,
     )
@@ -660,6 +665,7 @@ fn batch_rpc_accepts_json_and_binary_and_blocks_testnet_ops_drain() {
                 faucet_cooldown_secs: 0,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -842,6 +848,7 @@ fn multi_operator_four_validator_nodes_reach_quorum_via_p2p_headers() {
             faucet_cooldown_secs: 0,
             max_faucet_vylt: 100,
             validator_slots: Some(vec![slot]),
+            ..NodeConfig::default()
         };
         let engine = Arc::new(RwLock::new(
             NodeEngine::new_with_config(cfg, None).expect("boot operator node"),
@@ -971,6 +978,7 @@ fn multi_operator_quorum_converges_over_quic_p2p() {
             faucet_cooldown_secs: 0,
             max_faucet_vylt: 100,
             validator_slots: Some(slots),
+            ..NodeConfig::default()
         };
         let engine = Arc::new(RwLock::new(
             NodeEngine::new_with_config(cfg, None).expect("boot QUIC operator node"),
@@ -1068,6 +1076,7 @@ fn https_and_wss_rpc_with_domain_fronting_and_host_enforcement() {
                 faucet_cooldown_secs: 0,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -1220,6 +1229,7 @@ fn bridge_directory_announce_fetch_and_rate_limiting_over_rpc() {
             faucet_cooldown_secs: 0,
             max_faucet_vylt: 1,
             validator_slots: None,
+            ..NodeConfig::default()
         },
         None,
     )
@@ -1616,13 +1626,22 @@ fn notes_snapshot_pagination_and_http_query_params() {
 
     let full = node.notes_snapshot();
     assert_eq!(full.outputs.len(), 3);
+    assert_eq!(full.from_leaf, 0);
+    assert_eq!(full.total_outputs, 3);
+    assert!(!full.has_more);
 
     let mid = node.notes_snapshot_range(1, Some(1));
     assert_eq!(mid.outputs.len(), 1);
     assert_eq!(mid.outputs[0].leaf_index, 1);
+    assert_eq!(mid.from_leaf, 1);
+    assert_eq!(mid.total_outputs, 3);
+    assert!(mid.has_more);
 
     let empty = node.notes_snapshot_range(99, Some(10));
     assert!(empty.outputs.is_empty());
+    assert_eq!(empty.from_leaf, 3);
+    assert_eq!(empty.total_outputs, 3);
+    assert!(!empty.has_more);
 
     let engine = Arc::new(RwLock::new(node));
     let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
@@ -1633,6 +1652,16 @@ fn notes_snapshot_pagination_and_http_query_params() {
     assert_eq!(page.outputs.len(), 2);
     assert_eq!(page.outputs[0].leaf_index, 1);
     assert_eq!(page.outputs[1].leaf_index, 2);
+    assert_eq!(page.from_leaf, 1);
+    assert_eq!(page.total_outputs, 3);
+    assert!(!page.has_more);
+
+    let (st_default, body_default) = http_get_raw(addr, "/api/notes");
+    assert_eq!(st_default, 200);
+    let default_page: NotesResponse = serde_json::from_str(&body_default).unwrap();
+    assert_eq!(default_page.outputs.len(), 3);
+    assert_eq!(default_page.total_outputs, 3);
+    assert!(!default_page.has_more);
 
     let (st_zero, _) = http_get_raw(addr, "/api/notes?limit=0");
     assert_eq!(st_zero, 400);
@@ -1663,6 +1692,7 @@ fn multi_operator_conflicting_double_spend_converges_identically_via_dag_order()
             faucet_cooldown_secs: 0,
             max_faucet_vylt: 100,
             validator_slots: Some(vec![idx]),
+            ..NodeConfig::default()
         };
         let engine = Arc::new(RwLock::new(
             NodeEngine::new_with_config(cfg, None).expect("boot operator node"),
@@ -1904,6 +1934,7 @@ fn rollover_epoch_settles_live_validator_rewards() {
         faucet_cooldown_secs: 0,
         max_faucet_vylt: 1,
         validator_slots: None,
+        epoch_rounds: Some(64),
     };
 
     let mut engine = NodeEngine::new_with_store(cfg.clone(), Some(store), validators.clone())
@@ -1931,6 +1962,14 @@ fn rollover_epoch_settles_live_validator_rewards() {
 
     // Crash-safe restart preserves the active epoch and round counter without skipping ahead.
     let store2 = Arc::new(RedbLedgerStore::open(&dir).expect("reopen redb"));
+    let mismatch_cfg = NodeConfig {
+        epoch_rounds: Some(128),
+        ..cfg.clone()
+    };
+    assert!(
+        NodeEngine::new_with_store(mismatch_cfg, Some(store2.clone()), validators.clone()).is_err(),
+        "reloading with mismatched epoch_rounds must fail"
+    );
     let reopened =
         NodeEngine::new_with_store(cfg, Some(store2), validators).expect("reload node from redb");
     assert_eq!(reopened.epoch, 2);
@@ -1944,7 +1983,11 @@ fn rollover_epoch_settles_live_validator_rewards() {
 
 #[test]
 fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
-    use veylith_crypto::TrapdoorValidatorKey;
+    use veylith_crypto::{format_transparent_address, TransparentKeypair, TrapdoorValidatorKey};
+    use veylith_ledger::{
+        compute_transparent_tx_binding, compute_unshield_tx_binding, ShieldedSpend,
+        TransparentOutput, TRANSPARENT_TX_SIG_DOMAIN,
+    };
     use veylith_storage::{LedgerStore, RedbLedgerStore, StorageError};
 
     let dir = std::env::temp_dir().join(format!("veylith_node_wal_restart_{}", std::process::id()));
@@ -1962,6 +2005,7 @@ fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
         faucet_cooldown_secs: 0,
         max_faucet_vylt: 100,
         validator_slots: None,
+        epoch_rounds: Some(64),
     };
 
     let mut engine = NodeEngine::new_with_store(cfg.clone(), Some(store), validators.clone())
@@ -1978,6 +2022,86 @@ fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
         .faucet_shield("wal-user", &user_addr, 25)
         .expect("testnet Shield faucet succeeds");
     assert!(!faucet_res.tx_digest.is_empty());
+
+    // Submit Unshield + Transparent exchange txs before advancing round and restarting.
+    let exch_deposit = TransparentKeypair::generate(&mut rng);
+    let exch_hot = TransparentKeypair::generate(&mut rng);
+    let item0 = engine.ledger.committed_outputs[0].clone();
+    let (spend_sk0, shared0) = user.recover_output(&item0.output.stealth).unwrap();
+    let dec0 = decrypt_note_memo(shared0, &item0.output.stealth, &item0.output.memo).unwrap();
+    let anchor0 = engine.ledger.accumulator.root();
+    let mp0 = engine.ledger.accumulator.prove(item0.leaf_index).unwrap();
+    let fee = DEFAULT_FEE_MOTES;
+    let unshield_amt = 10 * MOTES_PER_VYLT;
+    let chg_amt = dec0.value_motes - unshield_amt - fee;
+    let (st_c, sh_c) = derive_stealth_output(&user.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_c = random_scalar(&mut rng);
+    let (cm_c, rp_c) = RangeProof64::prove(&mut rng, chg_amt, b_c);
+    let chg_out = ShieldedOutput::new(
+        st_c,
+        cm_c,
+        rp_c,
+        encrypt_note_memo(sh_c, &st_c, chg_amt, b_c, "wal-chg"),
+    );
+    let t_out = TransparentOutput {
+        to_pubkey: exch_deposit.public_key(),
+        amount_motes: unshield_amt,
+        memo_tag: Some(111_222),
+    };
+    let prov_nf = derive_key_image_nullifier(spend_sk0, &item0.output.commitment_hash);
+    let bind_un = compute_unshield_tx_binding(
+        anchor0,
+        &[(item0.output.commitment_hash, prov_nf)],
+        &[chg_out.commitment_hash],
+        std::slice::from_ref(&t_out),
+        fee,
+    );
+    let (nf0, sa0) = prove_spend_auth(&mut rng, spend_sk0, &item0.output.commitment_hash, &bind_un);
+    let unshield_vtx = VerifiedCryptoTx::verify(VeyTx::Unshield {
+        anchor_root: anchor0,
+        inputs: vec![ShieldedSpend {
+            asset_id: item0.output.asset_id,
+            stealth: item0.output.stealth,
+            value_commit: item0.output.value_commit,
+            memo_digest: item0.output.memo.digest(),
+            nullifier: nf0,
+            membership_proof: mp0,
+            spend_auth: sa0,
+        }],
+        shielded_change: vec![chg_out],
+        transparent_outputs: vec![t_out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b_c - dec0.blinding, &bind_un),
+    })
+    .unwrap();
+    let (unshield_res, _) = engine
+        .submit_public_tx_verified_deferred(unshield_vtx)
+        .expect("testnet unshield succeeds");
+
+    let trans_out = TransparentOutput {
+        to_pubkey: exch_hot.public_key(),
+        amount_motes: 4 * MOTES_PER_VYLT,
+        memo_tag: Some(333_444),
+    };
+    let bind_tr = compute_transparent_tx_binding(
+        &exch_deposit.public_key(),
+        0,
+        std::slice::from_ref(&trans_out),
+        fee,
+    );
+    let (tr_r, tr_s) = exch_deposit.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &bind_tr);
+    let trans_vtx = VerifiedCryptoTx::verify(VeyTx::Transparent {
+        from_pubkey: exch_deposit.public_key(),
+        nonce: 0,
+        outputs: vec![trans_out],
+        fee_motes: fee,
+        sig_r: tr_r,
+        sig_s: tr_s,
+    })
+    .unwrap();
+    let (trans_res, _) = engine
+        .submit_public_tx_verified_deferred(trans_vtx)
+        .expect("testnet transparent sweep succeeds");
 
     engine.advance_round(&[]).expect("advance round");
 
@@ -2016,6 +2140,8 @@ fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
     );
 
     let before = engine.state_snapshot();
+    let dep_before = engine.transparent_account_snapshot(&exch_deposit.public_key());
+    let hot_before = engine.transparent_account_snapshot(&exch_hot.public_key());
     drop(engine);
 
     let store2 = Arc::new(RedbLedgerStore::open(&dir).expect("reopen redb"));
@@ -2057,6 +2183,36 @@ fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
         serde_json::to_vec(&before.tx_log).unwrap()
     );
 
+    let srv = Arc::new(RwLock::new(reopened));
+    let (addr, _srv_handle) = spawn_http_server("127.0.0.1:0", srv).expect("bind reopened server");
+
+    for (label, digest_hex) in [
+        ("Shield", &faucet_res.tx_digest),
+        ("Unshield", &unshield_res.tx_digest),
+        ("Public Transfer", &trans_res.tx_digest),
+    ] {
+        let (st, body) = http_get_raw(addr, &format!("/api/tx?digest={digest_hex}"));
+        assert_eq!(st, 200, "GET /api/tx missing {label} after restart: {body}");
+        let rec: FinalizedTxRecord = serde_json::from_str(&body).unwrap();
+        assert_eq!(rec.kind, label);
+    }
+
+    let dep_addr = format_transparent_address(&exch_deposit.public_key());
+    let (st_dep, body_dep) = http_get_raw(addr, &format!("/api/account?address={dep_addr}"));
+    assert_eq!(st_dep, 200);
+    let dep_after: TransparentAccountResponse = serde_json::from_str(&body_dep).unwrap();
+    assert_eq!(dep_after.balance_motes, dep_before.balance_motes);
+    assert_eq!(dep_after.nonce, 1);
+    assert_eq!(dep_after.recent_txs.len(), dep_before.recent_txs.len());
+
+    let hot_addr = format_transparent_address(&exch_hot.public_key());
+    let (st_hot, body_hot) = http_get_raw(addr, &format!("/api/account?address={hot_addr}"));
+    assert_eq!(st_hot, 200);
+    let hot_after: TransparentAccountResponse = serde_json::from_str(&body_hot).unwrap();
+    assert_eq!(hot_after.balance_motes, hot_before.balance_motes);
+    assert_eq!(hot_after.nonce, 0);
+    assert_eq!(hot_after.recent_txs[0].memo_tag, Some(333_444));
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2071,6 +2227,7 @@ fn http_enforces_per_route_body_limits_and_concurrent_rwlock_reads() {
                 faucet_cooldown_secs: 0,
                 max_faucet_vylt: 100,
                 validator_slots: None,
+                ..NodeConfig::default()
             },
             None,
         )
@@ -2087,13 +2244,29 @@ fn http_enforces_per_route_body_limits_and_concurrent_rwlock_reads() {
     )
     .expect("spawn http server");
 
-    // /api/faucet enforces the 16 KiB route limit well below the global 2 MiB limit.
+    // /api/faucet enforces the 16 KiB route limit well below the global 4 MiB limit.
     let huge = "a".repeat(20 * 1024);
     let oversized_body = format!(r#"{{"address":"{huge}","amount_vylt":1}}"#);
     let (status_413, _) = http_post_raw(addr, "/api/faucet", &oversized_body);
     assert_eq!(
         status_413, 413,
         "expected HTTP 413 for oversized faucet payload"
+    );
+
+    // /api/tx enforces its tightened 512 KiB limit and /api/onion enforces 64 KiB.
+    let over_tx = vec![b'x'; 600 * 1024];
+    let (tx_413, _) = http_post_bytes(addr, "/api/tx", "application/octet-stream", &over_tx);
+    assert_eq!(
+        tx_413, 413,
+        "expected HTTP 413 for >512 KiB /api/tx payload"
+    );
+
+    let over_onion = vec![b'y'; 80 * 1024];
+    let (onion_413, _) =
+        http_post_bytes(addr, "/api/onion", "application/octet-stream", &over_onion);
+    assert_eq!(
+        onion_413, 413,
+        "expected HTTP 413 for >64 KiB /api/onion payload"
     );
 
     // Hold a shared RwLock read guard across a concurrent GET /api/state request.
@@ -2107,4 +2280,85 @@ fn http_enforces_per_route_body_limits_and_concurrent_rwlock_reads() {
         state_body.contains("transparent_pool_motes"),
         "expected state payload, got: {state_body}"
     );
+}
+
+#[test]
+fn epoch_rounds_defaults_and_p2p_cursor_gap_telemetry() {
+    use veylith_net::{DandelionConfig, P2pNode};
+
+    let demo = NodeEngine::new(20261125).expect("boot demo node");
+    assert_eq!(demo.epoch_rounds, DEFAULT_DEMO_EPOCH_ROUNDS);
+    assert_eq!(
+        demo.health_snapshot().epoch_rounds,
+        DEFAULT_DEMO_EPOCH_ROUNDS
+    );
+
+    let testnet_cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: false,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 1,
+        validator_slots: None,
+        epoch_rounds: None,
+    };
+    let testnet = NodeEngine::new_with_config(testnet_cfg.clone(), None).expect("boot testnet");
+    assert_eq!(testnet.epoch_rounds, DEFAULT_TESTNET_EPOCH_ROUNDS);
+    assert_eq!(
+        testnet.health_snapshot().epoch_rounds,
+        DEFAULT_TESTNET_EPOCH_ROUNDS
+    );
+
+    assert!(NodeEngine::new_with_config(
+        NodeConfig {
+            epoch_rounds: Some(2),
+            ..testnet_cfg.clone()
+        },
+        None,
+    )
+    .is_err());
+    assert!(NodeEngine::new_with_config(
+        NodeConfig {
+            epoch_rounds: Some(100_000),
+            ..testnet_cfg.clone()
+        },
+        None,
+    )
+    .is_err());
+
+    let engine = Arc::new(RwLock::new(testnet));
+    let p2p = Arc::new(
+        P2pNode::spawn(
+            "127.0.0.1:0",
+            777,
+            1,
+            DandelionConfig::default(),
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+    engine.write().unwrap().attach_p2p(Arc::clone(&p2p));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sync_handle = spawn_p2p_sync_loop(Arc::clone(&engine), Arc::clone(&shutdown));
+    engine
+        .write()
+        .unwrap()
+        .record_p2p_sync_gap(true, false, true);
+
+    let (addr, _http) = spawn_http_server("127.0.0.1:0", Arc::clone(&engine)).expect("bind http");
+    let (st, health_body) = http_get_raw(addr, "/api/health");
+    assert_eq!(st, 200);
+    let health: HealthResponse = serde_json::from_str(&health_body).unwrap();
+    assert_eq!(health.epoch_rounds, DEFAULT_TESTNET_EPOCH_ROUNDS);
+    assert_eq!(health.p2p_sync_gaps, 1);
+    assert!(health.needs_state_sync);
+
+    shutdown.store(true, Ordering::Release);
+    let _ = sync_handle.join();
+    drop(_http);
+    drop(engine);
+    if let Some(mut inner) = Arc::into_inner(p2p) {
+        inner.shutdown();
+    }
 }

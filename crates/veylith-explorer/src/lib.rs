@@ -83,6 +83,15 @@ impl ExplorerProxy {
         })
     }
 
+    /// Proxies one bounded `GET /api/notes?from_leaf=...&limit=...` page without populating full-chain cache.
+    pub fn fetch_notes_page(
+        &self,
+        from_leaf: usize,
+        limit: usize,
+    ) -> Result<NotesResponse, String> {
+        self.client.fetch_notes_page(from_leaf, limit)
+    }
+
     /// Returns cached or fresh `GET /api/health` from the upstream node.
     pub fn fetch_health(&self) -> Result<HealthResponse, String> {
         Self::cached_fetch(&self.health_cache, self.cache_ttl, || {
@@ -115,6 +124,12 @@ impl ExplorerProxy {
     }
 }
 
+fn explorer_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+}
+
 fn handle_explorer_request(
     req: http::HttpRequest,
     stream: &mut http::ServerStream,
@@ -138,10 +153,46 @@ fn handle_explorer_request(
             Ok(s) => http::json_ok(stream, &s),
             Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
         },
-        ("GET", "/api/notes") => match proxy.fetch_notes() {
-            Ok(n) => http::json_ok(stream, &n),
-            Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
-        },
+        ("GET", "/api/notes") => {
+            let from_leaf_param = match explorer_query_param(&req.query, "from_leaf") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return http::json_err(
+                            stream,
+                            "400 Bad Request",
+                            "invalid from_leaf query parameter",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let limit_param = match explorer_query_param(&req.query, "limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        return http::json_err(
+                            stream,
+                            "400 Bad Request",
+                            "invalid limit query parameter",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let res = if from_leaf_param.is_some() || limit_param.is_some() {
+                proxy.fetch_notes_page(
+                    from_leaf_param.unwrap_or(0),
+                    limit_param.unwrap_or(veylith_node::DEFAULT_NOTES_PAGE_LIMIT),
+                )
+            } else {
+                proxy.fetch_notes()
+            };
+            match res {
+                Ok(n) => http::json_ok(stream, &n),
+                Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
+            }
+        }
         ("GET", "/api/account") => {
             let addr = req
                 .query
@@ -284,6 +335,7 @@ mod tests {
                     faucet_cooldown_secs: 0,
                     max_faucet_vylt: 100,
                     validator_slots: None,
+                    ..NodeConfig::default()
                 },
                 None,
             )
@@ -329,6 +381,25 @@ mod tests {
         let (s_notes, notes_resp) = http_raw(exp_addr, "GET", "/api/notes", None);
         assert_eq!(s_notes, 200);
         assert!(notes_resp.contains("commitment_hash"));
+
+        // Verify paginated /api/notes proxy forwarding and input validation.
+        client
+            .request_faucet(&alice_addr, 10)
+            .expect("second claim");
+        let (s_page, page_resp) = http_raw(exp_addr, "GET", "/api/notes?from_leaf=0&limit=1", None);
+        assert_eq!(s_page, 200);
+        let page_body = page_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&page_resp);
+        let parsed_page: NotesResponse = serde_json::from_str(page_body).unwrap();
+        assert_eq!(parsed_page.outputs.len(), 1);
+        assert_eq!(parsed_page.from_leaf, 0);
+        assert_eq!(parsed_page.total_outputs, 2);
+        assert!(parsed_page.has_more);
+
+        let (s_bad_limit, _) = http_raw(exp_addr, "GET", "/api/notes?limit=0", None);
+        assert_eq!(s_bad_limit, 400);
 
         let verify_body = serde_json::to_string(&VerifyDisclosureRequest {
             leaf_index: owned[0].leaf_index,
@@ -384,6 +455,7 @@ mod tests {
                     faucet_cooldown_secs: 0,
                     max_faucet_vylt: 100,
                     validator_slots: None,
+                    ..NodeConfig::default()
                 },
                 None,
             )
