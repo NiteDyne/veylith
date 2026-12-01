@@ -2362,3 +2362,113 @@ fn epoch_rounds_defaults_and_p2p_cursor_gap_telemetry() {
         inner.shutdown();
     }
 }
+
+#[test]
+fn http_rejects_duplicate_host_origin_and_ws_fragment_flood() {
+    use std::io::Cursor;
+
+    let engine = Arc::new(RwLock::new(
+        NodeEngine::new_with_config(
+            NodeConfig {
+                seed: 20261125,
+                mode: NodeMode::Testnet,
+                enable_faucet: true,
+                faucet_cooldown_secs: 0,
+                max_faucet_vylt: 100,
+                validator_slots: None,
+                ..NodeConfig::default()
+            },
+            None,
+        )
+        .expect("boot node"),
+    ));
+    let (addr, _http) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+
+    let send_raw = |raw_req: String| -> String {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    let dup_host_resp = send_raw(format!(
+        "GET /api/health HTTP/1.1\r\nHost: {addr}\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        dup_host_resp.starts_with("HTTP/1.1 400"),
+        "expected HTTP 400 on duplicate Host header, got: {dup_host_resp}"
+    );
+
+    let dup_origin_resp = send_raw(format!(
+        "POST /api/faucet HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    ));
+    assert!(
+        dup_origin_resp.starts_with("HTTP/1.1 400"),
+        "expected HTTP 400 on duplicate Origin header, got: {dup_origin_resp}"
+    );
+
+    let mut ws_bytes = Vec::with_capacity(2 * 66);
+    ws_bytes.extend_from_slice(&[http::ws::OP_BINARY, 0x00]);
+    for _ in 0..64 {
+        ws_bytes.extend_from_slice(&[http::ws::OP_CONT, 0x00]);
+    }
+    ws_bytes.extend_from_slice(&[0x80 | http::ws::OP_CONT, 0x00]);
+    let mut cursor = Cursor::new(ws_bytes);
+    let err = http::ws::read_ws_frame(&mut cursor, 4096, false)
+        .expect_err("65-fragment WebSocket message must be rejected");
+    assert!(err.contains("fragment"), "unexpected ws error: {err}");
+}
+
+#[test]
+fn unreferenced_manifest_spam_cannot_evict_active_dag_manifest() {
+    use veylith_consensus::compute_batch_root;
+
+    let cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: Some(vec![0, 1, 2]),
+        epoch_rounds: Some(64),
+    };
+    let mut engine = NodeEngine::new_with_config(cfg, None).expect("boot quorum-slot node");
+
+    let mut rng = DeterministicRng::from_seed(7878);
+    let user = StealthKeypair::generate(&mut rng);
+    let user_addr = format!(
+        "{}:{}",
+        encode_hex(&user.address().view_pk),
+        encode_hex(&user.address().spend_pk)
+    );
+    let _ = engine
+        .faucet_shield("spam-guard", &user_addr, 20)
+        .expect("submit tx while commit depth pending");
+
+    let (before, before_txs) = engine.uncommitted_manifests_and_txs();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before_txs.len(), 1);
+    let protected_root = before[0].0;
+
+    let mut spam = Vec::with_capacity(MAX_BATCH_MANIFESTS + 32);
+    for i in 0..(MAX_BATCH_MANIFESTS + 32) {
+        let mut d = [0u8; 32];
+        d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        d[8] = 0xA5;
+        let root = compute_batch_root(&[d]);
+        spam.push((root, vec![d]));
+    }
+    for chunk in spam.chunks(256) {
+        engine.apply_remote_manifests(chunk.to_vec());
+    }
+
+    let (after, after_txs) = engine.uncommitted_manifests_and_txs();
+    assert!(
+        after.iter().any(|(r, _)| *r == protected_root),
+        "active DAG header manifest was evicted by unreferenced manifest spam"
+    );
+    assert_eq!(after_txs.len(), 1);
+}

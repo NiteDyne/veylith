@@ -1157,6 +1157,33 @@ fn quic_mtls_authenticates_pinned_peers_and_blocks_mitm_impersonation() {
     assert_eq!(err, Err(NetError::InvalidHandshake));
     assert!(node_a.peer_score(&addr_b) < 0);
 
+    // Non-loopback inbound IP pin applies across ephemeral source ports, and TOFU fails closed at cap.
+    let pinned = Mutex::new(HashMap::from([(
+        "203.0.113.10:9000".parse().unwrap(),
+        [0xAA; 32],
+    )]));
+    let tofu = Mutex::new(HashMap::new());
+    let eph_addr: SocketAddr = "203.0.113.10:41234".parse().unwrap();
+    assert_eq!(
+        quic::check_peer_identity_against_pins(eph_addr, [0xAA; 32], &pinned, &tofu, false),
+        Ok([0xAA; 32])
+    );
+    assert_eq!(
+        quic::check_peer_identity_against_pins(eph_addr, [0xBB; 32], &pinned, &tofu, false),
+        Err(NetError::InvalidHandshake)
+    );
+    for idx in 0..512u16 {
+        let addr = SocketAddr::from(([198, 51, 100, (idx / 250) as u8], 10000 + idx));
+        assert!(
+            quic::check_peer_identity_against_pins(addr, [0x11; 32], &pinned, &tofu, true).is_ok()
+        );
+    }
+    let overflow_addr: SocketAddr = "198.51.100.99:19999".parse().unwrap();
+    assert_eq!(
+        quic::check_peer_identity_against_pins(overflow_addr, [0x11; 32], &pinned, &tofu, true),
+        Err(NetError::InvalidHandshake)
+    );
+
     node_a.shutdown();
     node_b.shutdown();
 }

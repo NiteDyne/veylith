@@ -20,6 +20,7 @@ pub const MAX_CONNS_PER_IP: usize = 8;
 const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_TLS_PEM_BYTES: u64 = 1024 * 1024;
 pub(crate) const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WS_MAX_CONN_LIFETIME: Duration = Duration::from_secs(300);
 
 /// Bounded pure-Rust RFC 6455 WebSocket and compact RPC envelope helpers.
 pub mod ws {
@@ -33,6 +34,7 @@ pub mod ws {
     pub const OP_PONG: u8 = 0xA;
     const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     const MAX_WS_PATH_BYTES: usize = 4096;
+    const MAX_WS_FRAGMENTS: usize = 64;
 
     /// Decoded single WebSocket message.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +152,7 @@ pub mod ws {
     ) -> Result<WsFrame, String> {
         let mut assembled_opcode: Option<u8> = None;
         let mut assembled = Vec::new();
+        let mut fragments = 0usize;
         loop {
             let mut head = [0u8; 2];
             read_exact_or_err(reader, &mut head)?;
@@ -221,6 +224,10 @@ pub mod ws {
                     opcode,
                     payload: chunk,
                 });
+            }
+            fragments = fragments.saturating_add(1);
+            if fragments > MAX_WS_FRAGMENTS {
+                return Err(String::from("WebSocket fragment count exceeds limit"));
             }
 
             if opcode == OP_CONT {
@@ -795,6 +802,8 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
     }
 
     let mut content_length: Option<usize> = None;
+    let mut seen_host = false;
+    let mut seen_origin = false;
     let mut headers = Vec::new();
     for line in lines {
         let trimmed = line.trim();
@@ -816,6 +825,18 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
             return Err(HttpHeadError::Malformed(
                 "invalid control character in HTTP header",
             ));
+        }
+        if key.eq_ignore_ascii_case("host") {
+            if seen_host {
+                return Err(HttpHeadError::Malformed("duplicate Host header"));
+            }
+            seen_host = true;
+        }
+        if key.eq_ignore_ascii_case("origin") {
+            if seen_origin {
+                return Err(HttpHeadError::Malformed("duplicate Origin header"));
+            }
+            seen_origin = true;
         }
         if key.eq_ignore_ascii_case("transfer-encoding") {
             return Err(HttpHeadError::Unsupported(

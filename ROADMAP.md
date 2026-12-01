@@ -5,9 +5,9 @@
 
 ---
 
-## Baseline Completed in `v0.1.0-alpha`
+## Baseline Completed in `v0.1.0-alpha` + Gate 0
 
-- **12-Crate Rust Workspace & CI:** `unsafe_code = "forbid"` and `clippy::all = "warn"` enforced workspace-wide in `Cargo.toml`, uniform `rustfmt`, `135` unit tests passing, plus Linux (`ubuntu-latest`) & Windows (`windows-latest`) GitHub Actions CI (`ci.yml`) and cross-platform tagged release packaging (`release.yml`).
+- **12-Crate Rust Workspace & CI:** `unsafe_code = "forbid"` and `clippy::all = "warn"` enforced workspace-wide in `Cargo.toml`, uniform `rustfmt`, `155` unit and integration tests passing across 12 crates, plus Linux (`ubuntu-latest`) & Windows (`windows-latest`) GitHub Actions CI (`ci.yml`) and cross-platform tagged release packaging (`release.yml`).
 - **Dual-Lane Confidential & Exchange-Ready Ledger (`veylith-crypto`, `veylith-ledger`):**
   - Ristretto255 DKSAP-v2 stealth addresses, Pedersen `ValueCommitment`s, 64-bit `RangeProof64` Bulletproofs, 1-of-64 `triptych` ring proofs (`VeyTx::RingShielded`), unified `U` nullifier key images preventing cross-mode double-spending, ECVRF beacons, and 2..4-hop Sphinx onions.
   - Exchange-compatible transparent account lane (`TransparentKeypair`, alpha hex `vylt_t...` addresses, `derive_child` HD sub-addresses, `VeyTx::{Transparent, Unshield, Shield}`, `memo_tag: Option<u64>`, `GET /api/account`, `GET /api/tx?digest=...`).
@@ -36,25 +36,25 @@ Upgrading shielded *inputs* (hiding spent note leaf indices on `Unshield` and mo
 
 ---
 
-## Gate 0: Pre-Testnet Architectural & Stability Repair (Mandatory Before Public Testnet)
+## Gate 0: Pre-Testnet Architectural & Stability Repair (Completed & Verified)
 
-No public multi-operator testnet or new L1 feature track ships until these core correctness, restart-safety, and scaling blockers are resolved:
+All Gate 0 correctness, restart-safety, scaling, and post-Gate-0 security hardening controls are implemented and verified across the workspace:
 
 1. **Decouple Consensus Ordering from Execution (`veylith-node`, `veylith-consensus`):**
-   - Remove eager `LedgerState::apply_verified_tx` execution upon HTTP or P2P arrival (`submit_verified_tx_deferred`, `submit_verified_batch_deferred`, `apply_external_verified_batch`).
-   - Enforce a single deterministic state-machine replication pipeline across all replicas: `Mempool -> DagHeader (available batch payload) -> try_commit_anchors -> VeyDag::ordered_causal_history -> Deterministic LedgerState Transition`.
-2. **Crash-Safe Validator Restart & Persistent Exchange History (`veylith-node`, `veylith-storage`):**
-   - Remove the unilateral `rollover_epoch()` call during persisted node restart (`assemble_and_warmup`), so restarting nodes stay synchronized on the network epoch.
-   - Persist a crash-safe `(epoch, round, signed_header_digest)` anti-equivocation WAL in `RedbLedgerStore` to eliminate restart self-slashing, alongside persistent `tx_by_digest` and `transparent_history` indexes so restarts never wipe `GET /api/tx` or `GET /api/account` exchange history.
-3. **Bounded State, Paginated Sync & Epoch Settlement (`veylith-ledger`, `veylith-node`, `veylith-wallet`):**
-   - Replace unpaginated `GET /api/notes` snapshots (`notes_snapshot` double-serialization + per-poll `demo_wallets` decryption under `24 MiB` `MAX_HTTP_BODY_BYTES`) with cursor-based delta sync (`GET /api/notes?from_leaf=...&limit=...`) and incremental client `MerkleAccumulator` updates instead of rebuilding from leaf `0`.
-   - Bound `LedgerState.valid_roots` to a sliding finality window, drop the full historical `valid_roots` array from `GET /api/state`, tune `EPOCH_ROUNDS` (currently `64`) for live networks, and wire `LedgerState::settle_epoch_rewards` into epoch rollover so active validators settle emissions and tips.
+   - Removed eager `LedgerState::apply_verified_tx` execution upon HTTP or P2P arrival.
+   - Enforced one deterministic replication pipeline across all replicas: `Mempool -> DagHeader (available BatchManifest payload) -> try_commit_anchors -> VeyDag::ordered_causal_history -> Deterministic LedgerState Transition`, returning HTTP `202 Accepted` for multi-operator transactions awaiting quorum finalization and protecting unexecuted manifests and pending transactions from eviction under P2P spam (`insert_bounded_entry_protected`).
+2. **Crash-Safe Validator Restart & Persistent Exchange History (`veylith-node`, `veylith-storage`, `veylith-consensus`):**
+   - Removed the unilateral `rollover_epoch()` call on restart (`assemble_and_warmup`), persisting full `PersistedConsensusState` (`MAX_CONSENSUS_STATE_BYTES = 64 MiB` cap + MAC verification) to resume exact `(epoch, next_round)` and `faucet_next_nonce`, including immediate checkpoints on single-tx commits.
+   - Added `RedbLedgerStore` and `FileLedgerStore` `(epoch, round, author, header_digest)` anti-equivocation WALs checked and persisted strictly before trapdoor signing (`DagHeader::compute_digest`), alongside persistent `tx_by_digest` and `transparent_history` indexes for `GET /api/tx` and `GET /api/account`.
+3. **Bounded State, Paginated Sync & Epoch Settlement (`veylith-ledger`, `veylith-node`, `veylith-wallet`, `veylith-explorer`, `veylith-desktop`):**
+   - Replaced unbounded `/api/notes` dumps with paginated cursor sync (`DEFAULT_NOTES_PAGE_LIMIT = 512`, `MAX_NOTES_PAGE_LIMIT = 1_024`, direct slice reads, demo-only scan gating, clamped `ExplorerProxy::fetch_notes_page`) plus incremental `NoteSyncState` client `MerkleAccumulator` updates and reset recovery.
+   - Bounded `LedgerState.valid_roots` to a `512`-root sliding finality window with authenticated `redb` ordering, replaced `GET /api/state`'s root array with `valid_root_count`, made epoch lengths configurable (`DEFAULT_TESTNET_EPOCH_ROUNDS = 1_024`, `DEFAULT_DEMO_EPOCH_ROUNDS = 64`, `--epoch-rounds`), and wired `LedgerState::settle_epoch_rewards` into epoch rollover.
 4. **P2P Cursor Safety, QUIC Peer Authentication & RPC DoS Isolation (`veylith-net`, `veylith-node`):**
-   - Return `(items, next_cursor, dropped_gap)` from bounded `veylith-net` queues (`received_txs_since` / `received_headers_since`) so `spawn_p2p_sync_loop` detects ring-buffer evictions (`MAX_TRACKED_TXS` / `MAX_TRACKED_HEADERS`) and triggers state sync rather than desynchronizing.
-   - Authenticate persistent peer identities on `P2pTransport::Quic` (replacing accept-any self-signed `"localhost"` certs with `with_no_client_auth()`) so active MITM attackers cannot intercept Dandelion++ stem relays.
-   - Lower `MAX_CONNS_PER_IP` (currently `32` vs `MAX_CONCURRENT_CONNS = 64`), enforce per-route HTTP body limits, and replace coarse `Arc<Mutex<NodeEngine>>` contention on read endpoints with snapshot / `RwLock` separation.
-5. **Deprecate `VeyTx::Mixed` from Public RPC & Faucet:**
-   - Retire `VeyTx::Mixed` from live RPC/gossip (`allow_external_gossip_tx` special-casing) and execute testnet faucet grants as standard signed `VeyTx::Shield` transactions from a dedicated transparent faucet keypair.
+   - Added `(items, next_cursor, dropped_gap)` ring-buffer cursor APIs (`received_txs_since_with_cursor`, `received_manifests_since_with_cursor`, `received_headers_since_with_cursor`), `HealthResponse` gap telemetry (`p2p_sync_gaps`, `needs_state_sync`), and immediate rebroadcast recovery in `spawn_p2p_sync_loop`.
+   - Enforced mandatory TLS 1.3 mTLS client certificates (`P2pClientCertVerifier`) on `P2pTransport::Quic`, Ed25519 identity certificates (`--quic-peer` fingerprint pins), inbound non-loopback IP-pin enforcement across ephemeral ports with peer penalties, and a fail-closed `MAX_TOFU_PEERS = 512` cap.
+   - Lowered `MAX_CONNS_PER_IP` from `32` to `8`, lowered `MAX_HTTP_BODY_BYTES` to `4 MiB`, enforced per-route HTTP/WebSocket limits (`node_route_max_body_bytes`), rejected duplicate `Host`/`Origin` headers, bounded WebSocket connections (`MAX_WS_FRAGMENTS = 64`, `WS_MAX_CONN_LIFETIME = 300s`, `64` max consecutive pings), and moved HTTP/RPC/P2P reads onto `Arc<RwLock<NodeEngine>>`.
+5. **Retire `VeyTx::Mixed` from Testnet Ingress & Faucet:**
+   - Rejected `VeyTx::Mixed` unconditionally in `NodeMode::Testnet` across `/api/tx`, `/api/tx/batch`, `/api/onion`, `allow_external_gossip_tx`, and `submit_verified_tx_deferred`, executing testnet faucet claims as signed `VeyTx::Shield` transactions from a deterministic `OpsGasFloat`-funded `TransparentKeypair`.
 
 ---
 
@@ -62,11 +62,10 @@ No public multi-operator testnet or new L1 feature track ships until these core 
 
 1. **Hidden-Index `VeyTx::Unshield` & Finite `v1` ECC Freeze:**
    - Upgrade `VeyTx::Unshield` inputs (`veylith-ledger`, `veylith-wallet`) from leaf-revealing `ShieldedSpend` to hidden-index `RingSpend` using the existing `1`-of-`64` Triptych implementation (`triptych.rs`) and unified `U` nullifiers, leaving `TransparentOutput` and `shielded_pool_motes` identical for exchanges.
-   - Switch default private transfers in `veylith-wallet` and `veylith-desktop` to `VeyTx::RingShielded` whenever `outputs.len() >= MIN_RING_SIZE`, and **freeze all further Ristretto/ECC feature engineering** (no Ristretto FCMP).
+   - `build_preferred_private_send_tx` already defaults private transfers in `veylith-wallet` and `veylith-desktop` to `VeyTx::RingShielded` once `outputs.len() >= MIN_RING_SIZE`; freeze all further Ristretto/ECC feature engineering (no Ristretto FCMP).
 2. **Wallet Metadata & Decoy Privacy Fixes (`veylith-wallet`, `veylith-desktop`):**
-   - Randomly permute output order in `build_canonical_two_outputs` (eliminate deterministic index-`0` recipient / index-`1` change leakage).
-   - Replace uniform `pick_ring_members` sampling (`sample_uniform_index`) with a recency-weighted Gamma/log-normal spend-age distribution matching empirical spend patterns.
-   - Enforce canonical padded change arity in `build_unshield_tx` (eliminating `0` vs `1` output arity leakage) alongside turnstile amount/timing hygiene warnings.
+   - Implemented in `veylith-wallet/src/tx.rs`: random slot permutation in `build_canonical_two_outputs`, pure-integer recency-weighted decoy sampling in `sample_recency_weighted_index` / `pick_ring_members` (`80%` cubic recency / `20%` uniform tail), and canonical dummy/change padding in `build_unshield_tx`.
+   - Remaining Milestone 1 wallet task: add turnstile amount/timing hygiene warnings in CLI/Desktop around unshield and reshield flows.
 3. **Non-Bech32m Native Address & Retail POS QR Standard:**
    - Adopt a native Veylith encoding distinct from Bech32m: **UPPERCASE Crockford Base32** (case-insensitive input parser normalizing `O->0` and `I/L->1`, excluding `U`, zero mid-address hyphens so double-click copy-paste stays unbroken, 100% compatible with ISO/IEC 18004 **QR Alphanumeric mode**) paired with a **40-bit domain-separated `BLAKE3` checksum (`5` bytes, `1 in 2^40` undetected random typo rate)**:
      - **Public / Exchange Address:** `32B` pubkey + `1B` suite/version + `5B` BLAKE3-40 (`38B` -> `61` chars) prefixed **`VYLTP...`** on mainnet (`66` chars total) and **`VYTTP...`** on testnet.

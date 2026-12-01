@@ -19,6 +19,7 @@ pub(crate) const REDB_HEADER_KEY: &str = "header";
 pub(crate) const REDB_VALID_ROOTS_ORDER_KEY: &str = "valid_roots_order";
 const REDB_CONSENSUS_STATE_KEY: &str = "state";
 const REDB_CONSENSUS_MAC_KEY: &str = "state_mac";
+pub(crate) const MAX_CONSENSUS_STATE_BYTES: usize = 64 * 1024 * 1024;
 const REDB_HEADER_VERSION: u32 = 3;
 pub(crate) const REDB_HEADER_VERSION_V2: u32 = 2;
 pub(crate) const REDB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -734,6 +735,7 @@ impl LedgerStore for RedbLedgerStore {
     }
 
     fn save_consensus_state(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        validate_consensus_state_len(bytes.len())?;
         let mac = hash_consensus_state(bytes);
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         {
@@ -760,6 +762,7 @@ impl LedgerStore for RedbLedgerStore {
             (None, None) => Ok(None),
             (Some(state_guard), Some(mac_guard)) => {
                 let bytes = state_guard.value();
+                validate_consensus_state_len(bytes.len())?;
                 let mac_slice = mac_guard.value();
                 if mac_slice.len() != 32 {
                     return Err(StorageError::ChecksumMismatch);
@@ -784,6 +787,15 @@ fn encode_anti_equivocation_key(epoch: u64, round: u64, author: &[u8; 32]) -> [u
     key[8..16].copy_from_slice(&round.to_be_bytes());
     key[16..48].copy_from_slice(author);
     key
+}
+
+pub(crate) fn validate_consensus_state_len(len: usize) -> Result<(), StorageError> {
+    if len > MAX_CONSENSUS_STATE_BYTES {
+        return Err(StorageError::InvalidSnapshot(format!(
+            "consensus state exceeds {MAX_CONSENSUS_STATE_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn hash_consensus_state(bytes: &[u8]) -> [u8; 32] {

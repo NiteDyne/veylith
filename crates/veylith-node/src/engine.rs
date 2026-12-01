@@ -1010,19 +1010,57 @@ impl NodeEngine {
         }
     }
 
-    fn insert_bounded_entry<V>(
+    fn active_referenced_batch_roots(&self) -> HashSet<[u8; 32]> {
+        self.dag
+            .headers
+            .values()
+            .filter(|hdr| {
+                !self.executed_headers.contains(&hdr.digest())
+                    && hdr.tx_batch_root != empty_batch_root(hdr.epoch, hdr.round)
+            })
+            .map(|hdr| hdr.tx_batch_root)
+            .collect()
+    }
+
+    fn active_referenced_tx_digests(&self) -> HashSet<[u8; 32]> {
+        let mut out = HashSet::new();
+        for root in self.active_referenced_batch_roots() {
+            if let Some(digests) = self.batch_manifests.get(&root) {
+                for d in digests {
+                    out.insert(*d);
+                }
+            }
+        }
+        out
+    }
+
+    fn insert_bounded_entry_protected<V>(
         order: &mut VecDeque<[u8; 32]>,
         map: &mut HashMap<[u8; 32], V>,
         cap: usize,
         key: [u8; 32],
         value: V,
+        protected: &HashSet<[u8; 32]>,
     ) {
         if !map.contains_key(&key) {
+            let max_spins = order.len();
+            let mut spins = 0usize;
             while map.len() >= cap {
-                if let Some(oldest) = order.pop_front() {
-                    map.remove(&oldest);
-                } else {
+                let Some(candidate) = order.pop_front() else {
                     break;
+                };
+                if !map.contains_key(&candidate) {
+                    continue;
+                }
+                if protected.contains(&candidate) && spins < max_spins {
+                    order.push_back(candidate);
+                    spins += 1;
+                } else {
+                    if protected.contains(&candidate) && !protected.contains(&key) {
+                        order.push_back(candidate);
+                        return;
+                    }
+                    map.remove(&candidate);
                 }
             }
             if order.len() >= cap.saturating_mul(2) {
@@ -1049,12 +1087,14 @@ impl NodeEngine {
         {
             return;
         }
-        Self::insert_bounded_entry(
+        let protected = self.active_referenced_tx_digests();
+        Self::insert_bounded_entry_protected(
             &mut self.pending_tx_order,
             &mut self.pending_verified_txs,
             MAX_PENDING_TXS,
             digest,
             vtx,
+            &protected,
         );
     }
 
@@ -1065,12 +1105,14 @@ impl NodeEngine {
         {
             return;
         }
-        Self::insert_bounded_entry(
+        let protected = self.active_referenced_batch_roots();
+        Self::insert_bounded_entry_protected(
             &mut self.batch_manifest_order,
             &mut self.batch_manifests,
             MAX_BATCH_MANIFESTS,
             batch_root,
             tx_digests,
+            &protected,
         );
     }
 
@@ -1498,21 +1540,13 @@ impl NodeEngine {
             let Some(sched) = self.schedules[idx].as_ref() else {
                 continue;
             };
-            let placeholder = v
-                .sign_round_header(sched, round, [0u8; 32])
-                .ok_or_else(|| String::from("round out of epoch bounds"))?;
-            let mut header = DagHeader {
-                epoch: self.epoch,
+            let d = DagHeader::compute_digest(
+                self.epoch,
                 round,
-                author_burn_commitment: v.burn_commitment,
-                parents: parents.clone(),
-                tx_batch_root: batch_root,
-                round_sig: placeholder,
-            };
-            let d = header.digest();
-            header.round_sig = v
-                .sign_round_header(sched, round, d)
-                .ok_or_else(|| String::from("header sign failed"))?;
+                &v.burn_commitment,
+                &parents,
+                &batch_root,
+            );
             if let Some(prev) = self.signed_rounds.get(&(round, v.burn_commitment)) {
                 if *prev != d {
                     return Err(format!(
@@ -1526,6 +1560,17 @@ impl NodeEngine {
                     .map_err(|e| format!("anti-equivocation WAL blocked header: {e}"))?;
             }
             self.signed_rounds.insert((round, v.burn_commitment), d);
+            let round_sig = v
+                .sign_round_header(sched, round, d)
+                .ok_or_else(|| String::from("header sign failed"))?;
+            let header = DagHeader {
+                epoch: self.epoch,
+                round,
+                author_burn_commitment: v.burn_commitment,
+                parents: parents.clone(),
+                tx_batch_root: batch_root,
+                round_sig,
+            };
             self.dag
                 .insert_header(header.clone())
                 .map_err(|e| format!("dag insert failed: {e}"))?;

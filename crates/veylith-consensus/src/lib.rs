@@ -118,21 +118,38 @@ pub struct DagHeader {
 }
 
 impl DagHeader {
-    /// Computes the canonical digest signed by the validator's trapdoor key.
-    pub fn digest(&self) -> [u8; 32] {
-        let mut flat_parents = Vec::with_capacity(self.parents.len() * 32);
-        for p in &self.parents {
+    /// Computes the deterministic header digest signed by the validator's trapdoor key.
+    pub fn compute_digest(
+        epoch: u64,
+        round: u64,
+        author_burn_commitment: &[u8; 32],
+        parents: &[[u8; 32]],
+        tx_batch_root: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut flat_parents = Vec::with_capacity(parents.len() * 32);
+        for p in parents {
             flat_parents.extend_from_slice(p);
         }
         hash32(
             b"veylith.veydag.header.v1",
             &[
-                &self.epoch.to_le_bytes(),
-                &self.round.to_le_bytes(),
-                &self.author_burn_commitment,
+                &epoch.to_le_bytes(),
+                &round.to_le_bytes(),
+                author_burn_commitment,
                 &flat_parents,
-                &self.tx_batch_root,
+                tx_batch_root,
             ],
+        )
+    }
+
+    /// Computes the canonical digest signed by the validator's trapdoor key.
+    pub fn digest(&self) -> [u8; 32] {
+        Self::compute_digest(
+            self.epoch,
+            self.round,
+            &self.author_burn_commitment,
+            &self.parents,
+            &self.tx_batch_root,
         )
     }
 

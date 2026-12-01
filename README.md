@@ -78,21 +78,21 @@ quint verify specs/veil_stake.qnt --max-steps=6
 | Crate / Directory | Role |
 | :--- | :--- |
 | `crates/veylith-crypto` | Ristretto255 `stealth` keys (DKSAP-v2), Pedersen `commitment`s & `bulletproof` range proofs, 1-of-64 `triptych` ring proofs, ECVRF (`vrf`), Sphinx `onion`s, `transparent` Schnorr keys, `merkle` & `poseidon2` accumulators, and VeilStake `trapdoor`s |
-| `crates/veylith-ledger` | Dual-lane `tx` model & `verify`/apply state transitions (`Shielded`, `RingShielded`, `Transparent`, `Unshield`, `Shield`, `Mixed`, `Slash`), typed `error`s, `monetary` policy, and bounded binary `codec` |
+| `crates/veylith-ledger` | Dual-lane `tx` model & `verify`/apply state transitions (`Shielded`, `RingShielded`, `Transparent`, `Unshield`, `Shield`, `Slash`; `Mixed` retired from Testnet), `MAX_VALID_ROOTS = 512`, `settle_epoch_rewards`, `monetary` policy, and bounded binary `codec` |
 | `crates/veylith-prover` | `Plonky3` (`0.9.0-rc.2`) Goldilocks FRI-STARK circuits: `VeyBatchAir` batch conservation proof and `fcmp::VeyFcmpAir` depth-32 Poseidon2 membership proof |
-| `crates/veylith-consensus` | Causal 3-round DAG ordering (`VeyDAG`) and 2-of-2 blind equivocation slashing (`VeilStake`) |
-| `crates/veylith-storage` | Embedded ACID persistence via `redb` (`RedbLedgerStore`, MAC-authenticated headers/accounts) and atomic checkpoint/WAL store (`file::FileLedgerStore`) |
-| `crates/veylith-net` | Dandelion++ stem/fluff `dandelion` router, encrypted `wire` framing, TCP / QUIC (`quic`) / obfuscated bridge (`obfs`) transports, Schnorr-signed `bridge` directory, and `peer` scoring |
-| `crates/veylith-node` | Validator node `engine` (`types`, HTTP/WS `rpc` & TLS server `http`), `/api/tx`, `/api/tx/batch`, `/api/onion`, `/api/account`, and `/api/tx?digest=...` |
-| `crates/veylith-wallet` | Encrypted `keystore` (`WalletStore`, Balloon-BLAKE3), note `scanner` & local Merkle verification, dual-lane `tx` builders, CLI, and `transport::RpcClient` (`http`, `https`, `ws`, `wss`, `--tls-ca`, `--front-domain`, `--socks5`) |
-| `crates/veylith-desktop` | Native `eframe`/`egui` desktop wallet (`theme`, `views`, `WalletController`) supporting Private & Public/Exchange balances, 4-mode Send (`Private`, `To Public / Exchange`, `Public Transfer`, `Move to Private`), and payment receipts |
-| `crates/veylith-explorer` | Read-only TTL-cached block explorer proxying `/api/state`, `/api/notes`, `/api/account`, `/api/tx`, and `/api/verify_disclosure` |
+| `crates/veylith-consensus` | Causal 3-round DAG ordering (`VeyDAG::ordered_causal_history`, `DagHeader::compute_digest`) and 2-of-2 blind equivocation slashing (`VeilStake`) |
+| `crates/veylith-storage` | Embedded ACID persistence via `redb` (`RedbLedgerStore`, MAC-authenticated headers/accounts, `anti_equivocation` WAL, `consensus_meta`, `valid_roots_order`) and atomic checkpoint/WAL store (`file::FileLedgerStore`) |
+| `crates/veylith-net` | Dandelion++ stem/fluff `dandelion` router, cursor-gap tracking, encrypted `wire` framing, TCP / mTLS QUIC (`quic`, `--quic-peer`) / obfuscated bridge (`obfs`) transports, Schnorr-signed `bridge` directory, and `peer` scoring |
+| `crates/veylith-node` | Validator node `engine` (`RwLock` read/write separation, decoupled DAG execution, `--epoch-rounds`, `http`/`rpc` TLS/HTTP/WS server), paginated `/api/notes`, `/api/tx`, `/api/tx/batch`, `/api/onion`, `/api/account`, and `/api/tx?digest=...` |
+| `crates/veylith-wallet` | Encrypted `keystore` (`WalletStore`, Balloon-BLAKE3), incremental `NoteSyncState` & local Merkle verification, dual-lane `tx` builders, CLI, and `transport::RpcClient` (`http`, `https`, `ws`, `wss`, `--tls-ca`, `--front-domain`, `--socks5`) |
+| `crates/veylith-desktop` | Native `eframe`/`egui` desktop wallet (`theme`, `views`, `WalletController`) supporting incremental sync, Private & Public/Exchange balances, 4-mode Send (`Private`, `To Public / Exchange`, `Public Transfer`, `Move to Private`), and payment receipts |
+| `crates/veylith-explorer` | Read-only TTL-cached block explorer proxying `/api/state`, paginated `/api/notes`, `/api/account`, `/api/tx`, and `/api/verify_disclosure` |
 | `crates/veylith-sim` | Deterministic protocol tests, adversarial vectors, benchmarks, and fuzz runner |
 | `tools/bsc-forensics` | Read-only BSC archive indexer, `eth_getLogs` RPC fetcher, deterministic apportionment, and claim proof builder |
 | `scripts/` | Local testnet launcher scripts (`start-alpha-testnet.sh`, `stop-alpha-testnet.sh`, `start-alpha-testnet.bat`, `stop-alpha-testnet.bat`) |
 | `specs/` | Quint formal specifications (`veydag.qnt`, `veil_stake.qnt`) |
 | `.github/workflows/` | GitHub Actions Linux & Windows CI checks (`ci.yml`) and tagged release builds (`release.yml`) |
-| [`ROADMAP.md`](ROADMAP.md) | `v0.1.0-alpha` baseline, exchange-safe privacy hardening, prover/PoS integration, and pre-Mainnet gates |
+| [`ROADMAP.md`](ROADMAP.md) | `v0.1.0-alpha` baseline, completed Gate 0 stability/security hardening, Milestone 1 privacy/address cutover, prover/PoS integration, and pre-Mainnet gates |
 
 ### Prototype Monetary Parameters
 

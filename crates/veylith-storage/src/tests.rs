@@ -1123,6 +1123,15 @@ fn redb_and_file_stores_enforce_anti_equivocation_wal_and_authenticate_consensus
         Err(StorageError::ChecksumMismatch)
     ));
 
+    // Reject consensus state payloads exceeding MAX_CONSENSUS_STATE_BYTES.
+    assert!(
+        crate::redb::validate_consensus_state_len(crate::redb::MAX_CONSENSUS_STATE_BYTES).is_ok()
+    );
+    assert!(matches!(
+        crate::redb::validate_consensus_state_len(crate::redb::MAX_CONSENSUS_STATE_BYTES + 1),
+        Err(StorageError::InvalidSnapshot(_))
+    ));
+
     let _ = fs::remove_dir_all(&dir_redb);
     let _ = fs::remove_dir_all(&dir_file);
 }

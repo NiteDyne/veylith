@@ -89,7 +89,10 @@ impl ExplorerProxy {
         from_leaf: usize,
         limit: usize,
     ) -> Result<NotesResponse, String> {
-        self.client.fetch_notes_page(from_leaf, limit)
+        self.client.fetch_notes_page(
+            from_leaf,
+            limit.clamp(1, veylith_node::MAX_NOTES_PAGE_LIMIT),
+        )
     }
 
     /// Returns cached or fresh `GET /api/health` from the upstream node.

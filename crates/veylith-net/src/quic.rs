@@ -26,6 +26,7 @@ const QUIC_ALPN: &[u8] = b"veylith-p2p/1";
 const QUIC_IDLE_TIMEOUT_SECS: u64 = 15;
 const QUIC_CONNECT_TIMEOUT_MS: u64 = 800;
 const QUIC_INBOUND_QUEUE_CAP: usize = 2_048;
+const MAX_TOFU_PEERS: usize = 512;
 
 pub(crate) fn quic_cert_fingerprint(cert_der: &[u8]) -> [u8; 32] {
     hash32(b"veylith.quic.peer_id.v1", &[cert_der])
@@ -231,6 +232,58 @@ fn build_quic_client_config_with_cert(
     Ok(client_cfg)
 }
 
+pub(crate) fn check_peer_identity_against_pins(
+    peer_addr: SocketAddr,
+    actual_id: [u8; 32],
+    pinned: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    tofu: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    enforce_tofu: bool,
+) -> Result<[u8; 32], NetError> {
+    {
+        let Ok(map) = pinned.lock() else {
+            return Err(NetError::InvalidHandshake);
+        };
+        if let Some(expected) = map.get(&peer_addr).copied() {
+            if actual_id != expected {
+                return Err(NetError::InvalidHandshake);
+            }
+            return Ok(actual_id);
+        }
+        // Inbound connections originate from ephemeral ports; enforce non-loopback IP pins across ports.
+        if !enforce_tofu && !peer_addr.ip().is_loopback() {
+            let mut has_ip_pin = false;
+            let mut matched_ip_pin = false;
+            for (pinned_addr, pinned_id) in map.iter() {
+                if pinned_addr.ip() == peer_addr.ip() {
+                    has_ip_pin = true;
+                    if *pinned_id == actual_id {
+                        matched_ip_pin = true;
+                        break;
+                    }
+                }
+            }
+            if has_ip_pin && !matched_ip_pin {
+                return Err(NetError::InvalidHandshake);
+            }
+        }
+    }
+    if enforce_tofu {
+        let Ok(mut map) = tofu.lock() else {
+            return Err(NetError::InvalidHandshake);
+        };
+        if let Some(prev) = map.get(&peer_addr).copied() {
+            if actual_id != prev {
+                return Err(NetError::InvalidHandshake);
+            }
+        } else if map.len() >= MAX_TOFU_PEERS {
+            return Err(NetError::InvalidHandshake);
+        } else {
+            map.insert(peer_addr, actual_id);
+        }
+    }
+    Ok(actual_id)
+}
+
 fn verify_peer_conn_identity(
     conn: &quinn::Connection,
     peer_addr: SocketAddr,
@@ -247,24 +300,7 @@ fn verify_peer_conn_identity(
         return Err(NetError::InvalidHandshake);
     }
     let actual_id = quic_cert_fingerprint(leaf.as_ref());
-    if let Some(expected) = pinned.lock().ok().and_then(|m| m.get(&peer_addr).copied()) {
-        if actual_id != expected {
-            return Err(NetError::InvalidHandshake);
-        }
-        return Ok(actual_id);
-    }
-    if enforce_tofu {
-        if let Ok(mut map) = tofu.lock() {
-            if let Some(prev) = map.get(&peer_addr).copied() {
-                if actual_id != prev {
-                    return Err(NetError::InvalidHandshake);
-                }
-            } else {
-                map.insert(peer_addr, actual_id);
-            }
-        }
-    }
-    Ok(actual_id)
+    check_peer_identity_against_pins(peer_addr, actual_id, pinned, tofu, enforce_tofu)
 }
 
 async fn read_quic_frame(mut recv: quinn::RecvStream) -> Result<WireMessage, NetError> {
@@ -490,6 +526,7 @@ impl QuicTransport {
                             )
                             .is_err()
                             {
+                                penalize_peer(&conn_inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                                 conn.close(4u32.into(), b"unauthenticated_peer");
                                 return;
                             }

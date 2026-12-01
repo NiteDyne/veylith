@@ -2,7 +2,7 @@
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use veylith_crypto::onion::{peel_onion_packet, OnionPacket, OnionPeelResult};
@@ -660,18 +660,33 @@ fn handle_node_ws_upgrade(
     stream.write_all(upgrade_hdr.as_bytes())?;
     stream.flush()?;
 
+    const WS_MAX_CONSECUTIVE_PINGS: usize = 64;
     let _ = stream.set_read_timeout(Some(http::WS_IDLE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let origin_peer = req.peer_addr;
     let host_hdr = req.header("host").map(str::to_owned);
+    let ws_started = Instant::now();
+    let mut consecutive_pings = 0usize;
 
-    while let Ok(frame) = http::ws::read_ws_frame(stream, MAX_HTTP_BODY_BYTES, true) {
+    loop {
+        if ws_started.elapsed() >= http::WS_MAX_CONN_LIFETIME {
+            let _ = http::ws::write_ws_frame(stream, http::ws::OP_CLOSE, &[], None);
+            break;
+        }
+        let Ok(frame) = http::ws::read_ws_frame(stream, MAX_HTTP_BODY_BYTES, true) else {
+            break;
+        };
         match frame.opcode {
             http::ws::OP_CLOSE => {
                 let _ = http::ws::write_ws_frame(stream, http::ws::OP_CLOSE, &[], None);
                 break;
             }
             http::ws::OP_PING => {
+                consecutive_pings = consecutive_pings.saturating_add(1);
+                if consecutive_pings > WS_MAX_CONSECUTIVE_PINGS {
+                    let _ = http::ws::write_ws_frame(stream, http::ws::OP_CLOSE, &[], None);
+                    break;
+                }
                 if http::ws::write_ws_frame(stream, http::ws::OP_PONG, &frame.payload, None)
                     .is_err()
                 {
@@ -679,6 +694,7 @@ fn handle_node_ws_upgrade(
                 }
             }
             http::ws::OP_BINARY => {
+                consecutive_pings = 0;
                 let reply =
                     match http::ws::decode_rpc_ws_request(&frame.payload, MAX_HTTP_BODY_BYTES) {
                         Ok((inner_method, path_and_query, ct, inner_body)) => {
