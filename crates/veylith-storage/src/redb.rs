@@ -9,7 +9,7 @@ use veylith_crypto::{hash32, AssetId, DomainHasher};
 use veylith_ledger::{
     ConfidentialStake, FeeMarketState, GenesisAllocation, IndexedOutput, LedgerSnapshot,
     LedgerState, PoolFreezeState, RestitutionVault, ShieldedOutput, TransparentAccount,
-    ValidatorBondRecord, VeyTx, BPS_DENOMINATOR, SLASH_BOUNTY_BPS,
+    ValidatorBondRecord, VeyTx, BPS_DENOMINATOR, MAX_VALID_ROOTS, SLASH_BOUNTY_BPS,
 };
 
 use crate::{ct_eq_32, LedgerStore, StorageError};
@@ -516,15 +516,26 @@ impl LedgerStore for RedbLedgerStore {
                 .open_table(REDB_VALID_ROOTS)
                 .map_err(map_redb_err)?;
             let cur_root = ledger.accumulator.root();
-            roots_tbl
-                .insert(cur_root.as_slice(), 1u8)
-                .map_err(map_redb_err)?;
-            if roots_tbl.len().map_err(map_redb_err)? != ledger.valid_roots.len() as u64 {
+            let multi_or_window_full = cur_root != prev_header.accumulator_root
+                && (txs.len() > 1 || ledger.valid_roots.len() >= MAX_VALID_ROOTS);
+            if multi_or_window_full {
                 roots_tbl.retain(|_, _| false).map_err(map_redb_err)?;
                 for root in &ledger.valid_roots {
                     roots_tbl
                         .insert(root.as_slice(), 1u8)
                         .map_err(map_redb_err)?;
+                }
+            } else {
+                roots_tbl
+                    .insert(cur_root.as_slice(), 1u8)
+                    .map_err(map_redb_err)?;
+                if roots_tbl.len().map_err(map_redb_err)? != ledger.valid_roots.len() as u64 {
+                    roots_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+                    for root in &ledger.valid_roots {
+                        roots_tbl
+                            .insert(root.as_slice(), 1u8)
+                            .map_err(map_redb_err)?;
+                    }
                 }
             }
 

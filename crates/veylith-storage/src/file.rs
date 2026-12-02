@@ -248,18 +248,22 @@ impl FileLedgerStore {
         Ok(())
     }
 
-    fn replay_wal(&self, ledger: &mut LedgerState) -> Result<usize, StorageError> {
-        let wal_path = self.wal_file_path();
-        if !wal_path.exists() {
-            return Ok(0);
-        }
-        let meta = fs::metadata(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+    fn read_bounded_wal(wal_path: &Path) -> Result<Vec<u8>, StorageError> {
+        let meta = fs::metadata(wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
         if meta.len() > MAX_LEDGER_FILE_BYTES {
             return Err(StorageError::InvalidSnapshot(format!(
                 "WAL file exceeds {MAX_LEDGER_FILE_BYTES} bytes"
             )));
         }
-        let raw = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+        fs::read(wal_path).map_err(|e| StorageError::Io(e.to_string()))
+    }
+
+    fn replay_wal(&self, ledger: &mut LedgerState) -> Result<usize, StorageError> {
+        let wal_path = self.wal_file_path();
+        if !wal_path.exists() {
+            return Ok(0);
+        }
+        let raw = Self::read_bounded_wal(&wal_path)?;
         let mut pos = 0usize;
         let mut replayed = 0usize;
         let mut truncated_at: Option<usize> = None;
@@ -393,7 +397,7 @@ impl LedgerStore for FileLedgerStore {
 
         let wal_path = self.wal_file_path();
         let cleared_wal_blake3_hex = if wal_path.exists() {
-            let wal_bytes = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            let wal_bytes = Self::read_bounded_wal(&wal_path)?;
             let wal_digest = hash32(b"veylith.storage.wal.cleared.v1", &[&wal_bytes]);
             Some(encode_hex(&wal_digest))
         } else {
@@ -463,7 +467,7 @@ impl LedgerStore for FileLedgerStore {
         let wal_path = self.wal_file_path();
         if let Some(expected_wal_hex) = cleared_wal_blake3_hex {
             if wal_path.exists() {
-                let wal_bytes = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+                let wal_bytes = Self::read_bounded_wal(&wal_path)?;
                 let actual_wal_hex =
                     encode_hex(&hash32(b"veylith.storage.wal.cleared.v1", &[&wal_bytes]));
                 if actual_wal_hex == expected_wal_hex {

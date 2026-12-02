@@ -1512,3 +1512,75 @@ fn file_wal_updates_fee_market_tolerates_torn_tail_and_avoids_double_replay_whil
     let _ = fs::remove_dir_all(&dir_file);
     let _ = fs::remove_dir_all(&dir_redb);
 }
+
+#[test]
+fn redb_persist_batch_at_511_valid_roots_window_boundary_reloads_cleanly() {
+    use veylith_crypto::{
+        derive_stealth_output, encrypt_note_memo, prove_blinding_excess, random_scalar,
+        DeterministicRng, RangeProof64, StealthKeypair,
+    };
+    use veylith_ledger::{compute_tx_binding, ShieldedOutput, VeyTx, MAX_VALID_ROOTS};
+
+    let dir = std::env::temp_dir().join(format!(
+        "veylith_redb_root511_boundary_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb");
+
+    let mut rng = DeterministicRng::from_seed(3301);
+    let alice = StealthKeypair::generate(&mut rng);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x11; 32]).unwrap();
+
+    // Populate valid_roots to MAX_VALID_ROOTS - 1 (511) entries and persist baseline.
+    let fill_count = MAX_VALID_ROOTS - ledger.valid_roots.len() - 1;
+    for i in 0..fill_count {
+        let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+        let blind = random_scalar(&mut rng);
+        let (cm, rp) = RangeProof64::prove(&mut rng, 1000, blind);
+        let memo = encrypt_note_memo(sh, &st, 1000, blind, &format!("seed-{i}"));
+        let out = ShieldedOutput::new(st, cm, rp, memo);
+        ledger.insert_shielded_note(out).unwrap();
+    }
+    assert_eq!(ledger.valid_roots.len(), MAX_VALID_ROOTS - 1);
+    store.save_ledger(&ledger).expect("save 511-root baseline");
+
+    // Apply a 2-tx batch that adds 2 roots and evicts 1 root, landing at exactly MAX_VALID_ROOTS (512).
+    let mut batch = Vec::with_capacity(2);
+    for j in 0..2u32 {
+        let anchor = ledger.accumulator.root();
+        let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), j).unwrap();
+        let blind = random_scalar(&mut rng);
+        let amt = 50_000u64;
+        let fee = 10_000u64;
+        let (cm, rp) = RangeProof64::prove(&mut rng, amt, blind);
+        let memo = encrypt_note_memo(sh, &st, amt, blind, "boundary");
+        let out = ShieldedOutput::new(st, cm, rp, memo);
+        let binding = compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[out.commitment_hash]);
+        let excess = prove_blinding_excess(&mut rng, blind, &binding);
+        let tx = VeyTx::Mixed {
+            anchor_root: anchor,
+            transparent_in_motes: amt + fee,
+            transparent_out_motes: 0,
+            shielded_inputs: Vec::new(),
+            shielded_outputs: vec![out],
+            fee_motes: fee,
+            excess_proof: excess,
+        };
+        ledger.apply_tx(&tx).expect("apply boundary mixed tx");
+        batch.push(tx);
+    }
+    assert_eq!(ledger.valid_roots.len(), MAX_VALID_ROOTS);
+    store
+        .persist_batch(&ledger, &batch)
+        .expect("persist 2-tx boundary batch");
+
+    let reloaded = store
+        .load_ledger()
+        .expect("reload after 511->512 boundary batch must not fail ChecksumMismatch")
+        .expect("ledger present");
+    assert_eq!(reloaded.accumulator.root(), ledger.accumulator.root());
+    assert_eq!(reloaded.valid_roots_ordered(), ledger.valid_roots_ordered());
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -24,7 +24,10 @@ use veylith_node::{
 };
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CUSTOM_CA_PEM_BYTES: u64 = 1024 * 1024;
+const RPC_TOTAL_DEADLINE: Duration = Duration::from_secs(30);
+const WS_CLIENT_MAX_PINGS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RpcScheme {
@@ -343,6 +346,9 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
             .map_err(|_| String::from("invalid UTF-8 in HTTP chunk size"))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(String::from("invalid hex HTTP chunk size"));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| String::from("invalid hex HTTP chunk size"))?;
         pos = pos
@@ -495,6 +501,11 @@ pub(crate) fn try_parse_http_head(resp: &[u8]) -> Result<Option<ParsedHttpHead>,
     else {
         return Ok(None);
     };
+    if split_pos > MAX_HTTP_RESPONSE_HEADER_BYTES {
+        return Err(String::from(
+            "node HTTP response headers exceeded size limit",
+        ));
+    }
 
     let head_str = std::str::from_utf8(&resp[..split_pos])
         .map_err(|_| String::from("non-UTF8 HTTP response headers"))?;
@@ -826,10 +837,16 @@ impl RpcClient {
             .and_then(|_| stream.flush())
             .map_err(|e| format!("failed writing HTTP request: {e}"))?;
 
+        let deadline = Instant::now() + RPC_TOTAL_DEADLINE;
         let mut resp = Vec::new();
         let mut chunk = [0u8; 8192];
         let mut head_parsed: Option<ParsedHttpHead> = None;
         loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(String::from("HTTP response read exceeded total deadline"));
+            }
+            stream.set_timeouts(deadline.saturating_duration_since(now));
             if let Some(ParsedHttpHead {
                 split_pos,
                 sep_len,
@@ -860,6 +877,11 @@ impl RpcClient {
                     resp.extend_from_slice(&chunk[..n]);
                     if head_parsed.is_none() {
                         head_parsed = try_parse_http_head(&resp)?;
+                        if head_parsed.is_none() && resp.len() > MAX_HTTP_RESPONSE_HEADER_BYTES {
+                            return Err(String::from(
+                                "node HTTP response headers exceeded size limit",
+                            ));
+                        }
                     }
                 }
                 Err(e) => return Err(format!("failed reading HTTP response: {e}")),
@@ -905,17 +927,23 @@ impl RpcClient {
             .and_then(|_| stream.flush())
             .map_err(|e| format!("failed sending WebSocket upgrade request: {e}"))?;
 
+        let deadline = Instant::now() + RPC_TOTAL_DEADLINE;
         let mut head_buf = Vec::with_capacity(1024);
         let mut chunk = [0u8; 512];
         let mut split_info: Option<(usize, usize)> = None;
         while split_info.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(String::from("WebSocket upgrade exceeded total deadline"));
+            }
+            stream.set_timeouts(deadline.saturating_duration_since(now));
             let n = stream
                 .read(&mut chunk)
                 .map_err(|e| format!("failed reading WebSocket upgrade response: {e}"))?;
             if n == 0 {
                 return Err(String::from("server closed during WebSocket upgrade"));
             }
-            if head_buf.len().saturating_add(n) > 16 * 1024 {
+            if head_buf.len().saturating_add(n) > MAX_HTTP_RESPONSE_HEADER_BYTES {
                 return Err(String::from("WebSocket upgrade response headers too large"));
             }
             head_buf.extend_from_slice(&chunk[..n]);
@@ -961,13 +989,30 @@ impl RpcClient {
         let leftover = head_buf[head_end + sep_len..].to_vec();
         let (resp_status, resp_body) = {
             let mut reader = Cursor::new(leftover).chain(&mut *stream);
+            let mut ping_count = 0usize;
             loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(String::from(
+                        "WebSocket RPC response exceeded total deadline",
+                    ));
+                }
+                reader
+                    .get_mut()
+                    .1
+                    .set_timeouts(deadline.saturating_duration_since(now));
                 let frame = ws::read_ws_frame(&mut reader, MAX_HTTP_RESPONSE_BYTES, false)?;
                 match frame.opcode {
                     ws::OP_BINARY => {
                         break ws::decode_rpc_ws_response(&frame.payload, MAX_HTTP_RESPONSE_BYTES)?;
                     }
                     ws::OP_PING => {
+                        ping_count = ping_count.saturating_add(1);
+                        if ping_count > WS_CLIENT_MAX_PINGS {
+                            return Err(String::from(
+                                "server exceeded maximum WebSocket ping frames before RPC reply",
+                            ));
+                        }
                         let mut pong_mask = [0u8; 4];
                         OsRng.fill_bytes(&mut pong_mask);
                         let inner_stream: &mut ClientStream = reader.get_mut().1;

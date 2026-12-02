@@ -1444,3 +1444,98 @@ fn transport_security_invariants_loopback_and_header_conflict() {
         .is_loopback());
     assert!(RpcClient::new("http://[::ffff:127.0.0.1]:8080").is_loopback());
 }
+
+#[test]
+fn transport_rejects_oversized_response_headers_signed_chunk_and_ws_ping_flood() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. Oversized HTTP response headers (> 16 KiB without CRLFCRLF) rejected promptly.
+    let hdr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hdr_addr = hdr_listener.local_addr().unwrap();
+    let hdr_srv = std::thread::spawn(move || {
+        let (mut sock, _) = hdr_listener.accept().unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = sock.read(&mut req_buf);
+        let flood = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\n{{}}",
+            "A".repeat(20_000)
+        );
+        let _ = sock.write_all(flood.as_bytes());
+    });
+    let hdr_err = RpcClient::new(format!("http://{hdr_addr}"))
+        .fetch_health()
+        .expect_err("oversized response headers must be rejected");
+    assert!(
+        hdr_err.contains("response headers exceeded"),
+        "unexpected err: {hdr_err}"
+    );
+    let _ = hdr_srv.join();
+
+    // 2. Non-RFC '+1' chunk size rejected.
+    let chunk_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let chunk_addr = chunk_listener.local_addr().unwrap();
+    let chunk_srv = std::thread::spawn(move || {
+        let (mut sock, _) = chunk_listener.accept().unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = sock.read(&mut req_buf);
+        let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n";
+        let _ = sock.write_all(resp.as_bytes());
+    });
+    let chunk_err = RpcClient::new(format!("http://{chunk_addr}"))
+        .fetch_health()
+        .expect_err("signed hex chunk size must be rejected");
+    assert!(
+        chunk_err.contains("invalid hex HTTP chunk size"),
+        "unexpected err: {chunk_err}"
+    );
+    let _ = chunk_srv.join();
+
+    // 3. Hostile WebSocket server flooding > WS_CLIENT_MAX_PINGS PING frames is terminated.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_srv = std::thread::spawn(move || {
+        let (mut sock, _) = ws_listener.accept().unwrap();
+        let mut req_buf = [0u8; 2048];
+        let n = sock.read(&mut req_buf).unwrap();
+        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+        let key = req_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let accept = veylith_node::http::ws::compute_websocket_accept(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        let _ = veylith_node::http::ws::read_ws_frame(&mut sock, 64 * 1024, true);
+        for _ in 0..24 {
+            if veylith_node::http::ws::write_ws_frame(
+                &mut sock,
+                veylith_node::http::ws::OP_PING,
+                b"p",
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            if veylith_node::http::ws::read_ws_frame(&mut sock, 1024, true).is_err() {
+                break;
+            }
+        }
+    });
+    let ws_err = RpcClient::new(format!("ws://{ws_addr}/api/ws"))
+        .fetch_health()
+        .expect_err("WS ping flood must terminate client");
+    assert!(
+        ws_err.contains("exceeded maximum WebSocket ping frames"),
+        "unexpected err: {ws_err}"
+    );
+    let _ = ws_srv.join();
+}

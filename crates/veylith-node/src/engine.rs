@@ -44,9 +44,10 @@ use crate::types::*;
 use crate::{
     BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, CHECKPOINT_RATE_MAX_REQS,
     CHECKPOINT_RATE_WINDOW_SECS, DEFAULT_FEE_MOTES, DEFAULT_NOTES_PAGE_LIMIT,
-    MAX_APPLIED_TX_DIGESTS, MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_BRIDGES_PER_IP,
-    MAX_FAUCET_ENTRIES, MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS,
-    MAX_RATE_LIMIT_IPS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
+    DISCLOSURE_RATE_MAX_REQS, DISCLOSURE_RATE_WINDOW_SECS, MAX_APPLIED_TX_DIGESTS,
+    MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_BRIDGES_PER_IP, MAX_FAUCET_ENTRIES,
+    MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS, MAX_RATE_LIMIT_IPS,
+    MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
     ONION_RATE_WINDOW_SECS, VALIDATOR_STAKE_VYLT,
 };
 
@@ -688,6 +689,7 @@ pub struct NodeEngine {
     bridge_dir: BridgeDirectory,
     checkpoint_limiter: IpRateLimiter,
     checkpoint_cache: Option<(CheckpointCacheKey, CheckpointSyncBundle)>,
+    disclosure_limiter: IpRateLimiter,
     round_log: Vec<RoundRecord>,
     pub(crate) store: Option<Arc<dyn LedgerStore>>,
     p2p: Option<Arc<P2pNode>>,
@@ -967,6 +969,10 @@ impl NodeEngine {
                 CHECKPOINT_RATE_MAX_REQS,
             ),
             checkpoint_cache: None,
+            disclosure_limiter: IpRateLimiter::new(
+                Duration::from_secs(DISCLOSURE_RATE_WINDOW_SECS),
+                DISCLOSURE_RATE_MAX_REQS,
+            ),
             round_log: Vec::new(),
             store,
             p2p: None,
@@ -1489,6 +1495,21 @@ impl NodeEngine {
                 (
                     "429 Too Many Requests",
                     format!("onion ingress rate limit exceeded; retry in {wait}s"),
+                )
+            })
+    }
+
+    /// Enforces per-IP rate limiting before Ristretto255 disclosure verification on `POST /api/verify_disclosure`.
+    pub fn check_disclosure_rate_limit(
+        &mut self,
+        requester_key: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.disclosure_limiter
+            .check_and_record(requester_key)
+            .map_err(|wait| {
+                (
+                    "429 Too Many Requests",
+                    format!("disclosure verification rate limit exceeded; retry in {wait}s"),
                 )
             })
     }
@@ -2306,10 +2327,18 @@ impl NodeEngine {
         if self.ledger.settled_reward_epochs.contains(&self.epoch) {
             return Ok(());
         }
+        // Tally validator participation strictly from deterministically committed causal history
+        // so asynchronous delivery of uncommitted tail headers cannot fork epoch reward payouts.
         let mut authored_rounds: HashMap<[u8; 32], HashSet<u64>> = HashMap::new();
-        for ((round, author), hdr) in &self.dag.headers {
-            if hdr.epoch == self.epoch && *round < self.epoch_rounds {
-                authored_rounds.entry(*author).or_default().insert(*round);
+        for hdr in self.dag.all_headers() {
+            if hdr.epoch == self.epoch
+                && hdr.round < self.epoch_rounds
+                && self.executed_headers.contains(&hdr.digest())
+            {
+                authored_rounds
+                    .entry(hdr.author_burn_commitment)
+                    .or_default()
+                    .insert(hdr.round);
             }
         }
         let mut participation: Vec<ValidatorEpochParticipation> = authored_rounds

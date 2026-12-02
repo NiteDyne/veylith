@@ -300,6 +300,19 @@ pub mod ws {
                                     max_payload,
                                     limit_fn,
                                 )?;
+                            } else if opcode == OP_CONT && assembled_opcode == Some(OP_BINARY) {
+                                let prefix_cap = MAX_WS_PATH_BYTES + 8;
+                                let take_chunk =
+                                    prefix_cap.saturating_sub(assembled.len()).min(chunk.len());
+                                let mut prefix = Vec::with_capacity(assembled.len() + take_chunk);
+                                prefix.extend_from_slice(&assembled);
+                                prefix.extend_from_slice(&chunk[..take_chunk]);
+                                checked_envelope = check_rpc_envelope_prefix(
+                                    &prefix,
+                                    total_next,
+                                    max_payload,
+                                    limit_fn,
+                                )?;
                             }
                         }
                     }
@@ -1144,13 +1157,20 @@ where
     let options = Arc::new(options);
 
     for incoming in listener.incoming() {
-        let mut tcp = incoming?;
+        let mut tcp = match incoming {
+            Ok(s) => s,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+        };
         let peer_addr = tcp.peer_addr().ok();
         let peer_ip = peer_addr.map(|p| normalize_conn_limit_ip(p.ip()));
         if let Some(ip) = peer_ip {
             if let Ok(map) = per_ip.lock() {
                 if map.get(&ip).copied().unwrap_or(0) >= MAX_CONNS_PER_IP {
                     if options.tls.is_none() {
+                        let _ = tcp.set_nonblocking(true);
                         let _ = json_err(
                             &mut tcp,
                             "429 Too Many Requests",
@@ -1165,6 +1185,7 @@ where
         if prev >= MAX_CONCURRENT_CONNS {
             active.fetch_sub(1, Ordering::AcqRel);
             if options.tls.is_none() {
+                let _ = tcp.set_nonblocking(true);
                 let _ = json_err(&mut tcp, "503 Service Unavailable", "server busy");
             }
             continue;

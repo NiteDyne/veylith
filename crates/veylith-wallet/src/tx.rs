@@ -22,7 +22,7 @@ use veylith_node::{
     DEFAULT_FEE_MOTES,
 };
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::scanner::{build_local_accumulator, format_vylt, scan_notes, ScannedNote};
 use crate::transport::RpcClient;
@@ -44,7 +44,7 @@ struct PreparedRingInput {
     pseudo_commit: ValueCommitment,
 }
 
-type PreparedMerkleSpend = (ScannedNote, MerkleProof, Scalar);
+type PreparedMerkleSpend = (ScannedNote, MerkleProof, Zeroizing<Scalar>);
 
 struct PreparedMerkleBatch {
     spends: Vec<PreparedMerkleSpend>,
@@ -196,7 +196,7 @@ fn prepare_merkle_spends(
             .ok_or_else(|| format!("missing local Merkle proof for leaf {}", note.leaf_index))?;
         in_blind_sum += note.blinding;
         spend_pairs.push((note.output.commitment_hash, note.nullifier));
-        spends.push((note, membership_proof, spend_sk));
+        spends.push((note, membership_proof, Zeroizing::new(spend_sk)));
     }
     Ok(PreparedMerkleBatch {
         spends,
@@ -213,7 +213,7 @@ fn finalize_merkle_spends(
     let mut inputs = Vec::with_capacity(prepared.len());
     for (note, membership_proof, spend_sk) in prepared {
         let (nf, spend_auth) =
-            prove_spend_auth(rng, spend_sk, &note.output.commitment_hash, tx_binding);
+            prove_spend_auth(rng, *spend_sk, &note.output.commitment_hash, tx_binding);
         if nf != note.nullifier {
             return Err(String::from("internal nullifier mismatch"));
         }

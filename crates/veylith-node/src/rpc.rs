@@ -298,7 +298,7 @@ fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
         "/api/bridges/announce" => handle_post_bridge_announce(req, engine),
         "/api/faucet" => handle_post_faucet(req, engine),
         "/api/verify_disclosure" | "/api/demo/verify_disclosure" => {
-            handle_post_verify_disclosure(&req.body, engine)
+            handle_post_verify_disclosure(req, engine)
         }
         "/api/demo/shield"
         | "/api/demo/send"
@@ -327,6 +327,19 @@ fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> 
             Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid VeyTx JSON"),
         }
     };
+    if matches!(tx, VeyTx::Mixed { .. }) {
+        let is_testnet = match engine.read() {
+            Ok(guard) => guard.mode() == NodeMode::Testnet,
+            Err(_) => return RpcReply::poisoned_lock(),
+        };
+        if is_testnet {
+            return RpcReply::json_err(
+                403,
+                "403 Forbidden",
+                "VeyTx::Mixed is disabled on /api/tx in testnet mode",
+            );
+        }
+    }
     let vtx = match VerifiedCryptoTx::verify(tx) {
         Ok(v) => v,
         Err(e) => {
@@ -556,6 +569,19 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
                     );
                 }
             };
+            if matches!(tx, VeyTx::Mixed { .. }) {
+                let is_testnet = match engine.read() {
+                    Ok(guard) => guard.mode() == NodeMode::Testnet,
+                    Err(_) => return RpcReply::poisoned_lock(),
+                };
+                if is_testnet {
+                    return RpcReply::json_err(
+                        403,
+                        "403 Forbidden",
+                        "VeyTx::Mixed is disabled on /api/tx in testnet mode",
+                    );
+                }
+            }
             let vtx = match VerifiedCryptoTx::verify(tx) {
                 Ok(v) => v,
                 Err(e) => {
@@ -612,10 +638,22 @@ fn handle_post_faucet(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>)
     }
 }
 
-fn handle_post_verify_disclosure(body: &[u8], engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
-    let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(body) else {
+fn handle_post_verify_disclosure(
+    req: &http::HttpRequest,
+    engine: &Arc<RwLock<NodeEngine>>,
+) -> RpcReply {
+    let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(&req.body) else {
         return RpcReply::json_err(400, "400 Bad Request", "invalid verify_disclosure JSON");
     };
+    let requester_key = requester_ip_key(req);
+    {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.check_disclosure_rate_limit(&requester_key) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+    }
     let Ok(guard) = engine.read() else {
         return RpcReply::poisoned_lock();
     };

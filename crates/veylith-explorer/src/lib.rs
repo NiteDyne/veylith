@@ -3,7 +3,8 @@
 //! Proxies strictly read-only network state and public payment-disclosure verification from an
 //! upstream archival `veylith-node` with bounded TTL caching and zero private keys on the host.
 
-use std::net::{SocketAddr, TcpListener};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,74 @@ use veylith_wallet::{verify_disclosure_via_node, RpcClient};
 
 const EMBEDDED_EXPLORER_HTML: &str = include_str!("explorer.html");
 const MAX_EXPLORER_BODY_BYTES: usize = 256 * 1024;
+const EXPLORER_RATE_WINDOW: Duration = Duration::from_secs(60);
+const EXPLORER_VERIFY_MAX_REQS: usize = 30;
+const EXPLORER_LOOKUP_MAX_REQS: usize = 120;
+const EXPLORER_MAX_RATE_IPS: usize = 4_096;
+
+struct ExplorerIpLimiter {
+    window: Duration,
+    max_reqs: usize,
+    entries: HashMap<String, (Instant, usize)>,
+}
+
+impl ExplorerIpLimiter {
+    fn new(window: Duration, max_reqs: usize) -> Self {
+        Self {
+            window,
+            max_reqs,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_and_record(&mut self, key: &str) -> Result<(), u64> {
+        self.entries
+            .retain(|_, (started, _)| started.elapsed() < self.window);
+        if let Some((started, count)) = self.entries.get_mut(key) {
+            if *count >= self.max_reqs {
+                let wait = self
+                    .window
+                    .saturating_sub(started.elapsed())
+                    .as_secs()
+                    .max(1);
+                return Err(wait);
+            }
+            *count += 1;
+            return Ok(());
+        }
+        if self.entries.len() >= EXPLORER_MAX_RATE_IPS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (started, _))| *started)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key.to_owned(), (Instant::now(), 1));
+        Ok(())
+    }
+}
+
+fn explorer_requester_key(req: &http::HttpRequest) -> String {
+    req.peer_addr
+        .map(|a| {
+            let ip = match a.ip() {
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(v4) => IpAddr::V4(v4),
+                    None if v6.is_loopback() => IpAddr::V6(v6),
+                    None => {
+                        let s = v6.segments();
+                        IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+                    }
+                },
+            };
+            ip.to_string()
+        })
+        .unwrap_or_else(|| String::from("local"))
+}
 
 /// TTL-cached read-only proxy state backed by an upstream `veylith-node`.
 pub struct ExplorerProxy {
@@ -27,6 +96,8 @@ pub struct ExplorerProxy {
     state_cache: Mutex<Option<(Instant, NodeStateResponse)>>,
     notes_cache: Mutex<Option<(Instant, NotesResponse)>>,
     health_cache: Mutex<Option<(Instant, HealthResponse)>>,
+    lookup_limiter: Mutex<ExplorerIpLimiter>,
+    verify_limiter: Mutex<ExplorerIpLimiter>,
 }
 
 impl ExplorerProxy {
@@ -43,7 +114,31 @@ impl ExplorerProxy {
             state_cache: Mutex::new(None),
             notes_cache: Mutex::new(None),
             health_cache: Mutex::new(None),
+            lookup_limiter: Mutex::new(ExplorerIpLimiter::new(
+                EXPLORER_RATE_WINDOW,
+                EXPLORER_LOOKUP_MAX_REQS,
+            )),
+            verify_limiter: Mutex::new(ExplorerIpLimiter::new(
+                EXPLORER_RATE_WINDOW,
+                EXPLORER_VERIFY_MAX_REQS,
+            )),
         }
+    }
+
+    fn check_lookup_rate(&self, ip: &str) -> Result<(), u64> {
+        let mut guard = match self.lookup_limiter.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.check_and_record(ip)
+    }
+
+    fn check_verify_rate(&self, ip: &str) -> Result<(), u64> {
+        let mut guard = match self.verify_limiter.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.check_and_record(ip)
     }
 
     fn cached_fetch<T: Clone>(
@@ -54,16 +149,23 @@ impl ExplorerProxy {
         if ttl.is_zero() {
             return fetch();
         }
+        {
+            let guard = match cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((ts, ref val)) = *guard {
+                if ts.elapsed() < ttl {
+                    return Ok(val.clone());
+                }
+            }
+        }
+        // Release cache lock before blocking upstream network I/O.
+        let fresh = fetch()?;
         let mut guard = match cache.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some((ts, ref val)) = *guard {
-            if ts.elapsed() < ttl {
-                return Ok(val.clone());
-            }
-        }
-        let fresh = fetch()?;
         *guard = Some((Instant::now(), fresh.clone()));
         Ok(fresh)
     }
@@ -184,6 +286,13 @@ fn handle_explorer_request(
                 None => None,
             };
             let res = if from_leaf_param.is_some() || limit_param.is_some() {
+                if let Err(wait) = proxy.check_lookup_rate(&explorer_requester_key(&req)) {
+                    return http::json_err(
+                        stream,
+                        "429 Too Many Requests",
+                        &format!("explorer lookup rate limit exceeded; retry in {wait}s"),
+                    );
+                }
                 proxy.fetch_notes_page(
                     from_leaf_param.unwrap_or(0),
                     limit_param.unwrap_or(veylith_node::DEFAULT_NOTES_PAGE_LIMIT),
@@ -207,6 +316,13 @@ fn handle_explorer_request(
                     "missing or invalid VYLTP/VYTTP/vylt_t transparent address",
                 );
             }
+            if let Err(wait) = proxy.check_lookup_rate(&explorer_requester_key(&req)) {
+                return http::json_err(
+                    stream,
+                    "429 Too Many Requests",
+                    &format!("explorer lookup rate limit exceeded; retry in {wait}s"),
+                );
+            }
             match proxy.fetch_transparent_account(addr) {
                 Ok(acct) => http::json_ok(stream, &acct),
                 Err(e) => http::json_err(stream, "502 Bad Gateway", &e),
@@ -223,6 +339,13 @@ fn handle_explorer_request(
                     "missing or invalid 64-hex tx digest",
                 );
             }
+            if let Err(wait) = proxy.check_lookup_rate(&explorer_requester_key(&req)) {
+                return http::json_err(
+                    stream,
+                    "429 Too Many Requests",
+                    &format!("explorer lookup rate limit exceeded; retry in {wait}s"),
+                );
+            }
             match proxy.fetch_tx(digest) {
                 Ok(rec) => http::json_ok(stream, &rec),
                 Err(e) if e.contains("404") => http::json_err(stream, "404 Not Found", &e),
@@ -233,6 +356,13 @@ fn handle_explorer_request(
             let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(&req.body) else {
                 return http::json_err(stream, "400 Bad Request", "invalid verify_disclosure JSON");
             };
+            if let Err(wait) = proxy.check_verify_rate(&explorer_requester_key(&req)) {
+                return http::json_err(
+                    stream,
+                    "429 Too Many Requests",
+                    &format!("explorer disclosure verify rate limit exceeded; retry in {wait}s"),
+                );
+            }
             match proxy.verify_disclosure(&vreq) {
                 Ok(resp) => http::json_ok(stream, &resp),
                 Err(e) => http::json_err(stream, "400 Bad Request", &e),
@@ -562,5 +692,21 @@ mod tests {
             encode_hex(&alice_kp.address().spend_pk)
         );
         assert_eq!(ver.recipient_address, alice_addr);
+    }
+
+    #[test]
+    fn explorer_enforces_per_ip_verify_and_lookup_rate_limits() {
+        let proxy = ExplorerProxy::new("127.0.0.1:9", Duration::from_secs(1));
+        for _ in 0..EXPLORER_VERIFY_MAX_REQS {
+            assert!(proxy.check_verify_rate("198.51.100.40").is_ok());
+        }
+        assert!(proxy.check_verify_rate("198.51.100.40").is_err());
+        assert!(proxy.check_verify_rate("198.51.100.41").is_ok());
+
+        for _ in 0..EXPLORER_LOOKUP_MAX_REQS {
+            assert!(proxy.check_lookup_rate("2001:db8:1:2::").is_ok());
+        }
+        assert!(proxy.check_lookup_rate("2001:db8:1:2::").is_err());
+        assert!(proxy.check_lookup_rate("2001:db8:1:3::").is_ok());
     }
 }

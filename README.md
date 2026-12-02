@@ -12,7 +12,7 @@ Experimental Layer-1 blockchain prototype in Rust pairing stealth-address privat
 Requires Rust (`rustc 1.96.0` verified in workspace):
 
 ```powershell
-# Workspace tests (216 passing) and strict clippy checks (0 warnings)
+# Workspace tests (221 passing) and strict clippy checks (0 warnings)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 

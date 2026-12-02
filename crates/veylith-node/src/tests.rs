@@ -3911,3 +3911,60 @@ fn ws_rejects_interleaved_control_frame_in_fragmented_message() {
         .expect_err("interleaved control frame during fragmentation must be rejected");
     assert!(err.contains("interleaved"));
 }
+
+#[test]
+fn ws_fragmented_binary_rpc_enforces_route_limit_before_full_body_read() {
+    // Encode a valid header for /api/faucet (16 KiB route limit) claiming a 200 KiB body,
+    // split so fragment 1 has only 2 bytes and fragment 2 advertises 200 KiB but only provides 64 KiB.
+    let path = b"/api/faucet";
+    let claimed_body_len: u32 = 200 * 1024;
+    let mut header = Vec::new();
+    header.push(1u8); // POST
+    header.extend_from_slice(&(path.len() as u16).to_be_bytes());
+    header.extend_from_slice(path);
+    header.push(0u8); // application/json
+    header.extend_from_slice(&claimed_body_len.to_be_bytes());
+
+    let mut wire = Vec::new();
+    // Fragment 1: FIN=0, opcode=OP_BINARY, len=2
+    wire.extend_from_slice(&[0x02, 0x02]);
+    wire.extend_from_slice(&header[..2]);
+    // Fragment 2: FIN=1, opcode=OP_CONT, extended 64-bit length = rest of header + 200 KiB
+    let frag2_len = (header.len() - 2) + claimed_body_len as usize;
+    wire.push(0x80);
+    wire.push(127);
+    wire.extend_from_slice(&(frag2_len as u64).to_be_bytes());
+    // Provide only the first 64 KiB of fragment 2; if streaming check works, it rejects BEFORE hitting EOF.
+    let mut partial = header[2..].to_vec();
+    partial.resize(64 * 1024, b'A');
+    wire.extend_from_slice(&partial);
+
+    let mut cur = std::io::Cursor::new(wire);
+    let err = crate::http::ws::read_ws_frame_with_route_limit(
+        &mut cur,
+        MAX_HTTP_BODY_BYTES,
+        false,
+        node_route_max_body_bytes,
+    )
+    .expect_err("fragmented continuation exceeding route limit must fail during first chunk");
+    assert!(
+        err.contains("exceeds limit"),
+        "expected route-limit rejection before EOF, got: {err}"
+    );
+}
+
+#[test]
+fn disclosure_endpoint_rate_limit_blocks_single_ip_flood() {
+    let mut engine = NodeEngine::new(9811).expect("boot node");
+    for _ in 0..DISCLOSURE_RATE_MAX_REQS {
+        assert!(engine.check_disclosure_rate_limit("198.51.100.22").is_ok());
+    }
+    assert_eq!(
+        engine
+            .check_disclosure_rate_limit("198.51.100.22")
+            .unwrap_err()
+            .0,
+        "429 Too Many Requests"
+    );
+    assert!(engine.check_disclosure_rate_limit("198.51.100.23").is_ok());
+}
