@@ -342,17 +342,16 @@ impl WalletController {
         let balance_motes: u64 = scanned
             .iter()
             .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
-            .map(|n| n.value_motes)
-            .sum();
+            .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
         let pub_acct = self.client.fetch_transparent_account(&public_address)?;
         let health = self.client.fetch_health().ok();
         let items = scanned
             .into_iter()
             .filter(|n| n.asset_id == AssetId::NATIVE_VYLT)
-            .map(|n| SyncNoteItem {
+            .map(|mut n| SyncNoteItem {
                 leaf_index: n.leaf_index,
                 value_motes: n.value_motes,
-                memo_text: n.memo_text,
+                memo_text: std::mem::take(&mut n.memo_text),
                 spent: n.spent,
             })
             .collect();

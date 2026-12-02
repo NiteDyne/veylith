@@ -16,15 +16,15 @@ use curve25519_dalek::{
     constants::RISTRETTO_BASEPOINT_POINT,
     ristretto::{CompressedRistretto, RistrettoPoint},
     scalar::Scalar,
-    traits::VartimeMultiscalarMul,
+    traits::{MultiscalarMul, VartimeMultiscalarMul},
 };
 use rand_core::{CryptoRngCore, OsRng};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    hash_wide, key_image_generator, random_nonzero_scalar, random_scalar, DomainHasher,
-    ValueCommitment,
+    decompress_non_identity, hash_wide, key_image_generator, random_nonzero_scalar, random_scalar,
+    DomainHasher, ValueCommitment,
 };
 
 /// Minimum base-2 logarithm of ring size (`2^1 = 2` ring members).
@@ -89,15 +89,6 @@ fn ring_log2(len: usize) -> Option<usize> {
     Some(len.trailing_zeros() as usize)
 }
 
-fn decompress_non_identity(bytes: &[u8; 32]) -> Option<RistrettoPoint> {
-    let pt = CompressedRistretto(*bytes).decompress()?;
-    if pt == RistrettoPoint::default() {
-        None
-    } else {
-        Some(pt)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn compute_triptych_challenge(
     m: u8,
@@ -115,7 +106,7 @@ fn compute_triptych_challenge(
 ) -> Scalar {
     let m_arr = [m];
     let n_le = (ring.len() as u64).to_le_bytes();
-    let mut part_count = 8usize;
+    let mut part_count = 9usize;
     part_count = part_count.saturating_add(ring.len().saturating_mul(2));
     part_count = part_count.saturating_add(x_commits.len().saturating_mul(3));
     let mut hasher = DomainHasher::new(b"veylith.triptych.ring.v1", part_count);
@@ -284,20 +275,21 @@ impl RingSpendProof {
             gen_pts.push(gens.g_mat[j]);
         }
 
-        let a_commit = RistrettoPoint::vartime_multiscalar_mul(a_scalars.iter(), gen_pts.iter())
+        let a_commit = RistrettoPoint::multiscalar_mul(a_scalars.iter(), gen_pts.iter())
             .compress()
             .to_bytes();
-        let b_commit = RistrettoPoint::vartime_multiscalar_mul(b_scalars.iter(), gen_pts.iter())
+        let b_commit = RistrettoPoint::multiscalar_mul(b_scalars.iter(), gen_pts.iter())
             .compress()
             .to_bytes();
-        let c_commit = RistrettoPoint::vartime_multiscalar_mul(c_scalars.iter(), gen_pts.iter())
+        let c_commit = RistrettoPoint::multiscalar_mul(c_scalars.iter(), gen_pts.iter())
             .compress()
             .to_bytes();
-        let d_commit = RistrettoPoint::vartime_multiscalar_mul(d_scalars.iter(), gen_pts.iter())
+        let d_commit = RistrettoPoint::multiscalar_mul(d_scalars.iter(), gen_pts.iter())
             .compress()
             .to_bytes();
 
         a_scalars.zeroize();
+        b_scalars.zeroize();
         c_scalars.zeroize();
         d_scalars.zeroize();
 
@@ -309,13 +301,9 @@ impl RingSpendProof {
             poly.fill(Scalar::ZERO);
             poly[0] = Scalar::ONE;
             for (deg, &a_j) in a.iter().enumerate() {
-                let bit_i = (i >> deg) & 1;
-                let bit_l = (secret_index >> deg) & 1;
-                let c1 = if bit_i == bit_l {
-                    Scalar::ONE
-                } else {
-                    Scalar::ZERO
-                };
+                let bit_i = ((i >> deg) & 1) as u8;
+                let bit_l = ((secret_index >> deg) & 1) as u8;
+                let c1 = Scalar::from(1u8 ^ (bit_i ^ bit_l));
                 let c0 = if bit_i == 1 { a_j } else { -a_j };
                 for d in (1..=deg + 1).rev() {
                     poly[d] = poly[d] * c0 + poly[d - 1] * c1;
@@ -351,7 +339,7 @@ impl RingSpendProof {
             scalar_buf.clear();
             scalar_buf.extend_from_slice(&p_cols[k]);
             scalar_buf.push(rho[k]);
-            let x_k = RistrettoPoint::vartime_multiscalar_mul(scalar_buf.iter(), x_pts_vec.iter())
+            let x_k = RistrettoPoint::multiscalar_mul(scalar_buf.iter(), x_pts_vec.iter())
                 .compress()
                 .to_bytes();
             x_commits.push(x_k);
@@ -362,10 +350,13 @@ impl RingSpendProof {
             scalar_buf.clear();
             scalar_buf.extend_from_slice(&p_cols[k]);
             scalar_buf.push(sigma[k]);
-            let z_k = RistrettoPoint::vartime_multiscalar_mul(scalar_buf.iter(), z_pts_vec.iter())
+            let z_k = RistrettoPoint::multiscalar_mul(scalar_buf.iter(), z_pts_vec.iter())
                 .compress()
                 .to_bytes();
             z_commits.push(z_k);
+        }
+        for col in &mut p_cols {
+            col.zeroize();
         }
 
         let x_chal = compute_triptych_challenge(
@@ -408,6 +399,9 @@ impl RingSpendProof {
         let z_a = spend_sk * x_pow - rho_sum;
         let z_b = (*delta_b) * x_pow - sigma_sum;
 
+        for col in &mut p_cols {
+            col.zeroize();
+        }
         rho_sum.zeroize();
         sigma_sum.zeroize();
         r_a.zeroize();
@@ -810,7 +804,7 @@ mod tests {
         wrong_m.m = 5;
         assert!(!wrong_m.verify(&ring, &ki, &pseudo_commit, binding));
 
-        // Wrong secret fails prover check cleanly.
+        // Wrong secret fails prover check.
         let wrong_sk = random_nonzero_scalar(&mut rng);
         assert!(RingSpendProof::prove(
             &mut rng,

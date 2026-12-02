@@ -181,6 +181,14 @@ fn write_atomic_with_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err(format!("failed writing temp wallet store: {e}"));
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed setting temp wallet store permissions: {e}"));
+        }
+    }
 
     if path.exists() {
         if bak_path.exists() {

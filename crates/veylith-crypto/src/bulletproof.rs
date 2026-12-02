@@ -10,14 +10,15 @@ use curve25519_dalek::{
     constants::RISTRETTO_BASEPOINT_POINT,
     ristretto::{CompressedRistretto, RistrettoPoint},
     scalar::Scalar,
-    traits::VartimeMultiscalarMul,
+    traits::{MultiscalarMul, VartimeMultiscalarMul},
 };
 use rand_core::{CryptoRngCore, OsRng};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    generator_for_asset, hash_to_scalar, hash_wide, random_scalar, AssetId, ValueCommitment,
+    generator_for_asset, hash_to_scalar, hash_wide, random_nonzero_scalar, random_scalar, AssetId,
+    ValueCommitment,
 };
 
 /// Number of bits proven by `RangeProof64` (`value in [0, 2^64)`).
@@ -57,6 +58,10 @@ fn bp_gens() -> &'static BulletproofGens {
 
 fn msm(scalars: &[Scalar], points: &[RistrettoPoint]) -> RistrettoPoint {
     RistrettoPoint::vartime_multiscalar_mul(scalars.iter(), points.iter())
+}
+
+fn msm_ct(scalars: &[Scalar], points: &[RistrettoPoint]) -> RistrettoPoint {
+    RistrettoPoint::multiscalar_mul(scalars.iter(), points.iter())
 }
 
 fn inner_product(a: &[Scalar], b: &[Scalar]) -> Scalar {
@@ -230,25 +235,24 @@ impl RangeProof64 {
         let mut a_l = [Scalar::ZERO; BITS];
         let mut a_r = [Scalar::ZERO; BITS];
         for i in 0..BITS {
-            if ((value >> i) & 1) == 1 {
-                a_l[i] = Scalar::ONE;
-                a_r[i] = Scalar::ZERO;
-            } else {
-                a_l[i] = Scalar::ZERO;
-                a_r[i] = -Scalar::ONE;
-            }
+            let bit = Scalar::from(((value >> i) & 1) as u8);
+            a_l[i] = bit;
+            a_r[i] = bit - Scalar::ONE;
         }
 
         let alpha = Zeroizing::new(random_scalar(rng));
-        let mut a_pt = RistrettoPoint::mul_base(&alpha);
-        for (i, a_bit) in a_l.iter().enumerate() {
-            if *a_bit != Scalar::ZERO {
-                a_pt += gens.g_vec[i];
-            } else {
-                a_pt -= gens.h_vec[i];
-            }
+        let mut a_scalars = Vec::with_capacity(1 + 2 * BITS);
+        let mut a_points = Vec::with_capacity(1 + 2 * BITS);
+        a_scalars.push(*alpha);
+        a_points.push(RISTRETTO_BASEPOINT_POINT);
+        for i in 0..BITS {
+            a_scalars.push(a_l[i]);
+            a_points.push(gens.g_vec[i]);
+            a_scalars.push(a_r[i]);
+            a_points.push(gens.h_vec[i]);
         }
-        let a_commit = a_pt.compress().to_bytes();
+        let a_commit = msm_ct(&a_scalars, &a_points).compress().to_bytes();
+        a_scalars.zeroize();
 
         let mut s_l = [Scalar::ZERO; BITS];
         let mut s_r = [Scalar::ZERO; BITS];
@@ -267,7 +271,8 @@ impl RangeProof64 {
             s_scalars.push(s_r[i]);
             s_points.push(gens.h_vec[i]);
         }
-        let s_commit = msm(&s_scalars, &s_points).compress().to_bytes();
+        let s_commit = msm_ct(&s_scalars, &s_points).compress().to_bytes();
+        s_scalars.zeroize();
 
         let y = hash_to_scalar(
             b"veylith.bp64.y.v1",
@@ -376,7 +381,8 @@ impl RangeProof64 {
             l_points.extend_from_slice(h_left);
             l_scalars.push(c_l);
             l_points.push(q_pt);
-            let l_bytes = msm(&l_scalars, &l_points).compress().to_bytes();
+            let l_bytes = msm_ct(&l_scalars, &l_points).compress().to_bytes();
+            l_scalars.zeroize();
 
             let mut r_scalars = Vec::with_capacity(2 * m + 1);
             let mut r_points = Vec::with_capacity(2 * m + 1);
@@ -386,7 +392,8 @@ impl RangeProof64 {
             r_points.extend_from_slice(h_right);
             r_scalars.push(c_r);
             r_points.push(q_pt);
-            let r_bytes = msm(&r_scalars, &r_points).compress().to_bytes();
+            let r_bytes = msm_ct(&r_scalars, &r_points).compress().to_bytes();
+            r_scalars.zeroize();
 
             l_vec[round] = l_bytes;
             r_vec[round] = r_bytes;
@@ -493,18 +500,8 @@ impl RangeProof64 {
 
         let two = Scalar::from(2u64);
         for (asset_id, p) in &parsed {
-            let w_j = loop {
-                let r = random_scalar(&mut OsRng);
-                if r != Scalar::ZERO {
-                    break r;
-                }
-            };
-            let c_j = loop {
-                let r = random_scalar(&mut OsRng);
-                if r != Scalar::ZERO {
-                    break r;
-                }
-            };
+            let w_j = random_nonzero_scalar(&mut OsRng);
+            let c_j = random_nonzero_scalar(&mut OsRng);
 
             let y_inv = p.y.invert();
             let z2 = p.z * p.z;

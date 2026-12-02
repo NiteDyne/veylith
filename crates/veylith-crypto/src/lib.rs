@@ -240,6 +240,16 @@ pub fn random_nonzero_scalar(rng: &mut impl CryptoRngCore) -> Scalar {
     }
 }
 
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 pub(crate) fn decompress_non_identity(bytes: &[u8; 32]) -> Option<RistrettoPoint> {
     let pt = CompressedRistretto(*bytes).decompress()?;
     if pt == RistrettoPoint::default() {

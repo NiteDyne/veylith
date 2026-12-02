@@ -85,9 +85,33 @@ fn is_binary_content_type(req: &http::HttpRequest) -> bool {
         .unwrap_or(false)
 }
 
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+    }
+}
+
+fn normalize_rate_limit_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match canonical_ip(ip) {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                std::net::IpAddr::V6(v6)
+            } else {
+                let s = v6.segments();
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
 fn requester_ip_key(req: &http::HttpRequest) -> String {
     req.peer_addr
-        .map(|a| a.ip().to_string())
+        .map(|a| normalize_rate_limit_ip(a.ip()).to_string())
         .unwrap_or_else(|| String::from("local"))
 }
 
@@ -366,6 +390,17 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>
     if txs.is_empty() {
         return RpcReply::json_err(400, "400 Bad Request", "tx batch cannot be empty");
     }
+    let is_testnet = match engine.read() {
+        Ok(guard) => guard.mode() == NodeMode::Testnet,
+        Err(_) => return RpcReply::poisoned_lock(),
+    };
+    if is_testnet && txs.iter().any(|tx| matches!(tx, VeyTx::Mixed { .. })) {
+        return RpcReply::json_err(
+            403,
+            "403 Forbidden",
+            "VeyTx::Mixed is disabled on /api/tx/batch in testnet mode",
+        );
+    }
 
     let verified_results = VerifiedCryptoTx::verify_batch_parallel(txs);
     let mut valid = Vec::with_capacity(verified_results.len());
@@ -444,7 +479,9 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
             *replay_tag
         }
     };
-    let fresh_tag = {
+    let fresh_tag = if let Some(ref p2p) = p2p_opt {
+        p2p.record_onion_replay_tag(replay_tag)
+    } else {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
@@ -480,7 +517,9 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
                     "P2P relay is disabled on this node",
                 );
             };
-            if !p2p.local_addr().ip().is_loopback() && next_sock.ip().is_loopback() {
+            if !canonical_ip(p2p.local_addr().ip()).is_loopback()
+                && canonical_ip(next_sock.ip()).is_loopback()
+            {
                 return RpcReply::json_err(
                     400,
                     "400 Bad Request",
@@ -526,10 +565,7 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
             };
             submit_verified_tx_rpc(engine, vtx).map_or_else(
                 |(status, msg)| RpcReply::from_engine_err(status, msg),
-                |(resp, gossip)| {
-                    gossip.flush();
-                    RpcReply::json_ok(&OnionSubmitResponse::Committed(resp))
-                },
+                |(resp, gossip)| reply_with_gossip(&OnionSubmitResponse::Committed(resp), gossip),
             )
         }
     }
@@ -689,7 +725,12 @@ fn handle_node_ws_upgrade(
         }
         let rem_lifetime = http::WS_MAX_CONN_LIFETIME.saturating_sub(elapsed);
         let _ = stream.set_read_timeout(Some(http::WS_IDLE_TIMEOUT.min(rem_lifetime)));
-        let Ok(frame) = http::ws::read_ws_frame(stream, MAX_HTTP_BODY_BYTES, true) else {
+        let Ok(frame) = http::ws::read_ws_frame_with_route_limit(
+            stream,
+            MAX_HTTP_BODY_BYTES,
+            true,
+            node_route_max_body_bytes,
+        ) else {
             break;
         };
         match frame.opcode {

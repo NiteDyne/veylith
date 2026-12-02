@@ -1369,3 +1369,78 @@ fn wallet_formats_native_vylt_addresses_tolerates_legacy_and_emits_turnstile_war
     assert_eq!(round_self_shield.len(), 2);
     assert!(round_self_shield[0].contains("Turnstile entry"));
 }
+
+#[test]
+fn ring_decoy_selection_excludes_cross_asset_and_sibling_inputs() {
+    use std::collections::HashSet;
+    use veylith_crypto::{random_nonzero_scalar, AssetId};
+    use veylith_node::{CommittedOutputDto, NotesResponse};
+
+    let mut rng = DeterministicRng::from_seed(9101);
+    let alice = StealthKeypair::generate(&mut rng);
+    let decoy_owner = StealthKeypair::generate(&mut rng);
+    let custom_asset = AssetId([9u8; 32]);
+
+    let make_note = |rng: &mut DeterministicRng,
+                     leaf_index: usize,
+                     asset_id: AssetId,
+                     owner: &StealthKeypair|
+     -> CommittedOutputDto {
+        let tx_sk = random_nonzero_scalar(rng);
+        let (stealth, shared) = derive_stealth_output(&owner.address(), tx_sk, 0).unwrap();
+        let blind = random_scalar(rng);
+        let (value_commit, range_proof) = RangeProof64::prove(rng, 50, blind);
+        let memo = encrypt_note_memo(shared, &stealth, 50, blind, "note");
+        let output = ShieldedOutput::new_asset(asset_id, stealth, value_commit, range_proof, memo);
+        CommittedOutputDto {
+            leaf_index,
+            commitment_hash: encode_hex(&output.commitment_hash),
+            output_pubkey: String::new(),
+            tx_pubkey: String::new(),
+            value_commit: String::new(),
+            range_proof_bits: 64,
+            memo_ciphertext_hex: String::new(),
+            spent: false,
+            demo_owner: None,
+            demo_value_motes: None,
+            demo_memo: None,
+            output,
+        }
+    };
+
+    let notes = NotesResponse {
+        anchor_root: String::new(),
+        spent_nullifiers: Vec::new(),
+        outputs: vec![
+            make_note(&mut rng, 0, AssetId::NATIVE_VYLT, &alice),
+            make_note(&mut rng, 1, AssetId::NATIVE_VYLT, &alice),
+            make_note(&mut rng, 2, custom_asset, &decoy_owner),
+            make_note(&mut rng, 3, custom_asset, &decoy_owner),
+            make_note(&mut rng, 4, AssetId::NATIVE_VYLT, &decoy_owner),
+        ],
+        from_leaf: 0,
+        total_outputs: 5,
+        has_more: false,
+    };
+
+    let excluded = HashSet::from([0usize, 1usize]);
+    let (indices, _, _) =
+        crate::tx::pick_ring_members_excluding(&mut rng, &notes, 0, 2, &excluded).unwrap();
+    assert_eq!(indices, vec![0, 4]);
+    assert!(crate::tx::pick_ring_members_excluding(&mut rng, &notes, 0, 4, &excluded).is_err());
+}
+
+#[test]
+fn transport_security_invariants_loopback_and_header_conflict() {
+    let conflict_head =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert!(crate::transport::try_parse_http_head(conflict_head).is_err());
+
+    assert!(!RpcClient::new("http://127.0.0.1:8080")
+        .with_front_domain(Some(String::from("cdn.example:443")))
+        .is_loopback());
+    assert!(!RpcClient::new("https://origin.example")
+        .with_front_domain(Some(String::from("127.0.0.1:8080")))
+        .is_loopback());
+    assert!(RpcClient::new("http://[::ffff:127.0.0.1]:8080").is_loopback());
+}

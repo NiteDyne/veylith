@@ -102,6 +102,9 @@ fn run_cli() -> Result<(), String> {
     } else {
         let url = rpc_url.ok_or_else(|| String::from("missing --rpc"))?;
         let token = token_contract.ok_or_else(|| String::from("--rpc requires --token <0x...>"))?;
+        if presale_contract.is_some() && presale_topic0.is_none() {
+            return Err(String::from("--presale requires --presale-topic0 <0x...>"));
+        }
         let from_block: u64 = from_block_raw
             .ok_or_else(|| String::from("--rpc requires --from-block <u64>"))?
             .parse()
@@ -118,6 +121,11 @@ fn run_cli() -> Result<(), String> {
         };
         let exclusions: Vec<ExcludedAddress> = match exclusions_path {
             Some(p) => {
+                let meta = fs::metadata(&p)
+                    .map_err(|e| format!("failed inspecting exclusions '{p}': {e}"))?;
+                if meta.len() > 16 * 1024 * 1024 {
+                    return Err(format!("exclusions JSON '{p}' exceeds 16 MiB limit"));
+                }
                 let raw_ex = fs::read_to_string(&p)
                     .map_err(|e| format!("failed reading exclusions '{p}': {e}"))?;
                 serde_json::from_str(&raw_ex)

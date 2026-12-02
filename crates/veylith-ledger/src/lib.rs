@@ -1,7 +1,7 @@
 //! Veylith ledger accounting, Multi-Asset Shielded Pool (MASP),
 //! genesis vault split, encrypted memos, mixed turnstile enforcement, and blind slashing.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use veylith_crypto::poseidon2::Poseidon2Accumulator;
@@ -124,6 +124,7 @@ pub struct LedgerState {
     pub committed_outputs: Vec<IndexedOutput>,
     pub valid_roots: HashSet<[u8; 32]>,
     valid_roots_order: VecDeque<[u8; 32]>,
+    valid_root_output_counts: HashMap<[u8; 32], usize>,
     pub spent_nullifiers: HashSet<[u8; 32]>,
     committed_commitments: HashSet<[u8; 32]>,
     committed_output_pubkeys: HashSet<[u8; 32]>,
@@ -160,6 +161,8 @@ impl LedgerState {
         valid_roots.insert(initial_root);
         let mut valid_roots_order = VecDeque::new();
         valid_roots_order.push_back(initial_root);
+        let mut valid_root_output_counts = HashMap::new();
+        valid_root_output_counts.insert(initial_root, 0);
         let ecosystem_infra_remaining_motes = genesis.ecosystem_infra_motes;
         Ok(Self {
             transparent_pool_motes: genesis.ops_gas_float_motes,
@@ -174,6 +177,7 @@ impl LedgerState {
             committed_outputs: Vec::new(),
             valid_roots,
             valid_roots_order,
+            valid_root_output_counts,
             spent_nullifiers: HashSet::new(),
             committed_commitments: HashSet::new(),
             committed_output_pubkeys: HashSet::new(),
@@ -234,9 +238,12 @@ impl LedgerState {
     fn record_valid_root(&mut self, root: [u8; 32]) {
         if self.valid_roots.insert(root) {
             self.valid_roots_order.push_back(root);
+            self.valid_root_output_counts
+                .insert(root, self.committed_outputs.len());
             while self.valid_roots_order.len() > MAX_VALID_ROOTS {
                 if let Some(evicted) = self.valid_roots_order.pop_front() {
                     self.valid_roots.remove(&evicted);
+                    self.valid_root_output_counts.remove(&evicted);
                 }
             }
         }
@@ -340,6 +347,7 @@ impl LedgerState {
             committed_output_pubkeys,
             valid_roots,
             valid_roots_order,
+            valid_root_output_counts,
         ) = rebuild_snapshot_accumulators(&snap.committed_outputs, snap.valid_roots)?;
 
         let spent_nullifiers: HashSet<[u8; 32]> = snap.spent_nullifiers.into_iter().collect();
@@ -367,6 +375,7 @@ impl LedgerState {
             committed_outputs: snap.committed_outputs,
             valid_roots,
             valid_roots_order,
+            valid_root_output_counts,
             spent_nullifiers,
             committed_commitments,
             committed_output_pubkeys,
@@ -453,11 +462,7 @@ impl LedgerState {
         if !is_valid_non_identity_point(&burn_commitment) {
             return Err(LedgerError::InvalidBurnCommitment);
         }
-        if self
-            .validator_bonds
-            .values()
-            .any(|b| b.burn_commitment == burn_commitment && b.slashed)
-        {
+        if self.is_burn_commitment_slashed(&burn_commitment) {
             return Err(LedgerError::StakeAlreadySlashed);
         }
         if self
@@ -975,6 +980,9 @@ impl LedgerState {
             | VeyTx::Shield { fee_motes, .. } => *fee_motes,
             VeyTx::Slash { .. } => return Ok(()),
         };
+        if paid_motes > MAX_BASE_FEE_MOTES {
+            return Err(LedgerError::ArithmeticOverflow);
+        }
         if paid_motes < self.fee_market.base_fee_motes {
             return Err(LedgerError::FeeBelowBaseFee {
                 paid_motes,
@@ -1204,6 +1212,9 @@ impl LedgerState {
                 {
                     return Err(LedgerError::EmptyInputs);
                 }
+                if !self.valid_roots.contains(anchor_root) {
+                    return Err(LedgerError::UnknownAnchorRoot);
+                }
                 if !shielded_inputs.is_empty() {
                     self.check_spends_stateful(*anchor_root, shielded_inputs)?;
                 }
@@ -1336,6 +1347,9 @@ impl LedgerState {
                 if outputs.len() > MAX_TX_OUTPUTS {
                     return Err(LedgerError::TxBatchTooLarge);
                 }
+                if outputs.iter().any(|o| o.asset_id != AssetId::NATIVE_VYLT) {
+                    return Err(LedgerError::InvalidAssetId);
+                }
                 if !is_valid_non_identity_point(from_pubkey) {
                     return Err(LedgerError::InvalidTransparentAddress);
                 }
@@ -1420,6 +1434,19 @@ impl LedgerState {
 
     fn apply_tx_inner(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
         tx.validate_suite()?;
+        match tx {
+            VeyTx::Shielded { fee_motes, .. }
+            | VeyTx::Mixed { fee_motes, .. }
+            | VeyTx::RingShielded { fee_motes, .. }
+            | VeyTx::Transparent { fee_motes, .. }
+            | VeyTx::Unshield { fee_motes, .. }
+            | VeyTx::Shield { fee_motes, .. }
+                if *fee_motes > MAX_BASE_FEE_MOTES =>
+            {
+                return Err(LedgerError::ArithmeticOverflow);
+            }
+            _ => {}
+        }
         match tx {
             VeyTx::Shielded { .. } => self.apply_shielded(tx, verify_crypto),
             VeyTx::Mixed { .. } => self.apply_mixed(tx, verify_crypto),
@@ -1523,6 +1550,9 @@ impl LedgerState {
             return Err(LedgerError::EmptyInputs);
         }
 
+        if !self.valid_roots.contains(anchor_root) {
+            return Err(LedgerError::UnknownAnchorRoot);
+        }
         let binding = if verify_crypto {
             let b = tx
                 .binding_digest()
@@ -1592,15 +1622,23 @@ impl LedgerState {
         anchor_root: [u8; 32],
         inputs: &[RingSpend],
     ) -> Result<(), LedgerError> {
-        if !self.valid_roots.contains(&anchor_root) {
-            return Err(LedgerError::UnknownAnchorRoot);
-        }
+        let anchor_output_count = *self
+            .valid_root_output_counts
+            .get(&anchor_root)
+            .ok_or(LedgerError::UnknownAnchorRoot)?;
         let mut seen_nf = HashSet::with_capacity(inputs.len());
         for sp in inputs {
             if self.spent_nullifiers.contains(&sp.nullifier) || !seen_nf.insert(sp.nullifier) {
                 return Err(LedgerError::DuplicateNullifier);
             }
             validate_ring_spend_shape(sp)?;
+            for &raw_idx in &sp.ring_indices {
+                let idx =
+                    usize::try_from(raw_idx).map_err(|_| LedgerError::InvalidMembershipProof)?;
+                if idx >= anchor_output_count {
+                    return Err(LedgerError::InvalidMembershipProof);
+                }
+            }
         }
         Ok(())
     }
@@ -1800,6 +1838,12 @@ impl LedgerState {
         else {
             return Err(LedgerError::InvalidSlashProof);
         };
+        if *digest_a >= *digest_b {
+            return Err(LedgerError::InvalidSlashProof);
+        }
+        if self.is_burn_commitment_slashed(burn_commitment) {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
         let (stake_idx, stake) = self
             .stakes
             .iter()
@@ -1857,10 +1901,15 @@ impl LedgerState {
 
     fn apply_slash(&mut self, tx: &VeyTx) -> Result<(), LedgerError> {
         let validation = self.validate_slash_stateful(tx)?;
+        let burn_commitment = self.stakes[validation.stake_idx].burn_commitment;
         self.total_slashed_motes = validation.next_slashed;
         self.slash_burned_motes = validation.next_burned;
         self.slash_bounty_motes = validation.next_bounty;
-        self.stakes[validation.stake_idx].slashed = true;
+        for stake in &mut self.stakes {
+            if stake.burn_commitment == burn_commitment {
+                stake.slashed = true;
+            }
+        }
         if let Some(validator_id) = validation.validator_id {
             if let Some(bond) = self.validator_bonds.get_mut(&validator_id) {
                 bond.slashed = true;
@@ -2023,6 +2072,9 @@ impl LedgerState {
         }
         if outputs.len() > MAX_TX_OUTPUTS {
             return Err(LedgerError::TxBatchTooLarge);
+        }
+        if outputs.iter().any(|o| o.asset_id != AssetId::NATIVE_VYLT) {
+            return Err(LedgerError::InvalidAssetId);
         }
         if !is_valid_non_identity_point(from_pubkey) {
             return Err(LedgerError::InvalidTransparentAddress);
@@ -2286,6 +2338,16 @@ fn validate_snapshot_pools(
             "validator_rewards_pool_motes cannot be less than total_minted_rewards_motes",
         ));
     }
+    let max_minted_for_epochs: u128 = snap
+        .settled_reward_epochs
+        .iter()
+        .map(|&ep| u128::from(EpochEmissionSchedule::epoch_emission_motes(ep)))
+        .sum();
+    if u128::from(snap.total_minted_rewards_motes) > max_minted_for_epochs {
+        return Err(LedgerError::CorruptSnapshot(
+            "total_minted_rewards_motes exceeds settled epoch emission schedule ceiling",
+        ));
+    }
     let tracked_vylt = u128::from(snap.transparent_pool_motes)
         + transparent_acct_total
         + u128::from(snap.shielded_pool_motes)
@@ -2309,11 +2371,12 @@ fn validate_snapshot_pools(
         .ok_or(LedgerError::CorruptSnapshot(
             "genesis victim_vault_motes exceeds total_motes",
         ))?;
-    let max_vylt =
-        u128::from(non_restitution_genesis) + u128::from(snap.total_minted_rewards_motes);
+    let max_vylt = u128::from(non_restitution_genesis)
+        + u128::from(snap.restitution.claimed_motes)
+        + u128::from(snap.total_minted_rewards_motes);
     if tracked_vylt > max_vylt {
         return Err(LedgerError::CorruptSnapshot(
-            "tracked native pools exceed non-restitution genesis plus minted rewards",
+            "tracked native pools exceed non-restitution genesis plus restitution and minted rewards",
         ));
     }
     Ok(())
@@ -2538,6 +2601,7 @@ type RebuiltAccumulators = (
     HashSet<[u8; 32]>,
     HashSet<[u8; 32]>,
     VecDeque<[u8; 32]>,
+    HashMap<[u8; 32], usize>,
 );
 
 fn rebuild_snapshot_accumulators(
@@ -2548,6 +2612,8 @@ fn rebuild_snapshot_accumulators(
     let mut poseidon2_accumulator = Poseidon2Accumulator::default();
     let mut committed_commitments = HashSet::with_capacity(committed_outputs.len());
     let mut committed_output_pubkeys = HashSet::with_capacity(committed_outputs.len());
+    let mut produced_roots = HashMap::with_capacity(committed_outputs.len().saturating_add(1));
+    produced_roots.insert(accumulator.root(), 0usize);
 
     for (expected_idx, indexed) in committed_outputs.iter().enumerate() {
         if indexed.leaf_index != expected_idx {
@@ -2565,6 +2631,7 @@ fn rebuild_snapshot_accumulators(
         indexed.output.verify_integrity_without_range()?;
         accumulator.append(indexed.output.commitment_hash);
         poseidon2_accumulator.append(indexed.output.commitment_hash);
+        produced_roots.insert(accumulator.root(), expected_idx + 1);
     }
 
     if !committed_outputs.is_empty() {
@@ -2615,17 +2682,25 @@ fn rebuild_snapshot_accumulators(
     }
     let mut valid_roots = HashSet::with_capacity(valid_roots_raw.len());
     let mut valid_roots_order = VecDeque::with_capacity(valid_roots_raw.len());
+    let mut valid_root_output_counts = HashMap::with_capacity(valid_roots_raw.len());
     for root in valid_roots_raw {
+        let Some(&output_count) = produced_roots.get(&root) else {
+            return Err(LedgerError::CorruptSnapshot(
+                "valid_roots contains root not produced by committed_outputs",
+            ));
+        };
         if !valid_roots.insert(root) {
             return Err(LedgerError::CorruptSnapshot(
                 "duplicate entry in valid_roots",
             ));
         }
         valid_roots_order.push_back(root);
+        valid_root_output_counts.insert(root, output_count);
     }
-    if !valid_roots.contains(&accumulator.root()) {
+    let tip_root = accumulator.root();
+    if !valid_roots.contains(&tip_root) || valid_roots_order.back() != Some(&tip_root) {
         return Err(LedgerError::CorruptSnapshot(
-            "rebuilt accumulator root absent from valid_roots",
+            "rebuilt accumulator root absent from valid_roots tail",
         ));
     }
 
@@ -2636,6 +2711,7 @@ fn rebuild_snapshot_accumulators(
         committed_output_pubkeys,
         valid_roots,
         valid_roots_order,
+        valid_root_output_counts,
     ))
 }
 
@@ -2668,7 +2744,7 @@ fn validate_snapshot_stakes(
     slashed_bond_motes: u128,
 ) -> Result<(), LedgerError> {
     let mut seen_stakes = HashSet::new();
-    let mut slashed_sum = slashed_bond_motes;
+    let mut unbonded_slashed_bounds: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
     for stake in stakes {
         if stake.epoch_rounds == 0 || stake.staked_motes == 0 {
             return Err(LedgerError::CorruptSnapshot(
@@ -2693,13 +2769,28 @@ fn validate_snapshot_stakes(
                     ));
                 }
             } else if !slashed_bond_burns.contains(&stake.burn_commitment) {
-                slashed_sum = slashed_sum
-                    .checked_add(u128::from(stake.staked_motes))
-                    .ok_or(LedgerError::CorruptSnapshot("slashed stake sum overflow"))?;
+                unbonded_slashed_bounds
+                    .entry(stake.burn_commitment)
+                    .and_modify(|(min_m, max_m)| {
+                        *min_m = (*min_m).min(stake.staked_motes);
+                        *max_m = (*max_m).max(stake.staked_motes);
+                    })
+                    .or_insert((stake.staked_motes, stake.staked_motes));
             }
         }
     }
-    if slashed_sum != u128::from(total_slashed_motes) {
+    let mut min_slashed_sum = slashed_bond_motes;
+    let mut max_slashed_sum = slashed_bond_motes;
+    for (min_m, max_m) in unbonded_slashed_bounds.into_values() {
+        min_slashed_sum = min_slashed_sum
+            .checked_add(u128::from(min_m))
+            .ok_or(LedgerError::CorruptSnapshot("slashed stake sum overflow"))?;
+        max_slashed_sum = max_slashed_sum
+            .checked_add(u128::from(max_m))
+            .ok_or(LedgerError::CorruptSnapshot("slashed stake sum overflow"))?;
+    }
+    let total_slashed = u128::from(total_slashed_motes);
+    if total_slashed < min_slashed_sum || total_slashed > max_slashed_sum {
         return Err(LedgerError::CorruptSnapshot(
             "total_slashed_motes mismatch against slashed stakes",
         ));

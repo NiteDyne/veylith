@@ -616,10 +616,26 @@ fn http_post_bytes(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]
         body.len()
     );
     stream.write_all(head.as_bytes()).unwrap();
-    stream.write_all(body).unwrap();
-    stream.flush().unwrap();
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
+    if let Err(e) = stream.write_all(body).and_then(|_| stream.flush()) {
+        assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            "unexpected HTTP POST write error: {e}"
+        );
+    }
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    let resp = String::from_utf8_lossy(&raw).into_owned();
     let status = resp
         .lines()
         .next()
@@ -2875,6 +2891,19 @@ fn http_hardening_rejects_bare_lf_empty_headers_bad_ipv6_and_enforces_allowed_ho
         "expected 400 on bare LF/empty header line, got: {empty_hdr}"
     );
 
+    let colon_space_hdr = send_raw("GET /api/health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n");
+    assert!(
+        colon_space_hdr.starts_with("HTTP/1.1 400 "),
+        "expected 400 on whitespace before colon in header name, got: {colon_space_hdr}"
+    );
+
+    let obs_fold_hdr =
+        send_raw("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n folded: val\r\n\r\n");
+    assert!(
+        obs_fold_hdr.starts_with("HTTP/1.1 400 "),
+        "expected 400 on obs-fold header line, got: {obs_fold_hdr}"
+    );
+
     let mut rng = DeterministicRng::from_seed(9402);
     let user = StealthKeypair::generate(&mut rng);
     let body = format!(
@@ -3102,13 +3131,27 @@ fn out_of_order_anchor_execution_and_veybatchair_wave_cert_summary() {
         r2_early_digests.push(h.digest());
         r2_headers.push(h);
     }
-    let mut r3_headers = Vec::with_capacity(5);
-    for &i in &early_indices {
-        r3_headers.push(make_hdr(
+    let mut r3_digests = Vec::with_capacity(7);
+    let mut r3_headers = Vec::with_capacity(7);
+    for i in 0..7usize {
+        let h = make_hdr(i, 3, r2_early_digests.clone(), empty_batch_root(epoch, 3));
+        r3_digests.push(h.digest());
+        r3_headers.push(h);
+    }
+    let mut r4_digests = Vec::with_capacity(7);
+    let mut r4_headers = Vec::with_capacity(7);
+    for i in 0..7usize {
+        let h = make_hdr(i, 4, r3_digests.clone(), empty_batch_root(epoch, 4));
+        r4_digests.push(h.digest());
+        r4_headers.push(h);
+    }
+    let mut r5_headers = Vec::with_capacity(7);
+    for i in 0..7usize {
+        r5_headers.push(make_hdr(
             i,
-            3,
-            r2_early_digests.clone(),
-            empty_batch_root(epoch, 3),
+            5,
+            r4_digests.clone(),
+            empty_batch_root(epoch, 5),
         ));
     }
 
@@ -3117,32 +3160,35 @@ fn out_of_order_anchor_execution_and_veybatchair_wave_cert_summary() {
     batch1.extend(r1_headers);
     batch1.extend(r2_headers);
     batch1.extend(r3_headers);
+    batch1.extend(r4_headers);
+    batch1.extend(r5_headers);
     let (admitted, _) = engine.apply_external_verified_batch(vec![vtx]);
     assert_eq!(admitted, 1);
     let _ = engine.apply_remote_headers(batch1);
-    assert_eq!(engine.dag.committed_rounds, vec![1]);
-    assert!(engine.executed_anchor_rounds.contains(&1));
-    assert!(!engine.executed_anchor_rounds.contains(&0));
+    // Wave 1 (round 3) indirectly commits Wave 0 (round 0) first, preserving total order.
+    assert_eq!(engine.dag.committed_rounds, vec![0, 3]);
+    assert!(engine.executed_anchor_rounds.contains(&0));
+    assert!(engine.executed_anchor_rounds.contains(&3));
     assert_eq!(engine.ledger.committed_outputs.len(), 1);
-    let cert1 = engine
+    let cert0 = engine
         .state_snapshot()
         .last_wave_cert
-        .expect("VeyBatchAir wave certification after Round 1");
-    assert!(cert1.verified);
-    assert_eq!(cert1.committed_round, 1);
-    assert_eq!(cert1.tx_count, 1);
-    assert_eq!(cert1.soundness_bits, CONJECTURED_SOUNDNESS_BITS);
-    assert!(cert1.proof_bytes > 0);
+        .expect("VeyBatchAir wave certification after indirect Wave 0 commit");
+    assert!(cert0.verified);
+    assert_eq!(cert0.committed_round, 0);
+    assert_eq!(cert0.tx_count, 1);
+    assert_eq!(cert0.soundness_bits, CONJECTURED_SOUNDNESS_BITS);
+    assert!(cert0.proof_bytes > 0);
 
-    // Deliver delayed Round 2 certifier so Round 0 commits BEFORE Round 1 in sorted order.
+    // Delayed 5th Round 2 certifier is idempotent once Wave 0 was indirectly committed.
     let h2_delayed = make_hdr(delayed_idx, 2, r1_voters_subset, empty_batch_root(epoch, 2));
     let _ = engine.apply_remote_headers(vec![h2_delayed]);
 
-    assert_eq!(engine.dag.committed_rounds, vec![0, 1]);
+    assert_eq!(engine.dag.committed_rounds, vec![0, 3]);
     assert!(engine.executed_anchor_rounds.contains(&0));
-    assert!(engine.executed_anchor_rounds.contains(&1));
+    assert!(engine.executed_anchor_rounds.contains(&3));
     assert_eq!(engine.ledger.committed_outputs.len(), 1);
-    assert_eq!(engine.state_snapshot().last_wave_cert, Some(cert1));
+    assert_eq!(engine.state_snapshot().last_wave_cert, Some(cert0));
 }
 
 #[test]
@@ -3352,12 +3398,24 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
         target_snap.shielded_pool_motes,
         source_snap.shielded_pool_motes
     );
-    assert_eq!(target_snap.last_wave_cert, source_snap.last_wave_cert);
+    assert_eq!(target_snap.last_wave_cert, None);
+    assert_eq!(
+        target
+            .executed_anchor_rounds
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        target.dag.committed_rounds
+    );
 
-    // Case 1: Tampering summary invalidates bundle_digest.
+    // Case 1: Tampering summary or dag_headers invalidates bundle_digest.
     let mut bad_digest = bundle.clone();
     bad_digest.summary.accumulator_root[0] ^= 0xFF;
     assert!(target.import_verified_checkpoint(bad_digest).is_err());
+
+    let mut stripped_headers = bundle.clone();
+    stripped_headers.dag_headers.pop();
+    assert!(target.import_verified_checkpoint(stripped_headers).is_err());
 
     // Case 2: Recomputing bundle_digest over an invariant-violating snapshot fails LedgerState::from_snapshot.
     let mut bad_invariants = bundle;
@@ -3370,6 +3428,7 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
         bad_invariants.version,
         &bad_invariants.summary,
         &bad_invariants.snapshot,
+        &bad_invariants.dag_headers,
     )
     .expect("recompute digest");
     assert!(target.import_verified_checkpoint(bad_invariants).is_err());
@@ -3379,10 +3438,11 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
 fn peer_book_persistence_and_dns_seed_resolution() {
     use veylith_net::{load_peer_book_filtered, resolve_dns_seeds, DandelionConfig, P2pNode};
 
-    let resolved = resolve_dns_seeds(&[String::from("127.0.0.1:19401")], 4);
+    assert!(resolve_dns_seeds(&[String::from("127.0.0.1:19401")], 4).is_empty());
+    let resolved = resolve_dns_seeds(&[String::from("198.51.100.10:19401")], 4);
     assert_eq!(
         resolved,
-        vec!["127.0.0.1:19401".parse::<SocketAddr>().expect("addr")]
+        vec!["198.51.100.10:19401".parse::<SocketAddr>().expect("addr")]
     );
 
     let dir = std::env::temp_dir().join(format!("veylith_peerbook_test_{}", std::process::id()));
@@ -3531,4 +3591,240 @@ fn restart_preserves_equivocated_header_parent_and_dag_consistency() {
         .contains_key(&h1_citing_b_digest));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http10_missing_host_ws_route_limit_and_testnet_batch_mixed_rejected() {
+    use veylith_crypto::{
+        derive_stealth_output, encrypt_note_memo, prove_blinding_excess, random_nonzero_scalar,
+        random_scalar, DeterministicRng, RangeProof64, StealthKeypair,
+    };
+    use veylith_ledger::compute_tx_binding;
+
+    let cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: false,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 10,
+        validator_slots: None,
+        ..NodeConfig::default()
+    };
+    let engine = Arc::new(RwLock::new(
+        NodeEngine::new_with_config(cfg, None).expect("boot testnet node"),
+    ));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind node");
+
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /api/health HTTP/1.0\r\n\r\n").unwrap();
+    s.flush().unwrap();
+    let mut raw_resp = String::new();
+    let _ = s.read_to_string(&mut raw_resp);
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 403 "),
+        "HTTP/1.0 missing Host on loopback must return 403, got: {raw_resp}"
+    );
+
+    let mut rng = DeterministicRng::from_seed(9944);
+    let user = StealthKeypair::generate(&mut rng);
+    let (stealth, shared) =
+        derive_stealth_output(&user.address(), random_nonzero_scalar(&mut rng), 0).unwrap();
+    let blind = random_scalar(&mut rng);
+    let amt = 10 * MOTES_PER_VYLT;
+    let (commit, range) = RangeProof64::prove(&mut rng, amt, blind);
+    let memo = encrypt_note_memo(shared, &stealth, amt, blind, "mixed-batch");
+    let out = ShieldedOutput::new(stealth, commit, range, memo);
+    let anchor = LedgerState::bootstrap(100_000_000, [0u8; 32])
+        .unwrap()
+        .accumulator
+        .root();
+    let bind = compute_tx_binding(
+        1,
+        anchor,
+        amt + DEFAULT_FEE_MOTES,
+        0,
+        DEFAULT_FEE_MOTES,
+        &[],
+        &[out.commitment_hash],
+    );
+    let drain_tx = VeyTx::Mixed {
+        anchor_root: anchor,
+        transparent_in_motes: amt + DEFAULT_FEE_MOTES,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![out],
+        fee_motes: DEFAULT_FEE_MOTES,
+        excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+    };
+    let batch_json = serde_json::to_string(&vec![drain_tx]).unwrap();
+    let (st_batch, _) = http_post_raw(addr, "/api/tx/batch", &batch_json);
+    assert_eq!(st_batch, 403);
+
+    // WS envelope targeting /api/onion (>64 KiB) is rejected early by read_ws_frame_with_route_limit.
+    let mut envelope = Vec::new();
+    envelope.push(1u8);
+    let path = b"/api/onion";
+    envelope.extend_from_slice(&(path.len() as u16).to_be_bytes());
+    envelope.extend_from_slice(path);
+    envelope.push(1u8);
+    envelope.extend_from_slice(&((128 * 1024) as u32).to_be_bytes());
+    envelope.extend_from_slice(&vec![0u8; 128 * 1024]);
+    let mut wire = Vec::new();
+    http::ws::write_ws_frame(
+        &mut wire,
+        http::ws::OP_BINARY,
+        &envelope,
+        Some([1, 2, 3, 4]),
+    )
+    .unwrap();
+    let mut cursor = std::io::Cursor::new(wire);
+    assert!(http::ws::read_ws_frame_with_route_limit(
+        &mut cursor,
+        MAX_HTTP_BODY_BYTES,
+        true,
+        rpc::node_route_max_body_bytes,
+    )
+    .is_err());
+}
+
+#[test]
+fn mid_epoch_slash_restart_tail_empty_and_next_epoch_header_buffering() {
+    use veylith_consensus::{empty_batch_root, DagHeader, DAG_HEADER_SUITE_V1_TRAPDOOR};
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+    use veylith_storage::RedbLedgerStore;
+
+    let dir = std::env::temp_dir().join(format!("veylith_slash_tail_epoch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut rng = DeterministicRng::from_seed(9955);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let cfg = NodeConfig {
+        seed: 9955,
+        mode: NodeMode::Demo,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: Some(vec![1, 2, 3]),
+        epoch_rounds: Some(12),
+    };
+
+    let (epoch1, h_slash_r0_digest, next_epoch_hdr);
+    {
+        let store = Arc::new(RedbLedgerStore::open(&dir).expect("open redb"));
+        let mut engine =
+            NodeEngine::new_with_store(cfg.clone(), Some(store), vals.clone()).expect("boot node");
+        epoch1 = engine.epoch;
+        let sched0 = vals[0].prepare_epoch(epoch1, 12).unwrap();
+        let make_h0 = |batch_seed: u8| {
+            let batch_root = [batch_seed; 32];
+            let d = DagHeader::compute_digest(
+                DAG_HEADER_SUITE_V1_TRAPDOOR,
+                epoch1,
+                0,
+                &vals[0].burn_commitment,
+                &[],
+                &batch_root,
+            );
+            let sig = vals[0].sign_round_header(&sched0, 0, d).unwrap();
+            DagHeader::new(
+                epoch1,
+                0,
+                vals[0].burn_commitment,
+                Vec::new(),
+                batch_root,
+                sig,
+            )
+        };
+        let ha = make_h0(11);
+        let hb = make_h0(22);
+        h_slash_r0_digest = ha.digest();
+        let (_, _, _, slashes) = engine.apply_remote_headers(vec![ha, hb]);
+        assert_eq!(slashes.len(), 1);
+        assert!(engine.ledger.stakes.iter().any(|s| s.epoch == epoch1
+            && s.burn_commitment == vals[0].burn_commitment
+            && s.slashed));
+
+        // Prepare epoch + 1 header for rollover buffering test below.
+        let sched_next = vals[2].prepare_epoch(epoch1 + 1, 12).unwrap();
+        let e2_root = empty_batch_root(epoch1 + 1, 0);
+        let e2_d = DagHeader::compute_digest(
+            DAG_HEADER_SUITE_V1_TRAPDOOR,
+            epoch1 + 1,
+            0,
+            &vals[2].burn_commitment,
+            &[],
+            &e2_root,
+        );
+        let e2_sig = vals[2].sign_round_header(&sched_next, 0, e2_d).unwrap();
+        next_epoch_hdr = DagHeader::new(
+            epoch1 + 1,
+            0,
+            vals[2].burn_commitment,
+            Vec::new(),
+            e2_root,
+            e2_sig,
+        );
+    }
+
+    // Restart from persisted Redb store mid-epoch with validator 0 already slashed:
+    // epoch1 DAG replay must succeed, tail round 10 must force empty batch_root, and rollover must drain buffered epoch+1 header.
+    let store2 = Arc::new(RedbLedgerStore::open(&dir).expect("reopen redb"));
+    let mut reopened =
+        NodeEngine::new_with_store(cfg, Some(store2), vals.clone()).expect("restart mid-epoch");
+    assert_eq!(reopened.epoch, epoch1);
+    assert!(reopened
+        .dag
+        .headers_by_digest
+        .contains_key(&h_slash_r0_digest));
+    assert!(reopened
+        .ledger
+        .stakes
+        .iter()
+        .any(|s| s.epoch == epoch1 && s.burn_commitment == vals[0].burn_commitment && s.slashed));
+
+    while reopened.next_round < 10 {
+        reopened.advance_round(&[]).unwrap();
+    }
+    let (_, emitted_tail) = reopened
+        .advance_round_collect_headers(&[[9u8; 32]])
+        .unwrap();
+    assert_eq!(emitted_tail[0].tx_batch_root, empty_batch_root(epoch1, 10));
+
+    let (inserted, _, _, _) = reopened.apply_remote_headers(vec![next_epoch_hdr.clone()]);
+    assert_eq!(inserted, 0);
+    assert_eq!(reopened.pending_next_epoch_headers.len(), 1);
+
+    reopened.advance_round(&[]).unwrap(); // round 11
+    reopened.advance_round(&[]).unwrap(); // rolls over to epoch1 + 1 (excluding validator 0)
+    assert_eq!(reopened.epoch, epoch1 + 1);
+    assert!(reopened
+        .dag
+        .headers_by_digest
+        .contains_key(&next_epoch_hdr.digest()));
+    assert!(!reopened
+        .dag
+        .committee
+        .iter()
+        .any(|(bc, _)| *bc == vals[0].burn_commitment));
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ws_rejects_interleaved_control_frame_in_fragmented_message() {
+    let mut wire = Vec::new();
+    // First fragment: FIN=0, opcode=BINARY, masked=0, len=3 ("abc")
+    wire.extend_from_slice(&[0x02, 0x03, b'a', b'b', b'c']);
+    // Interleaved PING control frame: FIN=1, opcode=PING (0x09), masked=0, len=2 ("hi")
+    wire.extend_from_slice(&[0x89, 0x02, b'h', b'i']);
+    // Final fragment: FIN=1, opcode=CONT (0x00), masked=0, len=3 ("def")
+    wire.extend_from_slice(&[0x80, 0x03, b'd', b'e', b'f']);
+
+    let mut cur = std::io::Cursor::new(wire);
+    let err = crate::http::ws::read_ws_frame(&mut cur, 1024, false)
+        .expect_err("interleaved control frame during fragmentation must be rejected");
+    assert!(err.contains("interleaved"));
 }

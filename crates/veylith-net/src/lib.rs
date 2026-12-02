@@ -158,12 +158,13 @@ fn is_known_relay_peer_with(
     quic: Option<&Arc<quic::QuicTransport>>,
     target: &SocketAddr,
 ) -> bool {
+    let norm = canonical_sock_addr(*target);
     let (in_configured, is_banned) = inner
         .lock()
         .map(|g| {
             (
-                g.configured_peers.contains(target),
-                g.peer_table.is_banned(target),
+                g.configured_peers.contains(&norm),
+                g.peer_table.is_banned(&norm),
             )
         })
         .unwrap_or((false, true));
@@ -175,12 +176,12 @@ fn is_known_relay_peer_with(
     }
     if bridge_keys
         .lock()
-        .map(|bk| bk.contains_key(target))
+        .map(|bk| bk.contains_key(&norm))
         .unwrap_or(false)
     {
         return true;
     }
-    quic.is_some_and(|q| q.is_pinned_peer(target))
+    quic.is_some_and(|q| q.is_pinned_peer(&norm))
 }
 
 impl NodeInner {
@@ -218,18 +219,20 @@ impl NodeInner {
 
     fn add_discovered_peers(&mut self, incoming: Vec<SocketAddr>) -> usize {
         let mut added = 0usize;
-        let local_loopback = is_loopback_ip(&self.local_addr.ip());
+        let local_norm = canonical_sock_addr(self.local_addr);
+        let local_loopback = is_loopback_ip(&local_norm.ip());
         let mut pex_count = self
             .peers
             .iter()
             .filter(|p| !self.configured_peers.contains(p))
             .count();
-        for addr in incoming {
+        for raw_addr in incoming {
             if self.peers.len() >= MAX_KNOWN_PEERS || pex_count >= MAX_PEX_DISCOVERED_PEERS {
                 break;
             }
+            let addr = canonical_sock_addr(raw_addr);
             if !is_valid_peer_addr(&addr)
-                || addr == self.local_addr
+                || addr == local_norm
                 || is_private_or_internal_ip(&addr.ip())
                 || (!local_loopback && is_loopback_ip(&addr.ip()))
                 || self.peer_table.is_banned(&addr)
@@ -334,10 +337,11 @@ impl OutboundSender {
             Self::Tcp => send_wire(target, msg),
             Self::Quic(q) => q.send_wire(target, msg),
             Self::ObfsBridge { bridge_keys } => {
+                let norm = canonical_sock_addr(*target);
                 let pk = bridge_keys
                     .lock()
                     .map_err(|_| NetError::Io(String::from("bridge key registry poisoned")))?
-                    .get(target)
+                    .get(&norm)
                     .copied()
                     .ok_or_else(|| {
                         NetError::InvalidHeader(format!(
@@ -409,7 +413,10 @@ impl P2pNode {
     ) -> Result<Self, NetError> {
         let bridge_keys = Arc::new(Mutex::new(HashMap::new()));
         let obfs_replay = ObfsReplayFilter::default();
-        let initial_peers = filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS);
+        let initial_peers = filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS)
+            .into_iter()
+            .map(canonical_sock_addr)
+            .collect::<Vec<_>>();
         let configured_peers: HashSet<SocketAddr> = initial_peers.iter().copied().collect();
         let inner = Arc::new(Mutex::new(NodeInner {
             epoch,
@@ -585,7 +592,7 @@ impl P2pNode {
             .bridge_keys
             .lock()
             .map_err(|_| NetError::Io(String::from("bridge key registry poisoned")))?;
-        guard.insert(addr, bridge_pk);
+        guard.insert(canonical_sock_addr(addr), bridge_pk);
         Ok(())
     }
 
@@ -619,12 +626,40 @@ impl P2pNode {
         }
     }
 
+    /// Updates the epoch counter used by Dandelion++ stem relay rotation.
+    pub fn set_epoch(&self, epoch: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.epoch = epoch;
+        }
+    }
+
+    /// Adds discovered (non-configured) peers subject to PEX filtering and capacity bounds.
+    pub fn add_discovered_peers(&self, peers: Vec<SocketAddr>) -> usize {
+        self.inner
+            .lock()
+            .map(|mut guard| guard.add_discovered_peers(peers))
+            .unwrap_or(0)
+    }
+
+    /// Records a Sphinx onion replay tag in the node's shared P2P replay filter; returns `false` on replay.
+    pub fn record_onion_replay_tag(&self, tag: [u8; 32]) -> bool {
+        self.inner
+            .lock()
+            .map(|mut guard| guard.record_onion_tag(tag))
+            .unwrap_or(false)
+    }
+
     /// Updates the peer list after all mesh nodes have bound ephemeral ports.
     pub fn set_peers(&self, peers: Vec<SocketAddr>) {
         if let Ok(mut guard) = self.inner.lock() {
-            let mut filtered = filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS);
-            let local = guard.local_addr;
-            filtered.retain(|p| *p != local);
+            let local = canonical_sock_addr(guard.local_addr);
+            let mut filtered = Vec::new();
+            for p in filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS) {
+                let norm = canonical_sock_addr(p);
+                if norm != local && !filtered.contains(&norm) {
+                    filtered.push(norm);
+                }
+            }
             guard.configured_peers = filtered.iter().copied().collect();
             guard.peers = filtered;
         }
@@ -977,7 +1012,18 @@ pub(crate) fn dispatch_inbound_wire_message(
     match msg {
         WireMessage::TxStem(tx_box) => {
             let tx = *tx_box;
-            let Ok(digest) = PreVerifyGate::preverify_tx(&tx) else {
+            let Ok(digest) = PreVerifyGate::tx_digest(&tx) else {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return;
+            };
+            if inner
+                .lock()
+                .map(|g| g.gate.has_seen(&digest))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let Ok(verified_digest) = PreVerifyGate::preverify_tx(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return;
             };
@@ -986,30 +1032,47 @@ pub(crate) fn dispatch_inbound_wire_message(
                     return;
                 };
                 guard.stem_hops_seen = guard.stem_hops_seen.saturating_add(1);
-                if !guard.gate.record_seen(digest) {
+                if !guard.gate.record_seen(verified_digest) {
                     return;
                 }
                 guard.push_tx(tx.clone());
                 let epoch = guard.epoch;
                 let now_ms = guard.elapsed_ms();
-                let peers = guard.non_banned_peers();
-                match guard.router.decide_stem_action(&digest, epoch, &peers) {
+                let mut peers = guard.non_banned_peers();
+                peers.retain(|p| *p != peer_addr);
+                match guard
+                    .router
+                    .decide_stem_action(&verified_digest, epoch, &peers)
+                {
                     RouteAction::Stem(target) => {
-                        guard.router.track_embargo(digest, tx.clone(), now_ms);
+                        guard
+                            .router
+                            .track_embargo(verified_digest, tx.clone(), now_ms);
                         (RouteAction::Stem(target), peers)
                     }
                     RouteAction::Fluff => {
-                        guard.router.clear_embargo(&digest);
-                        guard.record_fluffed(digest);
+                        guard.router.clear_embargo(&verified_digest);
+                        guard.record_fluffed(verified_digest);
                         (RouteAction::Fluff, peers)
                     }
                 }
             };
-            forward_stem_or_fluff(digest, &tx, forward, inner, sender);
+            forward_stem_or_fluff(verified_digest, &tx, forward, inner, sender);
         }
         WireMessage::TxFluff(tx_box) => {
             let tx = *tx_box;
-            let Ok(digest) = PreVerifyGate::preverify_tx(&tx) else {
+            let Ok(digest) = PreVerifyGate::tx_digest(&tx) else {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return;
+            };
+            if inner
+                .lock()
+                .map(|g| g.gate.has_seen(&digest) && g.fluffed_digests.contains(&digest))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let Ok(verified_digest) = PreVerifyGate::preverify_tx(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return;
             };
@@ -1017,13 +1080,17 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let Ok(mut guard) = inner.lock() else {
                     return;
                 };
-                guard.router.clear_embargo(&digest);
-                if guard.gate.record_seen(digest) {
+                guard.router.clear_embargo(&verified_digest);
+                if guard.gate.record_seen(verified_digest) {
                     guard.push_tx(tx.clone());
                 }
-                guard
-                    .record_fluffed(digest)
-                    .then(|| guard.non_banned_peers())
+                guard.record_fluffed(verified_digest).then(|| {
+                    guard
+                        .non_banned_peers()
+                        .into_iter()
+                        .filter(|p| *p != peer_addr)
+                        .collect::<Vec<_>>()
+                })
             };
             if let Some(peers) = relay_peers {
                 sender.broadcast_fluff(&peers, &tx);
@@ -1031,6 +1098,14 @@ pub(crate) fn dispatch_inbound_wire_message(
         }
         WireMessage::DagHeaderBroadcast(hdr_box) => {
             let hdr = *hdr_box;
+            let pre_digest = hdr.digest();
+            if inner
+                .lock()
+                .map(|g| g.gate.has_seen(&pre_digest))
+                .unwrap_or(false)
+            {
+                return;
+            }
             let Ok(digest) = PreVerifyGate::preverify_header(&hdr) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return;
@@ -1043,7 +1118,13 @@ pub(crate) fn dispatch_inbound_wire_message(
                     None
                 } else {
                     guard.push_header(hdr.clone());
-                    Some(guard.non_banned_peers())
+                    Some(
+                        guard
+                            .non_banned_peers()
+                            .into_iter()
+                            .filter(|p| *p != peer_addr)
+                            .collect::<Vec<_>>(),
+                    )
                 }
             };
             if let Some(peers) = relay_peers {
@@ -1082,7 +1163,13 @@ pub(crate) fn dispatch_inbound_wire_message(
                     None
                 } else {
                     guard.push_manifest(batch_root, tx_digests.clone());
-                    Some(guard.non_banned_peers())
+                    Some(
+                        guard
+                            .non_banned_peers()
+                            .into_iter()
+                            .filter(|p| *p != peer_addr)
+                            .collect::<Vec<_>>(),
+                    )
                 }
             };
             if let Some(peers) = relay_peers {
@@ -1127,7 +1214,6 @@ pub(crate) fn dispatch_inbound_wire_message(
                     next_addr, packet, ..
                 } => {
                     let Ok(next_sock) = next_addr.parse::<SocketAddr>() else {
-                        penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                         return;
                     };
                     let quic_ref = match sender {
@@ -1139,18 +1225,15 @@ pub(crate) fn dispatch_inbound_wire_message(
                         || (!is_loopback_ip(&local_addr.ip()) && is_loopback_ip(&next_sock.ip()))
                         || !is_known_relay_peer_with(inner, &bridge_keys, quic_ref, &next_sock)
                     {
-                        penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                         return;
                     }
                     let _ = sender.send_wire(&next_sock, &WireMessage::OnionRelay(packet));
                 }
                 OnionPeelResult::Exit { payload, .. } => {
                     let Ok(tx) = VeyTx::decode_binary(&payload) else {
-                        penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                         return;
                     };
                     let Ok(digest) = PreVerifyGate::preverify_tx(&tx) else {
-                        penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                         return;
                     };
                     let _ = dispatch_origin_tx(digest, tx, inner, sender);
@@ -1205,7 +1288,7 @@ fn spawn_tcp_accept_loop(
             while !accept_shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
-                        let peer_ip = canonical_ip(peer_addr.ip());
+                        let peer_ip = conn_rate_limit_ip(peer_addr.ip());
                         if accept_inner
                             .lock()
                             .map(|g| g.peer_table.is_banned(&peer_addr))

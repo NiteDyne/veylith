@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{decode_hex32, hash32, is_valid_non_identity_point, StealthAddress};
+use crate::{ct_eq_bytes, decode_hex32, hash32, is_valid_non_identity_point, StealthAddress};
 
 /// Cryptographic address suite byte for v1 Ristretto255 keys (`VYLTP` / `VYLTZ`).
 pub const ADDR_SUITE_V1_RISTRETTO: u8 = 0x01;
@@ -157,16 +157,6 @@ fn address_checksum(prefix: &str, suite: u8, payload: &[u8]) -> [u8; CHECKSUM_LE
     out
 }
 
-fn constant_time_eq_checksum(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let bytes = s.as_bytes();
     let p_bytes = prefix.as_bytes();
@@ -208,7 +198,7 @@ fn decode_native_address(
     let payload = &decoded[1..payload_end];
     let got_checksum = &decoded[payload_end..];
     let expected_checksum = address_checksum(canonical_prefix, suite, payload);
-    if !constant_time_eq_checksum(got_checksum, &expected_checksum) {
+    if !ct_eq_bytes(got_checksum, &expected_checksum) {
         return Err("invalid address checksum");
     }
     Ok(payload.to_vec())

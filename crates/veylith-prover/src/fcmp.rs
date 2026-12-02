@@ -235,9 +235,7 @@ impl FcmpTree {
             let z = zero_hashes[level];
             zero_hashes[level + 1] = poseidon2_compress(z, z);
         }
-        let frontier = zero_hashes[..FCMP_TREE_DEPTH]
-            .try_into()
-            .unwrap_or([[0u64; 4]; FCMP_TREE_DEPTH]);
+        let frontier = core::array::from_fn(|i| zero_hashes[i]);
         Self {
             root: zero_hashes[FCMP_TREE_DEPTH],
             zero_hashes,
@@ -328,6 +326,15 @@ impl FcmpTree {
     /// Verify a depth-32 Merkle path natively against `expected_root`.
     #[must_use]
     pub fn verify_path(expected_root: FcmpDigest, cm: FcmpDigest, path: &FcmpMerklePath) -> bool {
+        if validate_digest("expected_root", &expected_root).is_err()
+            || validate_digest("cm", &cm).is_err()
+            || path
+                .siblings
+                .iter()
+                .any(|s| validate_digest("sibling", s).is_err())
+        {
+            return false;
+        }
         let mut cur = cm;
         let mut idx = path.leaf_index;
         for level in 0..FCMP_TREE_DEPTH {
@@ -1253,6 +1260,13 @@ pub fn verify_fcmp_batch_raw(
     nullifiers: &[FcmpDigest],
 ) -> Result<(), ProverError> {
     let pis_vec = validate_fcmp_public_inputs(public_inputs, nullifiers)?;
+    let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize;
+    if proof.degree_bits != expected_degree_bits {
+        return Err(ProverError::VerificationFailed(format!(
+            "FCMP proof degree_bits ({}) != expected ({expected_degree_bits})",
+            proof.degree_bits
+        )));
+    }
     let config = default_stark_config();
     verify(&config, &VeyFcmpAir, proof, &pis_vec)
         .map_err(|err| ProverError::VerificationFailed(format!("{err:?}")))
@@ -1278,6 +1292,13 @@ pub fn prove_fcmp_batch(
 
 /// Verify a serialized `FcmpBatchProof`.
 pub fn verify_fcmp_batch(batch_proof: &FcmpBatchProof) -> Result<(), ProverError> {
+    if batch_proof.proof_json.len() > crate::MAX_PROOF_JSON_BYTES {
+        return Err(ProverError::SerializationFailed(format!(
+            "proof_json ({} bytes) exceeds MAX_PROOF_JSON_BYTES ({})",
+            batch_proof.proof_json.len(),
+            crate::MAX_PROOF_JSON_BYTES
+        )));
+    }
     let raw_proof: RawStarkProof = serde_json::from_slice(&batch_proof.proof_json)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
     verify_fcmp_batch_raw(
@@ -1350,6 +1371,10 @@ mod tests {
             let mut bad_path = path.clone();
             bad_path.leaf_index ^= 1;
             assert!(!FcmpTree::verify_path(root, cm, &bad_path));
+
+            let mut non_canon_cm = cm;
+            non_canon_cm[0] = GOLDILOCKS_MODULUS;
+            assert!(!FcmpTree::verify_path(root, non_canon_cm, &path));
         }
     }
 
@@ -1457,6 +1482,13 @@ mod tests {
             derive_fcmp_mix(root, 1, 2, 1, 64, &bad_nfs)
         );
         assert!(verify_fcmp_batch_raw(&raw, &pis, &bad_nfs).is_err());
+
+        let mut bad_deg = raw;
+        bad_deg.degree_bits += 1;
+        assert!(matches!(
+            verify_fcmp_batch_raw(&bad_deg, &pis, &nfs),
+            Err(ProverError::VerificationFailed(_))
+        ));
     }
 
     #[test]
@@ -1485,6 +1517,16 @@ mod tests {
         }
         assert!(flipped);
         assert!(verify_fcmp_batch(&proof).is_err());
+
+        let oversized = FcmpBatchProof {
+            public_inputs: proof.public_inputs,
+            nullifiers: proof.nullifiers,
+            proof_json: vec![b' '; crate::MAX_PROOF_JSON_BYTES + 1],
+        };
+        assert!(matches!(
+            verify_fcmp_batch(&oversized),
+            Err(ProverError::SerializationFailed(_))
+        ));
     }
 
     #[test]

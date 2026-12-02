@@ -3614,3 +3614,338 @@ fn verified_crypto_tx_statelessly_verifies_and_rejects_forged_slash() {
         LedgerError::InvalidSlashProof
     );
 }
+
+#[test]
+fn register_stake_blocks_slashed_burn_commitment_and_batch_decode_bounds_alloc() {
+    use veylith_crypto::TrapdoorValidatorKey;
+
+    let mut rng = DeterministicRng::from_seed(9_007);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [4u8; 32]).unwrap();
+    let trap = TrapdoorValidatorKey::generate(&mut rng);
+    let sched = trap.prepare_epoch(1, 8).unwrap();
+    ledger
+        .register_stake(
+            1,
+            8,
+            trap.burn_commitment,
+            sched.epoch_slope_root,
+            50_000 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+
+    let d1 = [0x11u8; 32];
+    let d2 = [0x22u8; 32];
+    let slash_tx = VeyTx::Slash {
+        burn_commitment: trap.burn_commitment,
+        digest_a: d1,
+        sig_a: Box::new(trap.sign_round_header(&sched, 0, d1).unwrap()),
+        digest_b: d2,
+        sig_b: Box::new(trap.sign_round_header(&sched, 0, d2).unwrap()),
+    };
+    ledger.apply_tx(&slash_tx).unwrap();
+
+    let sched2 = trap.prepare_epoch(2, 8).unwrap();
+    assert_eq!(
+        ledger.register_stake(
+            2,
+            8,
+            trap.burn_commitment,
+            sched2.epoch_slope_root,
+            50_000 * MOTES_PER_VYLT,
+        ),
+        Err(LedgerError::StakeAlreadySlashed)
+    );
+
+    // Crafted 4-byte batch header claiming 10M txs must fail fast without allocating.
+    let crafted = 10_000_000u32.to_be_bytes();
+    assert_eq!(
+        VeyTx::decode_batch_binary(&crafted, usize::MAX),
+        Err(LedgerError::CorruptSnapshot("truncated binary tx batch"))
+    );
+}
+
+#[test]
+fn hardens_cross_epoch_slash_canonical_order_fee_cap_shield_asset_and_snapshot_bounds() {
+    use veylith_crypto::{TransparentKeypair, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9_008);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [6u8; 32]).unwrap();
+    let trap = TrapdoorValidatorKey::generate(&mut rng);
+    let sched1 = trap.prepare_epoch(1, 8).unwrap();
+    let sched2 = trap.prepare_epoch(2, 8).unwrap();
+    ledger
+        .register_stake(
+            1,
+            8,
+            trap.burn_commitment,
+            sched1.epoch_slope_root,
+            50_000 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+    ledger
+        .register_stake(
+            2,
+            8,
+            trap.burn_commitment,
+            sched2.epoch_slope_root,
+            50_000 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+
+    let d1 = [0x11u8; 32];
+    let d2 = [0x22u8; 32];
+    let s1 = trap.sign_round_header(&sched1, 0, d1).unwrap();
+    let s2 = trap.sign_round_header(&sched1, 0, d2).unwrap();
+
+    // Non-canonical digest order (digest_a > digest_b) must be rejected statelessly and statefully.
+    let swapped_slash = VeyTx::Slash {
+        burn_commitment: trap.burn_commitment,
+        digest_a: d2,
+        sig_a: Box::new(s2.clone()),
+        digest_b: d1,
+        sig_b: Box::new(s1.clone()),
+    };
+    assert_eq!(
+        VerifiedCryptoTx::verify(swapped_slash.clone()).unwrap_err(),
+        LedgerError::InvalidSlashProof
+    );
+    assert_eq!(
+        ledger.apply_tx(&swapped_slash),
+        Err(LedgerError::InvalidSlashProof)
+    );
+
+    // Canonical slash marks ALL epochs for that burn_commitment slashed and blocks epoch-2 slash.
+    let canon_slash = VeyTx::Slash {
+        burn_commitment: trap.burn_commitment,
+        digest_a: d1,
+        sig_a: Box::new(s1),
+        digest_b: d2,
+        sig_b: Box::new(s2),
+    };
+    ledger.apply_tx(&canon_slash).unwrap();
+    assert!(ledger.stakes.iter().all(|s| s.slashed));
+    let e2_slash = VeyTx::Slash {
+        burn_commitment: trap.burn_commitment,
+        digest_a: d1,
+        sig_a: Box::new(trap.sign_round_header(&sched2, 0, d1).unwrap()),
+        digest_b: d2,
+        sig_b: Box::new(trap.sign_round_header(&sched2, 0, d2).unwrap()),
+    };
+    assert_eq!(
+        ledger.apply_tx(&e2_slash),
+        Err(LedgerError::StakeAlreadySlashed)
+    );
+    let restored = LedgerState::from_snapshot(ledger.to_snapshot()).unwrap();
+    assert_eq!(restored.total_slashed_motes, 50_000 * MOTES_PER_VYLT);
+
+    // Fee >= 2^40 (MAX_BASE_FEE_MOTES + 1) is rejected statelessly and by validate_tx_fee.
+    let sender = TransparentKeypair::generate(&mut rng);
+    let recv = TransparentKeypair::generate(&mut rng);
+    let over_fee_tx = VeyTx::Transparent {
+        from_pubkey: sender.public_key(),
+        nonce: 0,
+        outputs: vec![TransparentOutput {
+            to_pubkey: recv.public_key(),
+            amount_motes: 1_000,
+            memo_tag: None,
+        }],
+        fee_motes: MAX_BASE_FEE_MOTES + 1,
+        sig_r: [0u8; 32],
+        sig_s: [0u8; 32],
+    };
+    assert_eq!(
+        VerifiedCryptoTx::verify(over_fee_tx.clone()).unwrap_err(),
+        LedgerError::ArithmeticOverflow
+    );
+    assert_eq!(
+        ledger.validate_tx_fee(&over_fee_tx),
+        Err(LedgerError::ArithmeticOverflow)
+    );
+
+    // VeyTx::Shield rejects non-native AssetId.
+    let btc = AssetId::derive(b"bridged:btc");
+    let stealth = StealthKeypair::generate(&mut rng);
+    let (st, sh) = derive_stealth_output(&stealth.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind = random_scalar(&mut rng);
+    let (cm, rp) = RangeProof64::prove_asset(&mut rng, btc, 100, blind);
+    let bad_shield = VeyTx::Shield {
+        anchor_root: ledger.accumulator.root(),
+        from_pubkey: sender.public_key(),
+        nonce: 0,
+        transparent_in_motes: DEFAULT_MIN_BASE_FEE_MOTES + 100,
+        outputs: vec![ShieldedOutput::new_asset(
+            btc,
+            st,
+            cm,
+            rp,
+            encrypt_asset_note_memo(sh, &st, btc, 100, blind, "bad-asset"),
+        )],
+        fee_motes: DEFAULT_MIN_BASE_FEE_MOTES,
+        excess_proof: prove_blinding_excess(&mut rng, blind, &[0u8; 32]),
+        sig_r: [0u8; 32],
+        sig_s: [0u8; 32],
+    };
+    assert_eq!(
+        VerifiedCryptoTx::verify(bad_shield).unwrap_err(),
+        LedgerError::InvalidAssetId
+    );
+
+    // Snapshot rejects smuggled valid_roots and inflated total_minted_rewards_motes.
+    let mut smuggled_root_snap = ledger.to_snapshot();
+    smuggled_root_snap.valid_roots.insert(0, [0x99; 32]);
+    assert!(matches!(
+        LedgerState::from_snapshot(smuggled_root_snap),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+    let mut inflated_mint_snap = ledger.to_snapshot();
+    inflated_mint_snap.total_minted_rewards_motes = 1;
+    inflated_mint_snap.validator_rewards_pool_motes = 1;
+    assert!(matches!(
+        LedgerState::from_snapshot(inflated_mint_snap),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // PoolFreezeState::insert_commitment rejects zero amount and frozen state.
+    let mut pf = PoolFreezeState::default();
+    assert_eq!(
+        pf.insert_commitment([0x11; 32], 0),
+        Err(LedgerError::ZeroAmount)
+    );
+    pf.frozen = true;
+    assert_eq!(
+        pf.insert_commitment([0x11; 32], 100),
+        Err(LedgerError::ShieldedPoolFrozen)
+    );
+}
+
+#[test]
+fn ring_spend_binds_indices_to_anchor_and_apply_tx_enforces_fee_cap_and_mixed_anchor() {
+    let mut rng = DeterministicRng::from_seed(919);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [5u8; 32]).unwrap();
+    let genesis_root = ledger.accumulator.root();
+
+    // Mixed tx with empty shielded_inputs must still reject unknown anchor_root and oversized fee.
+    let alice = StealthKeypair::generate(&mut rng);
+    let (st0, sh0) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b0 = random_scalar(&mut rng);
+    let amt = 10 * MOTES_PER_VYLT;
+    let (cm0, rp0) = RangeProof64::prove(&mut rng, amt, b0);
+    let note0 = ShieldedOutput::new(st0, cm0, rp0, encrypt_note_memo(sh0, &st0, amt, b0, "seed"));
+    let bad_root = [0xAB; 32];
+    let bad_mixed_bind = compute_tx_binding(1, bad_root, amt, 0, 0, &[], &[note0.commitment_hash]);
+    let bad_mixed = VeyTx::Mixed {
+        anchor_root: bad_root,
+        transparent_in_motes: amt,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note0.clone()],
+        fee_motes: 0,
+        excess_proof: prove_blinding_excess(&mut rng, b0, &bad_mixed_bind),
+    };
+    assert_eq!(
+        ledger.apply_tx(&bad_mixed),
+        Err(LedgerError::UnknownAnchorRoot)
+    );
+
+    let over_fee = MAX_BASE_FEE_MOTES + 1;
+    let over_fee_bind = compute_tx_binding(
+        1,
+        genesis_root,
+        amt + over_fee,
+        0,
+        over_fee,
+        &[],
+        &[note0.commitment_hash],
+    );
+    let over_fee_tx = VeyTx::Mixed {
+        anchor_root: genesis_root,
+        transparent_in_motes: amt + over_fee,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![note0.clone()],
+        fee_motes: over_fee,
+        excess_proof: prove_blinding_excess(&mut rng, b0, &over_fee_bind),
+    };
+    assert_eq!(
+        ledger.apply_tx(&over_fee_tx),
+        Err(LedgerError::ArithmeticOverflow)
+    );
+
+    // Seed 2 notes after genesis_root so outputs 0 and 1 did NOT exist at genesis_root.
+    let mut seeded = Vec::new();
+    for i in 0..2u8 {
+        let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+        let b = random_scalar(&mut rng);
+        let (cm, rp) = RangeProof64::prove(&mut rng, amt, b);
+        let out = ShieldedOutput::new(
+            st,
+            cm,
+            rp,
+            encrypt_note_memo(sh, &st, amt, b, &format!("n{i}")),
+        );
+        let root = ledger.accumulator.root();
+        let bind = compute_tx_binding(1, root, amt, 0, 0, &[], &[out.commitment_hash]);
+        ledger
+            .apply_tx(&VeyTx::Mixed {
+                anchor_root: root,
+                transparent_in_motes: amt,
+                transparent_out_motes: 0,
+                shielded_inputs: vec![],
+                shielded_outputs: vec![out.clone()],
+                fee_motes: 0,
+                excess_proof: prove_blinding_excess(&mut rng, b, &bind),
+            })
+            .expect("seed note");
+        seeded.push((out, b));
+    }
+
+    // Attempt RingShielded spend of notes 0..2 while claiming stale `genesis_root` (0 outputs).
+    let (sk, _) = alice.recover_output(&seeded[0].0.stealth).unwrap();
+    let ring: Vec<RingMember> = ledger
+        .committed_outputs
+        .iter()
+        .map(|item| RingMember {
+            output_pubkey: item.output.stealth.output_pubkey,
+            value_commit: item.output.value_commit,
+        })
+        .collect();
+    let fee = DEFAULT_MIN_BASE_FEE_MOTES;
+    let (st_out, sh_out) =
+        derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let b_out = random_scalar(&mut rng);
+    let (cm_out, rp_out) = RangeProof64::prove(&mut rng, amt - fee, b_out);
+    let out = ShieldedOutput::new(
+        st_out,
+        cm_out,
+        rp_out,
+        encrypt_note_memo(sh_out, &st_out, amt - fee, b_out, "stale-anchor"),
+    );
+    let pseudo_b = random_scalar(&mut rng);
+    let ki = veylith_crypto::derive_key_image(sk);
+    let pc = ValueCommitment::commit(amt, pseudo_b);
+    let ring_indices = vec![0u64, 1u64];
+    let stale_bind = compute_ring_inputs_binding(
+        genesis_root,
+        fee,
+        &[(ring_indices.as_slice(), ki, pc)],
+        &[out.commitment_hash],
+    );
+    let (_, _, proof) =
+        RingSpendProof::prove(&mut rng, &ring, 0, sk, seeded[0].1, pseudo_b, &stale_bind).unwrap();
+    let stale_ring_tx = VeyTx::RingShielded {
+        anchor_root: genesis_root,
+        inputs: vec![RingSpend {
+            ring_indices,
+            nullifier: ki,
+            pseudo_commit: pc,
+            proof,
+        }],
+        outputs: vec![out],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, b_out - pseudo_b, &stale_bind),
+    };
+    assert_eq!(
+        ledger.apply_tx(&stale_ring_tx),
+        Err(LedgerError::InvalidMembershipProof)
+    );
+}

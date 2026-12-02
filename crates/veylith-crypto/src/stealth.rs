@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    commitment::AssetId, decompress_non_identity, hash32, hash_to_scalar, random_nonzero_scalar,
+    commitment::AssetId, ct_eq_bytes, decompress_non_identity, hash32, hash_to_scalar,
+    random_nonzero_scalar,
 };
 
 /// Maximum UTF-8 byte length of an encrypted note memo string.
@@ -84,12 +85,15 @@ impl StealthKeypair {
             b"veylith.dksap.shared.v1",
             &[shared_pt.compress().as_bytes(), &idx_bytes],
         );
+        if c == Scalar::ZERO {
+            return None;
+        }
         let t = c + self.spend_sk;
         if t == Scalar::ZERO {
             return None;
         }
         let expected_pk = RistrettoPoint::mul_base(&t).compress().to_bytes();
-        if expected_pk == out.output_pubkey {
+        if ct_eq_bytes(&expected_pk, &out.output_pubkey) {
             Some((t, c))
         } else {
             None
@@ -115,6 +119,9 @@ pub fn derive_stealth_output(
         b"veylith.dksap.shared.v1",
         &[shared_pt.compress().as_bytes(), &idx_bytes],
     );
+    if c == Scalar::ZERO {
+        return None;
+    }
     let one_time_pt = RistrettoPoint::mul_base(&c) + spend_pt;
     if one_time_pt == RistrettoPoint::default() {
         return None;

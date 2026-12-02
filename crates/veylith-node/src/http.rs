@@ -150,10 +150,73 @@ pub mod ws {
         max_payload: usize,
         require_mask: bool,
     ) -> Result<WsFrame, String> {
+        read_ws_frame_inner(reader, max_payload, require_mask, None)
+    }
+
+    /// Reads a WebSocket frame while enforcing a per-route body cap on binary RPC envelopes before reading remaining chunks.
+    pub(crate) fn read_ws_frame_with_route_limit<R: Read>(
+        reader: &mut R,
+        max_payload: usize,
+        require_mask: bool,
+        route_limit: fn(&str) -> usize,
+    ) -> Result<WsFrame, String> {
+        read_ws_frame_inner(reader, max_payload, require_mask, Some(route_limit))
+    }
+
+    fn check_rpc_envelope_prefix(
+        buf: &[u8],
+        total_expected: usize,
+        max_payload: usize,
+        limit_fn: fn(&str) -> usize,
+    ) -> Result<bool, String> {
+        if buf.len() < 3 {
+            return Ok(false);
+        }
+        let path_len = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+        if path_len == 0 || path_len > MAX_WS_PATH_BYTES {
+            return Err(String::from("invalid RPC WebSocket path framing"));
+        }
+        let header_end = 3 + path_len + 5;
+        if buf.len() < header_end {
+            return Ok(false);
+        }
+        let path_raw = std::str::from_utf8(&buf[3..3 + path_len])
+            .map_err(|_| String::from("non-UTF8 RPC WebSocket path"))?;
+        let (path_only, _) = path_raw.split_once('?').unwrap_or((path_raw, ""));
+        let ct_pos = 3 + path_len;
+        let body_len = u32::from_be_bytes([
+            buf[ct_pos + 1],
+            buf[ct_pos + 2],
+            buf[ct_pos + 3],
+            buf[ct_pos + 4],
+        ]) as usize;
+        let route_max = limit_fn(path_only).min(max_payload);
+        if body_len > route_max
+            || total_expected
+                > header_end
+                    .checked_add(route_max)
+                    .ok_or_else(|| String::from("WebSocket payload length overflow"))?
+        {
+            return Err(String::from("RPC WebSocket request body exceeds limit"));
+        }
+        Ok(true)
+    }
+
+    fn read_ws_frame_inner<R: Read>(
+        reader: &mut R,
+        max_payload: usize,
+        require_mask: bool,
+        route_limit: Option<fn(&str) -> usize>,
+    ) -> Result<WsFrame, String> {
+        let deadline = std::time::Instant::now() + super::WS_IDLE_TIMEOUT;
         let mut assembled_opcode: Option<u8> = None;
         let mut assembled = Vec::new();
         let mut fragments = 0usize;
+        let mut checked_envelope = false;
         loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(String::from("WebSocket frame assembly timeout"));
+            }
             let mut head = [0u8; 2];
             read_exact_or_err(reader, &mut head)?;
             let fin = (head[0] & 0x80) != 0;
@@ -215,19 +278,40 @@ pub mod ws {
                 let mut step_buf = vec![0u8; payload_len.min(WS_READ_STEP)];
                 let mut remaining = payload_len;
                 while remaining > 0 {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(String::from("WebSocket frame assembly timeout"));
+                    }
                     let want = remaining.min(step_buf.len());
                     read_exact_or_err(reader, &mut step_buf[..want])?;
+                    if let Some(m) = mask_key {
+                        let base = chunk.len();
+                        for (i, b) in step_buf[..want].iter_mut().enumerate() {
+                            *b ^= m[(base + i) % 4];
+                        }
+                    }
                     chunk.extend_from_slice(&step_buf[..want]);
                     remaining -= want;
-                }
-            }
-            if let Some(m) = mask_key {
-                for (i, b) in chunk.iter_mut().enumerate() {
-                    *b ^= m[i % 4];
+                    if !checked_envelope {
+                        if let Some(limit_fn) = route_limit {
+                            if assembled.is_empty() && opcode == OP_BINARY {
+                                checked_envelope = check_rpc_envelope_prefix(
+                                    &chunk,
+                                    total_next,
+                                    max_payload,
+                                    limit_fn,
+                                )?;
+                            }
+                        }
+                    }
                 }
             }
 
             if is_control {
+                if assembled_opcode.is_some() {
+                    return Err(String::from(
+                        "control frame interleaved in fragmented WebSocket message",
+                    ));
+                }
                 return Ok(WsFrame {
                     opcode,
                     payload: chunk,
@@ -243,12 +327,36 @@ pub mod ws {
                     return Err(String::from("unexpected WebSocket continuation frame"));
                 }
                 assembled.extend_from_slice(&chunk);
+                if !checked_envelope {
+                    if let Some(limit_fn) = route_limit {
+                        if assembled_opcode == Some(OP_BINARY) {
+                            checked_envelope = check_rpc_envelope_prefix(
+                                &assembled,
+                                total_next,
+                                max_payload,
+                                limit_fn,
+                            )?;
+                        }
+                    }
+                }
             } else {
                 if assembled_opcode.is_some() {
                     return Err(String::from("interleaved WebSocket data frame"));
                 }
                 assembled_opcode = Some(opcode);
                 assembled = chunk;
+                if !checked_envelope {
+                    if let Some(limit_fn) = route_limit {
+                        if opcode == OP_BINARY {
+                            checked_envelope = check_rpc_envelope_prefix(
+                                &assembled,
+                                total_next,
+                                max_payload,
+                                limit_fn,
+                            )?;
+                        }
+                    }
+                }
             }
 
             if fin {
@@ -862,7 +970,12 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
         if line.contains(['\r', '\n']) {
             return Err(HttpHeadError::Malformed("bare CR/LF in HTTP header"));
         }
-        let trimmed = line.trim();
+        if line.starts_with([' ', '\t']) {
+            return Err(HttpHeadError::Malformed(
+                "obsolete HTTP header line folding",
+            ));
+        }
+        let trimmed = line.trim_end();
         if trimmed.is_empty() {
             return Err(HttpHeadError::Malformed("empty HTTP header line"));
         }
@@ -872,12 +985,12 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
         let Some((k, v)) = trimmed.split_once(':') else {
             return Err(HttpHeadError::Malformed("malformed HTTP header line"));
         };
-        let key = k.trim().to_owned();
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(HttpHeadError::Malformed("invalid HTTP header name"));
+        }
+        let key = k.to_owned();
         let val = v.trim().to_owned();
-        if key.is_empty()
-            || key.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            || val.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f)
-        {
+        if val.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
             return Err(HttpHeadError::Malformed(
                 "invalid control character in HTTP header",
             ));
@@ -924,6 +1037,16 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
         headers,
         initial_body,
     })
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
 }
 
 type PerIpConnMap = Arc<Mutex<HashMap<IpAddr, usize>>>;
@@ -987,6 +1110,20 @@ fn accept_server_stream(
     ))))
 }
 
+fn normalize_conn_limit_ip(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                IpAddr::V6(v6)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
 /// Serves bounded HTTP/1.1 or native `rustls` HTTPS connections with Slowloris, Host-allowlist, and concurrency guards.
 pub fn serve_http_with_options<F>(
     listener: TcpListener,
@@ -1009,7 +1146,8 @@ where
     for incoming in listener.incoming() {
         let mut tcp = incoming?;
         let peer_addr = tcp.peer_addr().ok();
-        if let Some(ip) = peer_addr.map(|p| p.ip()) {
+        let peer_ip = peer_addr.map(|p| normalize_conn_limit_ip(p.ip()));
+        if let Some(ip) = peer_ip {
             if let Ok(map) = per_ip.lock() {
                 if map.get(&ip).copied().unwrap_or(0) >= MAX_CONNS_PER_IP {
                     if options.tls.is_none() {
@@ -1031,7 +1169,7 @@ where
             }
             continue;
         }
-        let per_ip_entry = peer_addr.map(|p| p.ip()).map(|ip| {
+        let per_ip_entry = peer_ip.map(|ip| {
             if let Ok(mut map) = per_ip.lock() {
                 *map.entry(ip).or_insert(0) += 1;
             }
@@ -1095,7 +1233,7 @@ where
                         );
                         return;
                     }
-                } else if !opt_ref.allowed_hosts.is_empty() {
+                } else {
                     let _ = json_err(&mut stream, "403 Forbidden", "missing Host header");
                     return;
                 }

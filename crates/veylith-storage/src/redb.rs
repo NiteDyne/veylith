@@ -19,6 +19,7 @@ pub(crate) const REDB_HEADER_KEY: &str = "header";
 pub(crate) const REDB_VALID_ROOTS_ORDER_KEY: &str = "valid_roots_order";
 const REDB_CONSENSUS_STATE_KEY: &str = "state";
 const REDB_CONSENSUS_MAC_KEY: &str = "state_mac";
+const REDB_ANTI_EQUIVOCATION_MAC_KEY: &str = "anti_equivocation_mac";
 pub(crate) const MAX_CONSENSUS_STATE_BYTES: usize = 64 * 1024 * 1024;
 const REDB_HEADER_VERSION: u32 = 3;
 pub(crate) const REDB_HEADER_VERSION_V2: u32 = 2;
@@ -345,20 +346,33 @@ impl RedbLedgerStore {
         let db = Database::create(&db_path).map_err(map_redb_err)?;
         {
             let write_txn = db.begin_write().map_err(map_redb_err)?;
-            let _ = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
-            let _ = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
-            let _ = write_txn
-                .open_table(REDB_NULLIFIERS)
-                .map_err(map_redb_err)?;
-            let _ = write_txn
-                .open_table(REDB_VALID_ROOTS)
-                .map_err(map_redb_err)?;
-            let _ = write_txn
-                .open_table(REDB_ANTI_EQUIVOCATION)
-                .map_err(map_redb_err)?;
-            let _ = write_txn
-                .open_table(REDB_CONSENSUS_META)
-                .map_err(map_redb_err)?;
+            {
+                let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
+                let _ = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
+                let _ = write_txn
+                    .open_table(REDB_NULLIFIERS)
+                    .map_err(map_redb_err)?;
+                let _ = write_txn
+                    .open_table(REDB_VALID_ROOTS)
+                    .map_err(map_redb_err)?;
+                let anti_tbl = write_txn
+                    .open_table(REDB_ANTI_EQUIVOCATION)
+                    .map_err(map_redb_err)?;
+                if anti_tbl.is_empty().map_err(map_redb_err)?
+                    && meta_tbl
+                        .get(REDB_ANTI_EQUIVOCATION_MAC_KEY)
+                        .map_err(map_redb_err)?
+                        .is_none()
+                {
+                    let empty_mac = compute_anti_equivocation_mac(&[]);
+                    meta_tbl
+                        .insert(REDB_ANTI_EQUIVOCATION_MAC_KEY, empty_mac.as_slice())
+                        .map_err(map_redb_err)?;
+                }
+                let _ = write_txn
+                    .open_table(REDB_CONSENSUS_META)
+                    .map_err(map_redb_err)?;
+            }
             write_txn.commit().map_err(map_redb_err)?;
         }
         Ok(Self { dir, db })
@@ -649,8 +663,15 @@ impl LedgerStore for RedbLedgerStore {
                 ordered
             }
             None => {
-                let mut ordered: Vec<[u8; 32]> = root_set.iter().copied().collect();
+                let mut ordered: Vec<[u8; 32]> = root_set
+                    .iter()
+                    .copied()
+                    .filter(|r| *r != header.accumulator_root)
+                    .collect();
                 ordered.sort();
+                if root_set.contains(&header.accumulator_root) {
+                    ordered.push(header.accumulator_root);
+                }
                 ordered
             }
         };
@@ -706,6 +727,13 @@ impl LedgerStore for RedbLedgerStore {
             let mut tbl = write_txn
                 .open_table(REDB_ANTI_EQUIVOCATION)
                 .map_err(map_redb_err)?;
+            let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
+            let mac_bytes = meta_tbl
+                .get(REDB_ANTI_EQUIVOCATION_MAC_KEY)
+                .map_err(map_redb_err)?
+                .map(|g| g.value().to_vec());
+            let mut entries = collect_and_verify_anti_equivocation(&tbl, mac_bytes.as_deref())?;
+
             if let Some(existing) = tbl.get(key.as_slice()).map_err(map_redb_err)? {
                 let slice = existing.value();
                 if slice.len() != 32 {
@@ -722,6 +750,12 @@ impl LedgerStore for RedbLedgerStore {
             }
             tbl.insert(key.as_slice(), header_digest.as_slice())
                 .map_err(map_redb_err)?;
+            entries.push((key, header_digest));
+            entries.sort_by_key(|(a, _)| *a);
+            let new_mac = compute_anti_equivocation_mac(&entries);
+            meta_tbl
+                .insert(REDB_ANTI_EQUIVOCATION_MAC_KEY, new_mac.as_slice())
+                .map_err(map_redb_err)?;
         }
         write_txn.commit().map_err(map_redb_err)?;
         Ok(())
@@ -732,25 +766,21 @@ impl LedgerStore for RedbLedgerStore {
         let tbl = read_txn
             .open_table(REDB_ANTI_EQUIVOCATION)
             .map_err(map_redb_err)?;
+        let meta_tbl = read_txn.open_table(REDB_META).map_err(map_redb_err)?;
+        let mac_bytes = meta_tbl
+            .get(REDB_ANTI_EQUIVOCATION_MAC_KEY)
+            .map_err(map_redb_err)?
+            .map(|g| g.value().to_vec());
+        let entries = collect_and_verify_anti_equivocation(&tbl, mac_bytes.as_deref())?;
         let epoch_be = epoch.to_be_bytes();
         let mut out = Vec::new();
-        for item_res in tbl.iter().map_err(map_redb_err)? {
-            let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
-            let k = k_guard.value();
-            let v = v_guard.value();
-            if k.len() != 48 || v.len() != 32 {
-                return Err(StorageError::InvalidSnapshot(String::from(
-                    "corrupt anti-equivocation entry in redb",
-                )));
-            }
+        for (k, digest) in entries {
             if k[..8] != epoch_be {
                 continue;
             }
             let round = u64::from_be_bytes([k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]]);
             let mut author = [0u8; 32];
             author.copy_from_slice(&k[16..48]);
-            let mut digest = [0u8; 32];
-            digest.copy_from_slice(v);
             out.push((round, author, digest));
         }
         Ok(out)
@@ -822,4 +852,54 @@ pub(crate) fn validate_consensus_state_len(len: usize) -> Result<(), StorageErro
 
 fn hash_consensus_state(bytes: &[u8]) -> [u8; 32] {
     hash32(b"veylith.storage.redb.consensus_state.v1", &[bytes])
+}
+
+type AntiEquivocationEntry = ([u8; 48], [u8; 32]);
+
+fn compute_anti_equivocation_mac(entries: &[AntiEquivocationEntry]) -> [u8; 32] {
+    let mut hasher = DomainHasher::new(
+        b"veylith.storage.redb.anti_equivocation.v1",
+        1 + entries.len().saturating_mul(2),
+    );
+    hasher.update_part(&(entries.len() as u64).to_le_bytes());
+    for (k, v) in entries {
+        hasher.update_part(k);
+        hasher.update_part(v);
+    }
+    hasher.finalize32()
+}
+
+fn collect_and_verify_anti_equivocation(
+    tbl: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    expected_mac_bytes: Option<&[u8]>,
+) -> Result<Vec<AntiEquivocationEntry>, StorageError> {
+    let mut entries = Vec::new();
+    for item_res in tbl.iter().map_err(map_redb_err)? {
+        let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
+        let k = k_guard.value();
+        let v = v_guard.value();
+        if k.len() != 48 || v.len() != 32 {
+            return Err(StorageError::InvalidSnapshot(String::from(
+                "corrupt anti-equivocation entry in redb",
+            )));
+        }
+        let mut key_arr = [0u8; 48];
+        key_arr.copy_from_slice(k);
+        let mut digest_arr = [0u8; 32];
+        digest_arr.copy_from_slice(v);
+        entries.push((key_arr, digest_arr));
+    }
+    entries.sort_by_key(|(a, _)| *a);
+    if let Some(mac_slice) = expected_mac_bytes {
+        if mac_slice.len() != 32 {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        let mut mac = [0u8; 32];
+        mac.copy_from_slice(mac_slice);
+        let actual = compute_anti_equivocation_mac(&entries);
+        if !ct_eq_32(&actual, &mac) {
+            return Err(StorageError::ChecksumMismatch);
+        }
+    }
+    Ok(entries)
 }

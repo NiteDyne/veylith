@@ -1,7 +1,7 @@
 //! Veylith protocol test suite, throughput benchmark, and deterministic fuzz runner.
 //!
 //! Exercises:
-//! 1) Canonical Genesis allocation (55/30/8/4/2.5/0.5)
+//! 1) Canonical Genesis allocation (75/10/8/4/2.5/0.5)
 //! 2) Merkle-verified RestitutionVault claim and Day-365 burn
 //! 3) Ristretto255 DKSAP-v2 stealth, encrypted memos, RangeProof64, and Triptych 1-of-64 ring spend
 //! 4) VeyDAG causal finality and VeilStake 2-of-2 blind equivocation slashing
@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
@@ -21,9 +21,9 @@ use veylith_crypto::onion::{
 use veylith_crypto::vrf::{verify_vrf, VrfKeypair};
 use veylith_crypto::{
     decrypt_note_memo, derive_hybrid_stealth_secret, derive_key_image, derive_key_image_nullifier,
-    derive_stealth_output, encrypt_asset_note_memo, encrypt_note_memo, format_stealth_address,
-    format_transparent_address, generator_h, hash32, hash_to_scalar, is_qr_alphanumeric,
-    parse_stealth_address, parse_transparent_address, prove_blinding_excess,
+    derive_stealth_output, encode_hex, encrypt_asset_note_memo, encrypt_note_memo,
+    format_stealth_address, format_transparent_address, generator_h, hash32, hash_to_scalar,
+    is_qr_alphanumeric, parse_stealth_address, parse_transparent_address, prove_blinding_excess,
     prove_payment_disclosure_as_recipient, prove_spend_auth, random_scalar,
     recover_hybrid_stealth_secret, verify_payment_disclosure, AddressNetwork, AssetId,
     DeterministicRng, EpochTrapdoorSchedule, HybridKemCiphertext, HybridKemKeypair,
@@ -43,7 +43,9 @@ use veylith_ledger::{
 use veylith_net::{
     current_unix_secs, decode_wire_message, BridgeKeypair, BridgeTicket, WireMessage,
 };
-use veylith_node::{NodeConfig, NodeEngine, NodeMode, DEFAULT_FEE_MOTES, MAX_BATCH_TXS};
+use veylith_node::{
+    spawn_http_server, NodeConfig, NodeEngine, NodeMode, DEFAULT_FEE_MOTES, MAX_BATCH_TXS,
+};
 use veylith_prover::fcmp::{
     canonical_fe, compute_note_commitment, derive_owner_pk, prove_fcmp_batch_raw,
     verify_fcmp_batch_raw, FcmpSpendWitness, FcmpTree, FCMP_TREE_DEPTH,
@@ -53,6 +55,10 @@ use veylith_prover::{
     CONJECTURED_SOUNDNESS_BITS,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore, StorageError};
+use veylith_wallet::{
+    build_shield_from_public_tx, build_transparent_send_tx, build_unshield_tx, create_disclosure,
+    verify_disclosure_via_node, RpcClient,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
@@ -440,6 +446,7 @@ fn run_shielded(rng: &mut DeterministicRng) {
     assert_eq!(replay, Err(LedgerError::DuplicateNullifier));
 
     let (ring_tx, _, _) = build_hidden_ring_spend_sample(rng, &mut ledger, 16, 11);
+    verify_cex_custody_staging(rng);
 
     println!("[3/5 Shielded MASP & Stealth] DKSAP-v2 + RangeProof64 + Triptych RingSpend:");
     println!(
@@ -458,9 +465,185 @@ fn run_shielded(rng: &mut DeterministicRng) {
         "  Scoped Auditor Proof     : Verified (single output proven without exposing view_sk)"
     );
     println!(
+        "  CEX Custody Staging      : Verified (VYLTP HD derive_child + Unshield/Transparent/Shield + /api/{{account,tx,verify_disclosure}})"
+    );
+    println!(
         "  Replay Double-Spend      : Rejected ({})",
         LedgerError::DuplicateNullifier
     );
+}
+
+fn verify_cex_custody_staging(rng: &mut DeterministicRng) {
+    let cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 1_000,
+        validator_slots: None,
+        epoch_rounds: Some(64),
+    };
+    let engine = Arc::new(RwLock::new(
+        NodeEngine::new_with_store_default(cfg, None).expect("boot CEX staging node"),
+    ));
+    let (rpc_addr, _srv) =
+        spawn_http_server("127.0.0.1:0", Arc::clone(&engine)).expect("spawn CEX staging HTTP");
+    let client = RpcClient::new(format!("http://{rpc_addr}"));
+
+    let mut cex_seed = [0u8; 32];
+    rng.fill_bytes(&mut cex_seed);
+    let hot_kp = TransparentKeypair::derive_child(&cex_seed, 0);
+    let deposit_kp = TransparentKeypair::derive_child(&cex_seed, 7);
+    let deposit_addr = deposit_kp.address();
+    assert!(deposit_addr.starts_with("VYLTP"));
+    assert_eq!(
+        parse_transparent_address(&deposit_addr).expect("valid VYLTP HD sub-address"),
+        deposit_kp.public_key()
+    );
+
+    let user_stealth = StealthKeypair::generate(rng);
+    let decoy_stealth = StealthKeypair::generate(rng);
+    let user_pub = TransparentKeypair::generate(rng);
+    let fund_vylt = 100u64;
+    let fund_motes = fund_vylt * MOTES_PER_VYLT;
+    client
+        .request_faucet(&format_stealth_address(&user_stealth.address()), fund_vylt)
+        .expect("faucet user note");
+    client
+        .request_faucet(&format_stealth_address(&decoy_stealth.address()), 1)
+        .expect("faucet decoy note");
+
+    let unshield_amt = 60 * MOTES_PER_VYLT;
+    let fee = DEFAULT_FEE_MOTES;
+    let unshield_tx = build_unshield_tx(
+        rng,
+        &client,
+        &user_stealth,
+        deposit_kp.public_key(),
+        unshield_amt,
+        Some(424_242),
+        fee,
+    )
+    .expect("build CEX unshield");
+    let unshield_resp = client.submit_tx(&unshield_tx).expect("submit CEX unshield");
+    let tx_rec = client
+        .fetch_tx(&unshield_resp.tx_digest)
+        .expect("GET /api/tx");
+    assert_eq!(tx_rec.kind, "Unshield");
+
+    let dep_acct = client
+        .fetch_transparent_account(&deposit_addr)
+        .expect("GET /api/account deposit");
+    assert_eq!(dep_acct.balance_motes, unshield_amt);
+    assert_eq!(dep_acct.nonce, 0);
+    assert_eq!(dep_acct.recent_txs.len(), 1);
+    assert_eq!(dep_acct.recent_txs[0].memo_tag, Some(424_242));
+
+    let sweep_amt = 50 * MOTES_PER_VYLT;
+    let sweep_tx = build_transparent_send_tx(
+        rng,
+        &client,
+        &deposit_kp,
+        hot_kp.public_key(),
+        sweep_amt,
+        Some(1),
+        fee,
+    )
+    .expect("build CEX sweep");
+    let sweep_resp = client.submit_tx(&sweep_tx).expect("submit CEX sweep");
+    assert_eq!(
+        client
+            .fetch_tx(&sweep_resp.tx_digest)
+            .expect("GET /api/tx sweep")
+            .kind,
+        "Public Transfer"
+    );
+
+    let withdraw_amt = 15 * MOTES_PER_VYLT;
+    let withdraw_tx = build_transparent_send_tx(
+        rng,
+        &client,
+        &hot_kp,
+        user_pub.public_key(),
+        withdraw_amt,
+        Some(99),
+        fee,
+    )
+    .expect("build CEX withdrawal");
+    client
+        .submit_tx(&withdraw_tx)
+        .expect("submit CEX withdrawal");
+
+    let reshield_amt = 10 * MOTES_PER_VYLT;
+    let shield_tx = build_shield_from_public_tx(
+        rng,
+        &client,
+        &user_pub,
+        &user_stealth.address(),
+        reshield_amt,
+        fee,
+        "cex-reshield",
+    )
+    .expect("build CEX reshield");
+    let shield_resp = client.submit_tx(&shield_tx).expect("submit CEX reshield");
+    assert_eq!(
+        client
+            .fetch_tx(&shield_resp.tx_digest)
+            .expect("GET /api/tx shield")
+            .kind,
+        "Shield"
+    );
+
+    let dep_after = client
+        .fetch_transparent_account(&deposit_addr)
+        .expect("GET /api/account deposit after sweep");
+    let hot_after = client
+        .fetch_transparent_account(&hot_kp.address())
+        .expect("GET /api/account hot after withdraw");
+    let user_after = client
+        .fetch_transparent_account(&user_pub.address())
+        .expect("GET /api/account user after shield");
+    assert_eq!(dep_after.balance_motes, unshield_amt - sweep_amt - fee);
+    assert_eq!(dep_after.nonce, 1);
+    assert_eq!(hot_after.balance_motes, sweep_amt - withdraw_amt - fee);
+    assert_eq!(hot_after.nonce, 1);
+    assert_eq!(user_after.balance_motes, withdraw_amt - reshield_amt - fee);
+    assert_eq!(user_after.nonce, 1);
+
+    let state = client.fetch_state().expect("GET /api/state");
+    let expected_faucet_bal = 500_000 * MOTES_PER_VYLT - (fund_vylt + 1) * MOTES_PER_VYLT - 2 * fee;
+    assert_eq!(state.transparent_account_count, 4);
+    assert_eq!(
+        state.transparent_accounts_total_motes,
+        expected_faucet_bal
+            + dep_after.balance_motes
+            + hot_after.balance_motes
+            + user_after.balance_motes
+    );
+    let snap = engine.read().expect("read node").ledger.to_snapshot();
+    LedgerState::from_snapshot(snap).expect("CEX staging turnstile conservation must hold");
+
+    let disc = create_disclosure(rng, &client, &user_stealth, 0, "cex-compliance")
+        .expect("create disclosure");
+    let disc_ok = verify_disclosure_via_node(&client, 0, "cex-compliance", &disc)
+        .expect("POST /api/verify_disclosure");
+    assert!(disc_ok.verified);
+    assert_eq!(disc_ok.amount_motes, fund_motes);
+    assert_eq!(
+        disc_ok.recipient_view_pk,
+        encode_hex(&user_stealth.address().view_pk)
+    );
+    assert_eq!(
+        disc_ok.recipient_spend_pk,
+        encode_hex(&user_stealth.address().spend_pk)
+    );
+    assert_eq!(
+        disc_ok.recipient_address,
+        format_stealth_address(&user_stealth.address())
+    );
+    let disc_bad = verify_disclosure_via_node(&client, 0, "wrong-auditor", &disc)
+        .expect("POST /api/verify_disclosure wrong auditor");
+    assert!(!disc_bad.verified);
 }
 
 fn make_dag_header(
@@ -1136,23 +1319,67 @@ fn run_attacks(rng: &mut DeterministicRng) {
             if !to_b.is_empty() {
                 let batch_to_b = std::mem::take(&mut to_b);
                 let (_, emitted_b, m_b, _) = b.apply_remote_headers(batch_to_b);
+                let (u_m_b, u_txs_b) = b.uncommitted_manifests_and_txs();
                 if deliver_manifests_to_a {
+                    if !u_txs_b.is_empty() {
+                        a.apply_external_gossip_batch(u_txs_b);
+                    }
                     if !m_b.is_empty() {
                         a.apply_remote_manifests(m_b);
                     }
+                    if !u_m_b.is_empty() {
+                        a.apply_remote_manifests(u_m_b);
+                    }
                 } else {
                     withheld_for_a.extend(m_b);
+                    withheld_for_a.extend(u_m_b);
                 }
                 to_a.extend(emitted_b);
             }
             if !to_a.is_empty() {
                 let batch_to_a = std::mem::take(&mut to_a);
                 let (_, emitted_a, m_a, _) = a.apply_remote_headers(batch_to_a);
+                let (u_m_a, u_txs_a) = a.uncommitted_manifests_and_txs();
+                if !u_txs_a.is_empty() {
+                    b.apply_external_gossip_batch(u_txs_a);
+                }
                 if !m_a.is_empty() {
                     b.apply_remote_manifests(m_a);
                 }
+                if !u_m_a.is_empty() {
+                    b.apply_remote_manifests(u_m_a);
+                }
                 to_b.extend(emitted_a);
             }
+        }
+        if deliver_manifests_to_a {
+            let sync_step = |src: &mut NodeEngine, dst: &mut NodeEngine| {
+                let (u_m, u_txs) = src.uncommitted_manifests_and_txs();
+                if !u_txs.is_empty() {
+                    dst.apply_external_gossip_batch(u_txs);
+                }
+                if !u_m.is_empty() {
+                    dst.apply_remote_manifests(u_m);
+                }
+                let missing: Vec<DagHeader> = src
+                    .dag
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| !dst.dag.headers.contains_key(*k))
+                    .map(|(_, h)| h.clone())
+                    .collect();
+                if !missing.is_empty() {
+                    let (_, _, m_dst, _) = dst.apply_remote_headers(missing);
+                    if !m_dst.is_empty() {
+                        src.apply_remote_manifests(m_dst);
+                    }
+                }
+            };
+            // Bring both replicas to identical header sets through the higher round
+            // without infinite confirm_until_round ping-pong.
+            sync_step(a, b);
+            sync_step(b, a);
+            sync_step(a, b);
         }
         withheld_for_a
     };
@@ -1170,7 +1397,7 @@ fn run_attacks(rng: &mut DeterministicRng) {
     if !m_ux_b.is_empty() {
         node_a.apply_remote_manifests(m_ux_b);
     }
-    let _ = relay_pair(&mut node_a, &mut node_b, 4, true);
+    let _ = relay_pair(&mut node_a, &mut node_b, 8, true);
 
     node_a
         .faucet_shield("uy", &format_stealth_address(&uy.address()), 20)
@@ -1182,7 +1409,7 @@ fn run_attacks(rng: &mut DeterministicRng) {
     if !m_uy_b.is_empty() {
         node_a.apply_remote_manifests(m_uy_b);
     }
-    let _ = relay_pair(&mut node_a, &mut node_b, 4, true);
+    let _ = relay_pair(&mut node_a, &mut node_b, 8, true);
 
     assert_eq!(node_a.ledger.committed_outputs.len(), 2);
     assert_eq!(node_b.ledger.committed_outputs.len(), 2);
@@ -1292,6 +1519,47 @@ fn run_attacks(rng: &mut DeterministicRng) {
     node_b.apply_remote_manifests(m_a);
     let m_b_after = node_b.uncommitted_manifests_and_txs().0;
     let withheld_m = relay_pair(&mut node_a, &mut node_b, 5, false);
+    // Withheld tx_y payload prevents A from referencing B's unavailable header as a parent,
+    // blocking premature commitment until availability is satisfied.
+    assert_eq!(node_b.ledger.committed_outputs.len(), 2);
+    assert!(!node_a
+        .ledger
+        .transparent_accounts
+        .contains_key(&exch_conv.public_key()));
+
+    // Delivering B's withheld payload and manifest unblocks A's parent availability and causal execution.
+    let (u_m_b, u_txs_b) = node_b.uncommitted_manifests_and_txs();
+    node_a.apply_external_gossip_batch(txs_b);
+    if !u_txs_b.is_empty() {
+        node_a.apply_external_gossip_batch(u_txs_b);
+    }
+    node_a.apply_remote_manifests(m_b);
+    if !m_b_after.is_empty() {
+        node_a.apply_remote_manifests(m_b_after);
+    }
+    if !u_m_b.is_empty() {
+        node_a.apply_remote_manifests(u_m_b);
+    }
+    if !withheld_m.is_empty() {
+        node_a.apply_remote_manifests(withheld_m);
+    }
+    let (_, flush_a, flush_m_a, _) = node_a.apply_remote_headers(Vec::new());
+    let (u_m_a, u_txs_a) = node_a.uncommitted_manifests_and_txs();
+    if !u_txs_a.is_empty() {
+        node_b.apply_external_gossip_batch(u_txs_a);
+    }
+    if !flush_m_a.is_empty() {
+        node_b.apply_remote_manifests(flush_m_a);
+    }
+    if !u_m_a.is_empty() {
+        node_b.apply_remote_manifests(u_m_a);
+    }
+    if !flush_a.is_empty() {
+        let _ = node_b.apply_remote_headers(flush_a);
+    }
+    let _ = relay_pair(&mut node_a, &mut node_b, 8, true);
+
+    assert_eq!(node_a.ledger.committed_outputs.len(), 3);
     assert_eq!(node_b.ledger.committed_outputs.len(), 3);
     assert_eq!(
         node_b
@@ -1301,23 +1569,6 @@ fn run_attacks(rng: &mut DeterministicRng) {
             .map(|a| a.balance_motes),
         Some(y2_tout.amount_motes)
     );
-    assert!(!node_a
-        .ledger
-        .transparent_accounts
-        .contains_key(&exch_conv.public_key()));
-
-    // Delivering B's withheld payload and manifest unblocks A's committed causal execution.
-    node_a.apply_external_gossip_batch(txs_b);
-    node_a.apply_remote_manifests(m_b);
-    if !m_b_after.is_empty() {
-        node_a.apply_remote_manifests(m_b_after);
-    }
-    if !withheld_m.is_empty() {
-        node_a.apply_remote_manifests(withheld_m);
-    }
-
-    assert_eq!(node_a.ledger.committed_outputs.len(), 3);
-    assert_eq!(node_b.ledger.committed_outputs.len(), 3);
     assert_eq!(
         node_a.ledger.accumulator.root(),
         node_b.ledger.accumulator.root()

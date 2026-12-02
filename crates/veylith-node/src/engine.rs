@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use veylith_consensus::{
     compute_batch_root, empty_batch_root, BatchManifestEntry, ConsensusError, DagHeader,
     EpochValidator, VeyDag, DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS,
+    MAX_HEADERS_PER_AUTHOR_ROUND,
 };
 use veylith_crypto::onion::OnionKeypair;
 use veylith_crypto::{
@@ -33,8 +34,8 @@ use veylith_net::{
     current_unix_secs, save_peer_book_filtered, BridgeDirectory, BridgeTicket, P2pNode,
 };
 use veylith_prover::{
-    prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS, MAX_FEE_MOTES,
-    MAX_OUT_MOTES,
+    prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS, MAX_BATCH_ROWS,
+    MAX_FEE_MOTES, MAX_OUT_MOTES,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore};
 use zeroize::{Zeroize, Zeroizing};
@@ -49,6 +50,7 @@ use crate::{
 };
 
 const PERSISTED_CONSENSUS_VERSION: u32 = 1;
+const MAX_TRANSPARENT_HISTORY_ACCOUNTS: usize = 16_384;
 
 fn derive_deterministic_test_faucet_keypair(seed: u64) -> TransparentKeypair {
     let mut ctr = 0u32;
@@ -79,6 +81,37 @@ pub fn parse_faucet_secret_hex(raw: &str) -> Result<TransparentKeypair, String> 
         .ok_or_else(|| String::from("zero faucet secret scalar disallowed"))
 }
 
+fn write_secret_file_0600(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed creating key directory '{}': {e}", dir.display()))?;
+    let key_path = dir.join(filename);
+    let tmp_path = dir.join(format!("{filename}.tmp"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating {filename}.tmp: {e}"))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing {filename}.tmp: {e}"));
+    }
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed securing {filename}.tmp permissions: {e}"));
+        }
+    }
+    fs::rename(&tmp_path, &key_path).map_err(|e| format!("failed committing {filename}: {e}"))
+}
+
 /// Loads persisted CSPRNG faucet secret from `<data_dir>/faucet_key.secret.hex` or generates a fresh `OsRng` key with `0o600` permissions.
 pub fn load_or_generate_faucet_key(data_dir: Option<&Path>) -> Result<TransparentKeypair, String> {
     if let Some(dir) = data_dir {
@@ -101,31 +134,9 @@ pub fn load_or_generate_faucet_key(data_dir: Option<&Path>) -> Result<Transparen
     let key = TransparentKeypair::from_secret_scalar(*sk)
         .ok_or_else(|| String::from("generated zero faucet scalar"))?;
     if let Some(dir) = data_dir {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed creating faucet key directory: {e}"))?;
-        let key_path = dir.join("faucet_key.secret.hex");
-        let tmp_path = dir.join("faucet_key.secret.hex.tmp");
         let secret_bytes = Zeroizing::new(sk.to_bytes());
         let secret_hex = Zeroizing::new(encode_hex(&*secret_bytes));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("failed creating faucet_key.secret.hex.tmp: {e}"))?;
-        if let Err(e) = f
-            .write_all(secret_hex.as_bytes())
-            .and_then(|_| f.sync_all())
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed writing faucet_key.secret.hex.tmp: {e}"));
-        }
-        fs::rename(&tmp_path, &key_path)
-            .map_err(|e| format!("failed committing faucet_key.secret.hex: {e}"))?;
+        write_secret_file_0600(dir, "faucet_key.secret.hex", secret_hex.as_bytes())?;
     }
     Ok(key)
 }
@@ -177,6 +188,7 @@ impl BootstrappedChain {
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
     ) -> Result<(Vec<EpochValidator>, Vec<Option<EpochTrapdoorSchedule>>), String> {
+        let has_epoch_stakes = ledger.stakes.iter().any(|s| s.epoch == epoch);
         let mut committee = Vec::with_capacity(validators.len());
         let mut schedules = Vec::with_capacity(validators.len());
         for v in validators {
@@ -184,7 +196,15 @@ impl BootstrappedChain {
                 .stakes
                 .iter()
                 .any(|s| s.burn_commitment == v.burn_commitment && s.slashed);
-            if is_slashed {
+            let in_epoch_committee = if has_epoch_stakes {
+                ledger
+                    .stakes
+                    .iter()
+                    .any(|s| s.epoch == epoch && s.burn_commitment == v.burn_commitment)
+            } else {
+                !is_slashed
+            };
+            if !in_epoch_committee {
                 schedules.push(None);
                 continue;
             }
@@ -195,7 +215,7 @@ impl BootstrappedChain {
                 burn_commitment: v.burn_commitment,
                 epoch_slope_root: sched.epoch_slope_root,
             });
-            schedules.push(Some(sched));
+            schedules.push(if is_slashed { None } else { Some(sched) });
         }
         Ok((committee, schedules))
     }
@@ -468,7 +488,14 @@ impl IpRateLimiter {
             return Ok(());
         }
         if self.entries.len() >= MAX_RATE_LIMIT_IPS {
-            return Err(self.window.as_secs().max(1));
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (started, _))| *started)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
         }
         self.entries.insert(key.to_owned(), (Instant::now(), 1));
         Ok(())
@@ -554,10 +581,6 @@ pub fn load_or_generate_validator_keys(
         .map(|_| TrapdoorValidatorKey::generate(&mut OsRng))
         .collect();
     if let Some(dir) = data_dir {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed creating validator key directory: {e}"))?;
-        let key_path = dir.join("validator_keys.secret.json");
-        let tmp_path = dir.join("validator_keys.secret.json.tmp");
         let records: Vec<PersistedValidatorKeyRecord> = validators
             .iter()
             .map(|v| PersistedValidatorKeyRecord {
@@ -570,24 +593,7 @@ pub fn load_or_generate_validator_keys(
             serde_json::to_vec_pretty(&records)
                 .map_err(|e| format!("failed serializing validator keys: {e}"))?,
         );
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("failed creating validator_keys.secret.json.tmp: {e}"))?;
-        if let Err(e) = f.write_all(&encoded).and_then(|_| f.sync_all()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed writing validator_keys.secret.json.tmp: {e}"
-            ));
-        }
-        fs::rename(&tmp_path, &key_path)
-            .map_err(|e| format!("failed committing validator_keys.secret.json: {e}"))?;
+        write_secret_file_0600(dir, "validator_keys.secret.json", &encoded)?;
     }
     Ok(validators)
 }
@@ -622,30 +628,9 @@ pub fn load_or_generate_onion_key(data_dir: Option<&Path>) -> Result<OnionKeypai
 
     let key = OnionKeypair::generate(&mut OsRng);
     if let Some(dir) = data_dir {
-        fs::create_dir_all(dir).map_err(|e| format!("failed creating onion key directory: {e}"))?;
-        let key_path = dir.join("onion_key.secret.hex");
-        let tmp_path = dir.join("onion_key.secret.hex.tmp");
         let secret_bytes = key.to_secret_bytes();
         let secret_hex = Zeroizing::new(encode_hex(&*secret_bytes));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("failed creating onion_key.secret.hex.tmp: {e}"))?;
-        if let Err(e) = f
-            .write_all(secret_hex.as_bytes())
-            .and_then(|_| f.sync_all())
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed writing onion_key.secret.hex.tmp: {e}"));
-        }
-        fs::rename(&tmp_path, &key_path)
-            .map_err(|e| format!("failed committing onion_key.secret.hex: {e}"))?;
+        write_secret_file_0600(dir, "onion_key.secret.hex", secret_hex.as_bytes())?;
     }
     Ok(key)
 }
@@ -666,8 +651,10 @@ pub struct NodeEngine {
     pub epoch_rounds: u64,
     pub next_round: u64,
     confirm_until_round: u64,
+    round_wait_started: Option<(u64, Instant)>,
     pub(crate) validator_slots: Option<Vec<usize>>,
     pending_remote_headers: VecDeque<DagHeader>,
+    pub(crate) pending_next_epoch_headers: VecDeque<DagHeader>,
     pub(crate) validators: Vec<TrapdoorValidatorKey>,
     schedules: Vec<Option<EpochTrapdoorSchedule>>,
     signed_rounds: HashMap<(u64, [u8; 32]), [u8; 32]>,
@@ -676,6 +663,7 @@ pub struct NodeEngine {
     tx_by_digest: HashMap<[u8; 32], FinalizedTxRecord>,
     tx_by_digest_order: VecDeque<[u8; 32]>,
     transparent_history: HashMap<[u8; 32], VecDeque<TransparentTxRecord>>,
+    transparent_history_order: VecDeque<[u8; 32]>,
     applied_tx_order: VecDeque<[u8; 32]>,
     applied_tx_digests: HashSet<[u8; 32]>,
     discarded_tx_order: VecDeque<[u8; 32]>,
@@ -929,8 +917,10 @@ impl NodeEngine {
             epoch_rounds,
             next_round: 0,
             confirm_until_round: 0,
+            round_wait_started: None,
             validator_slots: config.validator_slots,
             pending_remote_headers: VecDeque::new(),
+            pending_next_epoch_headers: VecDeque::new(),
             validators,
             schedules: chain.schedules,
             signed_rounds: HashMap::new(),
@@ -939,6 +929,7 @@ impl NodeEngine {
             tx_by_digest: HashMap::new(),
             tx_by_digest_order: VecDeque::new(),
             transparent_history: HashMap::new(),
+            transparent_history_order: VecDeque::new(),
             applied_tx_order: VecDeque::new(),
             applied_tx_digests: HashSet::new(),
             discarded_tx_order: VecDeque::new(),
@@ -1044,6 +1035,7 @@ impl NodeEngine {
 
     /// Attaches a live `veylith-net` P2P node for Dandelion++ transaction gossip.
     pub fn attach_p2p(&mut self, p2p: Arc<P2pNode>) {
+        p2p.set_epoch(self.epoch);
         self.p2p = Some(p2p);
     }
 
@@ -1066,7 +1058,6 @@ impl NodeEngine {
         for member in committee {
             let matched = ledger.stakes.iter().any(|s| {
                 s.epoch == epoch
-                    && !s.slashed
                     && s.epoch_rounds == epoch_rounds
                     && s.burn_commitment == member.burn_commitment
                     && s.epoch_slope_root == member.epoch_slope_root
@@ -1084,14 +1075,22 @@ impl NodeEngine {
         version: u32,
         summary: &CheckpointStateSummary,
         snapshot: &LedgerSnapshot,
+        dag_headers: &[DagHeader],
     ) -> Result<[u8; 32], String> {
         let summary_bytes = serde_json::to_vec(summary)
             .map_err(|e| format!("failed serializing checkpoint summary: {e}"))?;
         let snapshot_bytes = serde_json::to_vec(snapshot)
             .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?;
+        let headers_bytes = serde_json::to_vec(dag_headers)
+            .map_err(|e| format!("failed serializing checkpoint DAG headers: {e}"))?;
         Ok(hash32(
             b"veylith.node.checkpoint.v1",
-            &[&version.to_le_bytes(), &summary_bytes, &snapshot_bytes],
+            &[
+                &version.to_le_bytes(),
+                &summary_bytes,
+                &snapshot_bytes,
+                &headers_bytes,
+            ],
         ))
     }
 
@@ -1111,12 +1110,28 @@ impl NodeEngine {
             burned_fees_motes: snapshot.burned_fees_motes,
             last_wave_cert: self.last_wave_cert.clone(),
         };
-        let bundle_digest =
-            Self::compute_checkpoint_bundle_digest(CHECKPOINT_BUNDLE_VERSION, &summary, &snapshot)?;
+        let mut dag_headers: Vec<DagHeader> = self.dag.all_headers().cloned().collect();
+        dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
+        let max_dag_headers = (self.epoch_rounds as usize)
+            .saturating_mul(self.dag.committee.len())
+            .saturating_mul(MAX_HEADERS_PER_AUTHOR_ROUND);
+        if dag_headers.len() > max_dag_headers {
+            return Err(format!(
+                "checkpoint DAG header count {} exceeds maximum {max_dag_headers}",
+                dag_headers.len()
+            ));
+        }
+        let bundle_digest = Self::compute_checkpoint_bundle_digest(
+            CHECKPOINT_BUNDLE_VERSION,
+            &summary,
+            &snapshot,
+            &dag_headers,
+        )?;
         let bundle = CheckpointSyncBundle {
             version: CHECKPOINT_BUNDLE_VERSION,
             summary,
             snapshot,
+            dag_headers,
             bundle_digest,
         };
         let encoded_len = serde_json::to_vec(&bundle)
@@ -1151,6 +1166,7 @@ impl NodeEngine {
             bundle.version,
             &bundle.summary,
             &bundle.snapshot,
+            &bundle.dag_headers,
         )?;
         if expected_digest != bundle.bundle_digest {
             return Err(String::from("checkpoint bundle BLAKE3 digest mismatch"));
@@ -1161,10 +1177,12 @@ impl NodeEngine {
                 bundle.summary.epoch_rounds, self.epoch_rounds
             ));
         }
-        if bundle.summary.epoch < self.epoch {
+        if bundle.summary.epoch < self.epoch
+            || (bundle.summary.epoch == self.epoch && bundle.summary.next_round < self.next_round)
+        {
             return Err(format!(
-                "checkpoint epoch {} precedes local epoch {}",
-                bundle.summary.epoch, self.epoch
+                "checkpoint epoch/round ({}, {}) precedes local ({}, {})",
+                bundle.summary.epoch, bundle.summary.next_round, self.epoch, self.next_round
             ));
         }
         if bundle.summary.next_round > self.epoch_rounds {
@@ -1225,26 +1243,62 @@ impl NodeEngine {
             self.epoch_rounds,
             &committee,
         )?;
-        let dag = VeyDag::new(bundle.summary.epoch, self.epoch_rounds, committee)
+        let mut dag = VeyDag::new(bundle.summary.epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("checkpoint DAG init failed: {e}"))?;
+        let max_dag_headers = (self.epoch_rounds as usize)
+            .saturating_mul(dag.committee.len())
+            .saturating_mul(MAX_HEADERS_PER_AUTHOR_ROUND);
+        if bundle.dag_headers.len() > max_dag_headers {
+            return Err(format!(
+                "checkpoint DAG header count {} exceeds maximum {max_dag_headers}",
+                bundle.dag_headers.len()
+            ));
+        }
+        let mut dag_headers = bundle.dag_headers;
+        dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
+        for hdr in dag_headers {
+            if hdr.epoch != bundle.summary.epoch || hdr.round >= self.epoch_rounds {
+                return Err(String::from(
+                    "checkpoint DAG header epoch/round out of bounds",
+                ));
+            }
+            let _ = dag
+                .insert_header(hdr)
+                .map_err(|e| format!("checkpoint DAG header verification failed: {e}"))?;
+        }
+
+        let mut imported_executed_rounds = BTreeSet::new();
+        let mut imported_executed_headers = HashSet::new();
+        for anc in &dag.committed_anchors {
+            imported_executed_rounds.insert(anc.round);
+            for hdr_digest in dag.ordered_causal_history(anc.digest) {
+                imported_executed_headers.insert(hdr_digest);
+            }
+        }
+        let imported_anchor_count = imported_executed_rounds.len();
 
         self.ledger = verified_ledger;
         self.dag = dag;
         self.epoch = bundle.summary.epoch;
         self.next_round = bundle.summary.next_round;
         self.confirm_until_round = bundle.summary.next_round;
+        self.round_wait_started = None;
         self.schedules = schedules;
         self.pending_remote_headers.clear();
-        self.executed_headers.clear();
-        self.executed_anchor_rounds.clear();
-        self.executed_anchor_count = 0;
+        self.pending_next_epoch_headers.clear();
+        self.executed_headers = imported_executed_headers;
+        self.executed_anchor_rounds = imported_executed_rounds;
+        self.executed_anchor_count = imported_anchor_count;
         self.pending_verified_txs.clear();
         self.pending_tx_order.clear();
         self.mempool_digests.clear();
         self.mempool_set.clear();
-        self.last_wave_cert = bundle.summary.last_wave_cert;
+        self.last_wave_cert = None;
         self.needs_state_sync = false;
         self.p2p_sync_gaps = 0;
+        if let Some(ref p2p) = self.p2p {
+            p2p.set_epoch(self.epoch);
+        }
         if let Some(s) = &self.store {
             s.save_ledger(&self.ledger)
                 .map_err(|e| format!("failed persisting imported checkpoint ledger: {e}"))?;
@@ -1279,6 +1333,24 @@ impl NodeEngine {
     /// Replaces this engine's standalone Sphinx onion keypair (typically loaded from `onion_key.secret.hex`).
     pub fn set_onion_key(&mut self, key: OnionKeypair) {
         self.onion_key = key;
+    }
+
+    fn filter_unseen_raw_txs(&self, raw_txs: Vec<VeyTx>) -> Vec<VeyTx> {
+        let mut out = Vec::with_capacity(raw_txs.len());
+        let mut seen = HashSet::with_capacity(raw_txs.len());
+        for tx in raw_txs {
+            if let Ok(d) = Self::tx_digest(&tx) {
+                if self.applied_tx_digests.contains(&d)
+                    || self.discarded_tx_digests.contains(&d)
+                    || self.pending_verified_txs.contains_key(&d)
+                    || !seen.insert(d)
+                {
+                    continue;
+                }
+            }
+            out.push(tx);
+        }
+        out
     }
 
     pub(crate) fn record_onion_tag(&mut self, tag: [u8; 32]) -> bool {
@@ -1363,11 +1435,27 @@ impl NodeEngine {
         }
     }
 
+    fn is_header_locally_available(&self, hdr: &DagHeader) -> bool {
+        if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round) {
+            return true;
+        }
+        let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) else {
+            return false;
+        };
+        digests.iter().all(|d| {
+            self.applied_tx_digests.contains(d)
+                || self.discarded_tx_digests.contains(d)
+                || self.pending_verified_txs.contains_key(d)
+        })
+    }
+
     fn round_parent_digests(&self, round: u64) -> Vec<[u8; 32]> {
         self.dag
             .headers
             .iter()
-            .filter_map(|((r, _), h)| (*r == round).then_some(h.digest()))
+            .filter_map(|((r, _), h)| {
+                (*r == round && self.is_header_locally_available(h)).then_some(h.digest())
+            })
             .collect()
     }
 
@@ -1417,8 +1505,7 @@ impl NodeEngine {
 
     fn active_referenced_batch_roots(&self) -> HashSet<[u8; 32]> {
         self.dag
-            .headers
-            .values()
+            .all_headers()
             .filter(|hdr| {
                 !self.executed_headers.contains(&hdr.digest())
                     && hdr.tx_batch_root != empty_batch_root(hdr.epoch, hdr.round)
@@ -1457,14 +1544,16 @@ impl NodeEngine {
                 if !map.contains_key(&candidate) {
                     continue;
                 }
-                if protected.contains(&candidate) && spins < max_spins {
+                if protected.contains(&candidate) {
                     order.push_back(candidate);
-                    spins += 1;
-                } else {
-                    if protected.contains(&candidate) && !protected.contains(&key) {
-                        order.push_back(candidate);
+                    if spins < max_spins {
+                        spins += 1;
+                    } else if !protected.contains(&key) {
                         return;
+                    } else {
+                        break;
                     }
+                } else {
                     map.remove(&candidate);
                 }
             }
@@ -1685,19 +1774,6 @@ impl NodeEngine {
                 }
             }
         }
-        for d in &self.mempool_digests {
-            if txs.len() >= REBROADCAST_CAP {
-                break;
-            }
-            if !self.applied_tx_digests.contains(d)
-                && !self.discarded_tx_digests.contains(d)
-                && seen_txs.insert(*d)
-            {
-                if let Some(vtx) = self.pending_verified_txs.get(d) {
-                    txs.push(vtx.tx().clone());
-                }
-            }
-        }
         (manifests, txs)
     }
 
@@ -1888,6 +1964,7 @@ impl NodeEngine {
             let tips_before = self.ledger.validator_tips_motes;
             let mut wave_applied_txs = Vec::new();
             let mut wave_cert_rows = Vec::new();
+            let mut wave_applied_fees = 0u64;
             let mut mempool_touched = false;
             for hdr in &pending_hdrs {
                 let hdr_digest = hdr.digest();
@@ -1912,7 +1989,24 @@ impl NodeEngine {
                         };
                         let slash_blocked = matches!(vtx.tx(), VeyTx::Slash { .. })
                             && self.active_validator_indices().len() <= 1;
-                        if !self.allow_external_gossip_tx(vtx.tx())
+                        let Ok(row) = Self::build_wave_transition_row(tx_d, vtx.tx()) else {
+                            self.record_discarded_digest(tx_d);
+                            continue;
+                        };
+                        let next_wave_fees = wave_applied_fees.checked_add(row.fee_motes);
+                        let bounds_ok = wave_cert_rows.len() < MAX_BATCH_ROWS
+                            && next_wave_fees.is_some_and(|fees| {
+                                self.ledger
+                                    .shielded_pool_motes
+                                    .checked_add(fees)
+                                    .is_some_and(|p| p < MAX_OUT_MOTES)
+                                    && burned_before
+                                        .checked_add(tips_before)
+                                        .and_then(|b| b.checked_add(fees))
+                                        .is_some_and(|f| f < MAX_OUT_MOTES)
+                            });
+                        if !bounds_ok
+                            || !self.allow_external_gossip_tx(vtx.tx())
                             || slash_blocked
                             || self.ledger.validate_tx_fee(vtx.tx()).is_err()
                             || self.ledger.apply_verified_tx(&vtx).is_err()
@@ -1920,8 +2014,8 @@ impl NodeEngine {
                             self.record_discarded_digest(tx_d);
                             continue;
                         }
+                        wave_applied_fees = wave_applied_fees.saturating_add(row.fee_motes);
                         let tx = vtx.into_tx();
-                        let row = Self::build_wave_transition_row(tx_d, &tx)?;
                         wave_cert_rows.push(row);
                         let (kind, summary) = Self::summarize_tx(&tx);
                         self.record_applied_digest(tx_d);
@@ -1975,15 +2069,23 @@ impl NodeEngine {
                     .ledger
                     .shielded_pool_motes
                     .checked_add(wave_total_fees)
-                    .filter(|&p| p < MAX_OUT_MOTES)
-                    .unwrap_or(wave_total_fees);
+                    .ok_or_else(|| String::from("wave cert init_pool overflow"))?;
+                if init_pool >= MAX_OUT_MOTES {
+                    return Err(format!(
+                        "wave cert init_pool {init_pool} exceeds MAX_OUT_MOTES ({MAX_OUT_MOTES})"
+                    ));
+                }
                 let init_burned = burned_before
                     .checked_add(tips_before)
-                    .filter(|&b| {
-                        b.checked_add(wave_total_fees)
-                            .is_some_and(|f| f < MAX_OUT_MOTES)
-                    })
-                    .unwrap_or(0);
+                    .ok_or_else(|| String::from("wave cert init_burned overflow"))?;
+                let final_burned_check = init_burned
+                    .checked_add(wave_total_fees)
+                    .ok_or_else(|| String::from("wave cert final_burned overflow"))?;
+                if final_burned_check >= MAX_OUT_MOTES {
+                    return Err(format!(
+                        "wave cert final_burned {final_burned_check} exceeds MAX_OUT_MOTES ({MAX_OUT_MOTES})"
+                    ));
+                }
                 let (init_acc1, init_acc2) = self
                     .last_wave_cert
                     .as_ref()
@@ -2016,9 +2118,39 @@ impl NodeEngine {
                         .map_err(|e| format!("failed persisting DAG anchor batch: {e}"))?;
                 }
                 executed_tx_total = executed_tx_total.saturating_add(wave_applied_txs.len());
+            } else {
+                self.ledger.fee_market.update_after_block(0);
             }
             self.executed_anchor_rounds.insert(anchor.round);
             self.executed_anchor_count = self.executed_anchor_rounds.len();
+        }
+        if self.validator_slots.is_some() && !self.pending_verified_txs.is_empty() {
+            let recent_cutoff = self.next_round.saturating_sub(4);
+            let mut active_recent_txs = HashSet::new();
+            for hdr in self.dag.all_headers() {
+                if hdr.round >= recent_cutoff
+                    && !self.executed_headers.contains(&hdr.digest())
+                    && hdr.tx_batch_root != empty_batch_root(hdr.epoch, hdr.round)
+                {
+                    if let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) {
+                        active_recent_txs.extend(digests.iter().copied());
+                    }
+                }
+            }
+            let orphan_digests: Vec<[u8; 32]> = self
+                .pending_verified_txs
+                .keys()
+                .copied()
+                .filter(|d| {
+                    !self.applied_tx_digests.contains(d)
+                        && !self.discarded_tx_digests.contains(d)
+                        && !self.mempool_set.contains(d)
+                        && !active_recent_txs.contains(d)
+                })
+                .collect();
+            for d in orphan_digests {
+                self.enqueue_mempool_digest(d);
+            }
         }
         Ok(executed_tx_total)
     }
@@ -2054,6 +2186,7 @@ impl NodeEngine {
         self.epoch += 1;
         self.next_round = 0;
         self.confirm_until_round = 0;
+        self.round_wait_started = None;
         self.pending_remote_headers.clear();
         self.executed_headers.clear();
         self.executed_anchor_rounds.clear();
@@ -2090,6 +2223,18 @@ impl NodeEngine {
         self.schedules = next_schedules;
         self.dag = VeyDag::new(self.epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("rollover dag init failed: {e}"))?;
+        let buffered_next = std::mem::take(&mut self.pending_next_epoch_headers);
+        for hdr in buffered_next {
+            if hdr.epoch == self.epoch {
+                if self.pending_remote_headers.len() >= MAX_PENDING_REMOTE_HEADERS {
+                    self.pending_remote_headers.pop_front();
+                }
+                self.pending_remote_headers.push_back(hdr);
+            }
+        }
+        if let Some(ref p2p) = self.p2p {
+            p2p.set_epoch(self.epoch);
+        }
         Ok(())
     }
 
@@ -2098,7 +2243,7 @@ impl NodeEngine {
     }
 
     fn rollover_epoch(&mut self) -> Result<(), String> {
-        let _ = self.execute_committed_anchors();
+        let _ = self.execute_committed_anchors()?;
         self.persist_consensus_checkpoint()?;
         self.settle_completed_epoch_rewards()?;
         self.reset_epoch_dag_and_rotate()?;
@@ -2135,6 +2280,11 @@ impl NodeEngine {
         }
 
         let round = self.next_round;
+        let effective_batch: &[[u8; 32]] = if round >= self.epoch_rounds.saturating_sub(2) {
+            &[]
+        } else {
+            batch_tx_digests
+        };
         let parents: Vec<[u8; 32]> = if round == 0 {
             Vec::new()
         } else {
@@ -2150,11 +2300,11 @@ impl NodeEngine {
             p
         };
 
-        let (batch_root, manifest_opt) = if batch_tx_digests.is_empty() {
+        let (batch_root, manifest_opt) = if effective_batch.is_empty() {
             (empty_batch_root(self.epoch, round), None)
         } else {
-            let root = compute_batch_root(batch_tx_digests);
-            let owned = batch_tx_digests.to_vec();
+            let root = compute_batch_root(effective_batch);
+            let owned = effective_batch.to_vec();
             self.store_batch_manifest(root, owned.clone());
             (root, Some((root, owned)))
         };
@@ -2220,7 +2370,7 @@ impl NodeEngine {
                 .keys()
                 .filter(|(hr, _)| *hr == round)
                 .count(),
-            tx_count: batch_tx_digests.len(),
+            tx_count: effective_batch.len(),
             committed_anchor,
         });
         if self.round_log.len() > 64 {
@@ -2247,16 +2397,34 @@ impl NodeEngine {
             self.rollover_epoch()?;
         }
         if self.next_round > 0 {
-            let parent_count = self
-                .dag
-                .headers
-                .keys()
-                .filter(|(r, _)| *r == self.next_round - 1)
-                .count();
+            let prev_round = self.next_round - 1;
+            let parent_count = self.round_parent_digests(prev_round).len();
             if parent_count < self.dag.quorum() {
                 return Ok(None);
             }
+            if self.p2p.is_some() {
+                let has_pending_unavailable =
+                    self.dag.headers.iter().any(|((r, _), h)| {
+                        *r == prev_round && !self.is_header_locally_available(h)
+                    });
+                if has_pending_unavailable {
+                    const AVAILABILITY_WAIT: Duration = Duration::from_millis(80);
+                    let wait_elapsed = match self.round_wait_started {
+                        Some((r, started)) if r == prev_round => {
+                            started.elapsed() >= AVAILABILITY_WAIT
+                        }
+                        _ => {
+                            self.round_wait_started = Some((prev_round, Instant::now()));
+                            false
+                        }
+                    };
+                    if !wait_elapsed {
+                        return Ok(None);
+                    }
+                }
+            }
         }
+        self.round_wait_started = None;
         self.advance_round_collect_headers_with_manifest(batch_tx_digests)
             .map(Some)
     }
@@ -2294,7 +2462,7 @@ impl NodeEngine {
             let cap = self.epoch_rounds.saturating_sub(1);
             match self.propose_next_round_if_ready_with_manifest(&batch)? {
                 Some((round, hdrs, manifest_opt)) => {
-                    if !batch.is_empty() {
+                    if manifest_opt.is_some() && !batch.is_empty() {
                         self.remove_mempool_digests(&batch);
                     }
                     self.confirm_until_round = self.confirm_until_round.max((round + 4).min(cap));
@@ -2326,6 +2494,20 @@ impl NodeEngine {
             let mut made_progress = false;
             let mut next_deferred = Vec::new();
             for hdr in queue {
+                if hdr.epoch == self.epoch + 1 && hdr.round < self.epoch_rounds {
+                    let digest = hdr.digest();
+                    if !self
+                        .pending_next_epoch_headers
+                        .iter()
+                        .any(|h| h.digest() == digest)
+                    {
+                        if self.pending_next_epoch_headers.len() >= MAX_PENDING_REMOTE_HEADERS {
+                            self.pending_next_epoch_headers.pop_front();
+                        }
+                        self.pending_next_epoch_headers.push_back(hdr);
+                    }
+                    continue;
+                }
                 if hdr.epoch != self.epoch || hdr.round >= self.epoch_rounds {
                     continue;
                 }
@@ -2390,7 +2572,7 @@ impl NodeEngine {
                 let batch = self.peek_mempool_batch();
                 match self.propose_next_round_if_ready_with_manifest(&batch) {
                     Ok(Some((_, hdrs, manifest_opt))) => {
-                        if !batch.is_empty() {
+                        if manifest_opt.is_some() && !batch.is_empty() {
                             self.remove_mempool_digests(&batch);
                         }
                         emitted.extend(hdrs);
@@ -2427,6 +2609,15 @@ impl NodeEngine {
     }
 
     fn push_transparent_history_entry(&mut self, account: [u8; 32], item: TransparentTxRecord) {
+        if !self.transparent_history.contains_key(&account) {
+            while self.transparent_history.len() >= MAX_TRANSPARENT_HISTORY_ACCOUNTS {
+                let Some(evicted) = self.transparent_history_order.pop_front() else {
+                    break;
+                };
+                self.transparent_history.remove(&evicted);
+            }
+            self.transparent_history_order.push_back(account);
+        }
         let queue = self.transparent_history.entry(account).or_default();
         if queue.len() >= MAX_TRANSPARENT_HISTORY {
             queue.pop_front();
@@ -3008,10 +3199,14 @@ impl NodeEngine {
             if !self.faucet_last_claim.contains_key(requester_key)
                 && self.faucet_last_claim.len() >= MAX_FAUCET_ENTRIES
             {
-                return Err((
-                    "429 Too Many Requests",
-                    String::from("faucet rate-limit table full; retry shortly"),
-                ));
+                if let Some(oldest_key) = self
+                    .faucet_last_claim
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.faucet_last_claim.remove(&oldest_key);
+                }
             }
         }
 
@@ -3854,10 +4049,17 @@ pub fn spawn_p2p_sync_loop(
                     );
                 }
 
-                let verified_txs: Vec<VerifiedCryptoTx> = if raw_txs.is_empty() {
+                let pending_raw = if raw_txs.is_empty() {
+                    Vec::new()
+                } else if let Ok(guard) = engine.read() {
+                    guard.filter_unseen_raw_txs(raw_txs)
+                } else {
+                    raw_txs
+                };
+                let verified_txs: Vec<VerifiedCryptoTx> = if pending_raw.is_empty() {
                     Vec::new()
                 } else {
-                    VerifiedCryptoTx::verify_batch_parallel(raw_txs)
+                    VerifiedCryptoTx::verify_batch_parallel(pending_raw)
                         .into_iter()
                         .filter_map(Result::ok)
                         .collect()

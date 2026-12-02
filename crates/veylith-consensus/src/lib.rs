@@ -18,6 +18,10 @@ pub const DAG_HEADER_SUITE_V1_TRAPDOOR: u8 = 0x01;
 pub const MIN_COMMITTEE_SELF_BOND_MOTES: u64 = MIN_VALIDATOR_SELF_BOND_VYLT * MOTES_PER_VYLT;
 /// Maximum prior-round parent references allowed per DAG header.
 pub const MAX_HEADER_PARENTS: usize = 256;
+/// Number of rounds per VeyDAG commit wave (anchor at `r`, voters at `r+1`, certifiers at `r+2`).
+pub const WAVE_ROUNDS: u64 = 3;
+/// Maximum equivocating header variants retained per `(round, author)` to prevent 3-way partition halts.
+pub const MAX_HEADERS_PER_AUTHOR_ROUND: usize = 4;
 
 fn default_dag_header_suite() -> u8 {
     DAG_HEADER_SUITE_V1_TRAPDOOR
@@ -365,7 +369,10 @@ pub fn select_epoch_committee_stake_weighted(
         let max_del = u128::from(cand.self_bond_motes) * u128::from(MAX_DELEGATION_MULTIPLE);
         let eff_del = u128::from(cand.delegated_motes).min(max_del);
         let weight = u128::from(cand.self_bond_motes).saturating_add(eff_del);
-        dedup.entry(cand.validator_id).or_insert(weight);
+        dedup
+            .entry(cand.validator_id)
+            .and_modify(|w| *w = (*w).min(weight))
+            .or_insert(weight);
     }
 
     if dedup.is_empty() {
@@ -411,15 +418,37 @@ pub fn select_epoch_committee_stake_weighted(
 
 /// Verifies per-candidate ECVRF proofs against `epoch_beacon`, combines verified outputs via
 /// `EpochBeacon::derive`, and runs pure-integer 256-bit stake-weighted committee sortition.
+///
+/// Filters out ineligible, duplicate-ID, and duplicate-VRF-key candidates before mixing VRF
+/// outputs so zero-stake or slashed entries cannot grind `EpochBeacon`.
 pub fn select_epoch_committee_with_vrf_proofs(
     candidates: &[(StakeCandidate, [u8; 32], VrfProof)],
     epoch_beacon: [u8; 32],
     max_committee: usize,
 ) -> Vec<[u8; 32]> {
+    let mut excluded: HashSet<[u8; 32]> = HashSet::new();
+    for (cand, _, _) in candidates {
+        if cand.slashed
+            || cand.unbonding
+            || cand.validator_id == [0u8; 32]
+            || cand.self_bond_motes < MIN_COMMITTEE_SELF_BOND_MOTES
+        {
+            excluded.insert(cand.validator_id);
+        }
+    }
+
+    let mut seen_ids: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
+    let mut seen_vrf_keys: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
     let mut verified_candidates = Vec::with_capacity(candidates.len());
     let mut verified_outputs: Vec<VrfOutput> = Vec::with_capacity(candidates.len());
 
     for (cand, vrf_pubkey, proof) in candidates {
+        if excluded.contains(&cand.validator_id)
+            || !seen_ids.insert(cand.validator_id)
+            || !seen_vrf_keys.insert(*vrf_pubkey)
+        {
+            continue;
+        }
         if let Some(out) = verify_vrf(vrf_pubkey, &epoch_beacon, proof) {
             verified_candidates.push(*cand);
             verified_outputs.push(out);
@@ -499,10 +528,14 @@ impl VeyDag {
         })
     }
 
-    /// Byzantine quorum threshold `2f + 1`.
+    /// Byzantine quorum threshold `floor((n + f) / 2) + 1` for `f = floor((n - 1) / 3)`.
+    ///
+    /// Guarantees `2Q - n >= f + 1` (at least one honest intersection) and `Q <= n - f`
+    /// for every committee size `n >= 1` (equals `2f + 1` whenever `n = 3f + 1`).
     pub fn quorum(&self) -> usize {
-        let f = self.committee.len().saturating_sub(1) / 3;
-        2 * f + 1
+        let n = self.committee.len();
+        let f = n.saturating_sub(1) / 3;
+        (n + f) / 2 + 1
     }
 
     /// Deterministic round leader selected from the sorted committee set, unpredictable across epochs when `epoch_beacon != 0`.
@@ -510,8 +543,9 @@ impl VeyDag {
         if self.committee.is_empty() {
             return None;
         }
+        let n = self.committee.len() as u64;
         let idx = if self.epoch_beacon == [0u8; 32] {
-            (round as usize) % self.committee.len()
+            (round % n) as usize
         } else {
             let d = hash32(
                 b"veylith.veydag.leader.v1",
@@ -523,9 +557,14 @@ impl VeyDag {
             );
             let mut raw = [0u8; 8];
             raw.copy_from_slice(&d[..8]);
-            (u64::from_le_bytes(raw) as usize) % self.committee.len()
+            (u64::from_le_bytes(raw) % n) as usize
         };
         self.committee.keys().nth(idx).copied()
+    }
+
+    /// Iterates over all retained headers including capped equivocating variants.
+    pub fn all_headers(&self) -> impl Iterator<Item = &DagHeader> {
+        self.headers_by_digest.values()
     }
 
     /// Inserts an uncertified header; detects equivocation automatically and returns `SlashEvidence`.
@@ -611,17 +650,42 @@ impl VeyDag {
         if let Some(existing) = self.headers.get(&key).cloned() {
             let existing_digest = existing.digest();
             if existing_digest != digest {
-                // Retain the conflicting header by digest so honest r+1 headers referencing it
-                // can verify parent links and try_commit_anchors evaluates equivocated candidates.
-                self.headers_by_digest.insert(digest, header.clone());
-                self.try_commit_anchors();
+                // Retain up to MAX_HEADERS_PER_AUTHOR_ROUND headers per (round, author) so honest
+                // r+1 parents referencing distinct equivocations are not dropped while bounding memory.
+                let stored_for_author_round = self
+                    .headers_by_digest
+                    .values()
+                    .filter(|h| {
+                        h.round == header.round
+                            && h.author_burn_commitment == header.author_burn_commitment
+                    })
+                    .count();
+                if stored_for_author_round < MAX_HEADERS_PER_AUTHOR_ROUND {
+                    self.headers_by_digest.insert(digest, header.clone());
+                    self.try_commit_anchors();
+                }
+                let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
+                    (
+                        existing_digest,
+                        existing.round_sig,
+                        digest,
+                        header.round_sig,
+                    )
+                } else {
+                    (
+                        digest,
+                        header.round_sig,
+                        existing_digest,
+                        existing.round_sig,
+                    )
+                };
                 return Ok(Some(SlashEvidence {
                     slash_tx: VeyTx::Slash {
                         burn_commitment: header.author_burn_commitment,
-                        digest_a: existing_digest,
-                        sig_a: Box::new(existing.round_sig),
-                        digest_b: digest,
-                        sig_b: Box::new(header.round_sig),
+                        digest_a,
+                        sig_a: Box::new(sig_a),
+                        digest_b,
+                        sig_b: Box::new(sig_b),
                     },
                 }));
             }
@@ -634,19 +698,93 @@ impl VeyDag {
         Ok(None)
     }
 
+    fn causal_digests(&self, anchor_digest: [u8; 32]) -> HashSet<[u8; 32]> {
+        let mut visited = HashSet::new();
+        if !self.headers_by_digest.contains_key(&anchor_digest) {
+            return visited;
+        }
+        let mut queue = VecDeque::new();
+        visited.insert(anchor_digest);
+        queue.push_back(anchor_digest);
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(hdr) = self.headers_by_digest.get(&cur) {
+                for p in &hdr.parents {
+                    if self.headers_by_digest.contains_key(p) && visited.insert(*p) {
+                        queue.push_back(*p);
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    fn collect_indirect_anchors(
+        &self,
+        direct_anchor: CommittedAnchor,
+        min_target: u64,
+    ) -> Vec<CommittedAnchor> {
+        let quorum = self.quorum();
+        let mut chain = Vec::new();
+        let mut cur_digest = direct_anchor.digest;
+        let mut cur_round = direct_anchor.round;
+        while cur_round >= min_target.saturating_add(WAVE_ROUNDS) {
+            let prev_round = cur_round - WAVE_ROUNDS;
+            let Some(leader) = self.round_leader(prev_round) else {
+                cur_round = prev_round;
+                continue;
+            };
+            let causal = self.causal_digests(cur_digest);
+            let mut candidate_digests: Vec<[u8; 32]> = causal
+                .iter()
+                .filter_map(|d| {
+                    let h = self.headers_by_digest.get(d)?;
+                    (h.round == prev_round && h.author_burn_commitment == leader).then_some(*d)
+                })
+                .collect();
+            candidate_digests.sort();
+
+            let mut found = None;
+            for cand_digest in candidate_digests {
+                let mut voter_authors = HashSet::new();
+                for d in &causal {
+                    if let Some(h) = self.headers_by_digest.get(d) {
+                        if h.round == prev_round + 1 && h.parents.contains(&cand_digest) {
+                            voter_authors.insert(h.author_burn_commitment);
+                        }
+                    }
+                }
+                if voter_authors.len() >= quorum {
+                    found = Some(CommittedAnchor {
+                        round: prev_round,
+                        leader,
+                        digest: cand_digest,
+                    });
+                    break;
+                }
+            }
+            if let Some(indirect) = found {
+                cur_digest = indirect.digest;
+                chain.push(indirect);
+            }
+            cur_round = prev_round;
+        }
+        chain.reverse();
+        chain
+    }
+
     fn try_commit_anchors(&mut self) {
         let Some(max_round) = self.headers_by_digest.values().map(|h| h.round).max() else {
             return;
         };
-        if max_round < 2 {
+        let mut target_round = self.committed_rounds.last().map_or(0, |&r| r + WAVE_ROUNDS);
+        if max_round < 2 || target_round > max_round - 2 {
             return;
         }
         let quorum = self.quorum();
-        for target_round in 0..=(max_round - 2) {
-            if self.committed_rounds.contains(&target_round) {
-                continue;
-            }
+        while target_round <= max_round - 2 {
             let Some(leader) = self.round_leader(target_round) else {
+                target_round = target_round.saturating_add(WAVE_ROUNDS);
                 continue;
             };
 
@@ -686,45 +824,32 @@ impl VeyDag {
                 }
 
                 if certifier_authors.len() >= quorum {
-                    let insert_idx = self
-                        .committed_rounds
-                        .binary_search(&target_round)
-                        .unwrap_or_else(|pos| pos);
-                    self.committed_rounds.insert(insert_idx, target_round);
-                    self.committed_anchors.insert(
-                        insert_idx,
-                        CommittedAnchor {
-                            round: target_round,
-                            leader,
-                            digest: anchor_digest,
-                        },
-                    );
+                    let direct = CommittedAnchor {
+                        round: target_round,
+                        leader,
+                        digest: anchor_digest,
+                    };
+                    let min_target = self.committed_rounds.last().map_or(0, |&r| r + WAVE_ROUNDS);
+                    let indirect = self.collect_indirect_anchors(direct, min_target);
+                    for anc in indirect {
+                        self.committed_rounds.push(anc.round);
+                        self.committed_anchors.push(anc);
+                    }
+                    self.committed_rounds.push(direct.round);
+                    self.committed_anchors.push(direct);
                     break;
                 }
             }
+            target_round = target_round.saturating_add(WAVE_ROUNDS);
         }
     }
 
     /// Returns the deterministic topological causal history of a committed anchor.
     pub fn ordered_causal_history(&self, anchor_digest: [u8; 32]) -> Vec<[u8; 32]> {
-        if !self.headers_by_digest.contains_key(&anchor_digest) {
+        let visited = self.causal_digests(anchor_digest);
+        if visited.is_empty() {
             return Vec::new();
         }
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(anchor_digest);
-        queue.push_back(anchor_digest);
-
-        while let Some(cur) = queue.pop_front() {
-            if let Some(hdr) = self.headers_by_digest.get(&cur) {
-                for p in &hdr.parents {
-                    if self.headers_by_digest.contains_key(p) && visited.insert(*p) {
-                        queue.push_back(*p);
-                    }
-                }
-            }
-        }
-
         let mut ordered: Vec<(u64, [u8; 32], [u8; 32])> = visited
             .into_iter()
             .filter_map(|d| {
@@ -1155,10 +1280,10 @@ mod tests {
             "distinct beacons must permute leader schedules"
         );
 
-        // Both beacon-scheduled DAGs reach 3-round causal finality identically across honest validators.
+        // Both beacon-scheduled DAGs reach 3-round causal wave finality identically across honest validators.
         for dag in [&mut dag_a1, &mut dag_b] {
             let mut prev = Vec::new();
-            for r in 0..4u64 {
+            for r in 0..6u64 {
                 let mut next = Vec::new();
                 for (v, s) in vals.iter().zip(schedules.iter()) {
                     let h = make_header(v, s, r, prev.clone(), [r as u8; 32]);
@@ -1167,14 +1292,14 @@ mod tests {
                 }
                 prev = next;
             }
-            assert_eq!(dag.committed_rounds, vec![0, 1]);
+            assert_eq!(dag.committed_rounds, vec![0, 3]);
             assert_eq!(
                 dag.committed_anchors[0].leader,
                 dag.round_leader(0).unwrap()
             );
             assert_eq!(
                 dag.committed_anchors[1].leader,
-                dag.round_leader(1).unwrap()
+                dag.round_leader(3).unwrap()
             );
         }
     }
@@ -1371,6 +1496,31 @@ mod tests {
             2,
         );
         assert_eq!(vrf_winners, vec![whale]);
+
+        // Ineligible (slashed/under-bonded) and duplicate VRF candidates must not grind the mixed beacon.
+        let vrf_sybil = VrfKeypair::from_seed(99);
+        let (_, p_sybil) = vrf_sybil.prove(&mut rng, &beacon);
+        let (_, p2_good) = vrf2.prove(&mut rng, &beacon);
+        let clean_order = select_epoch_committee_with_vrf_proofs(
+            &[
+                (candidates[0], vrf1.public(), p1),
+                (candidates[1], vrf2.public(), p2_good),
+            ],
+            beacon,
+            2,
+        );
+        let polluted_order = select_epoch_committee_with_vrf_proofs(
+            &[
+                (candidates[0], vrf1.public(), p1),
+                (candidates[0], vrf1.public(), p1),
+                (candidates[1], vrf2.public(), p2_good),
+                (candidates[2], vrf_sybil.public(), p_sybil),
+                (candidates[3], vrf_sybil.public(), p_sybil),
+            ],
+            beacon,
+            2,
+        );
+        assert_eq!(polluted_order, clean_order);
     }
 
     #[test]
@@ -1415,9 +1565,32 @@ mod tests {
             .insert_header(h_b.clone())
             .unwrap()
             .expect("slash evidence");
-        assert!(matches!(slash.slash_tx, VeyTx::Slash { .. }));
+        if let VeyTx::Slash {
+            digest_a, digest_b, ..
+        } = &slash.slash_tx
+        {
+            assert!(
+                digest_a < digest_b,
+                "SlashEvidence digests must be canonical"
+            );
+        } else {
+            panic!("expected VeyTx::Slash");
+        }
         // Exact re-delivery of H_B is idempotent.
         assert!(dag.insert_header(h_b).unwrap().is_none());
+
+        // 3rd and 4th equivocations are retained up to MAX_HEADERS_PER_AUTHOR_ROUND; 5th is capped.
+        let h_c = make_header(&vals[eq_idx], &schedules[eq_idx], 0, vec![], [0xEF; 32]);
+        let h_c_digest = h_c.digest();
+        let h_d = make_header(&vals[eq_idx], &schedules[eq_idx], 0, vec![], [0xF0; 32]);
+        let h_e = make_header(&vals[eq_idx], &schedules[eq_idx], 0, vec![], [0xF1; 32]);
+        let before_total = dag.all_headers().count();
+        assert!(dag.insert_header(h_c).unwrap().is_some());
+        assert_eq!(dag.all_headers().count(), before_total + 1);
+        assert!(dag.insert_header(h_d).unwrap().is_some());
+        assert_eq!(dag.all_headers().count(), before_total + 2);
+        assert!(dag.insert_header(h_e).unwrap().is_some());
+        assert_eq!(dag.all_headers().count(), before_total + 2);
 
         // Attempting to cite BOTH H_A and H_B from the same equivocating author in round 1 is rejected.
         let mut dup_author_parents = vec![r0_digests[eq_idx], h_b_digest];
@@ -1438,31 +1611,33 @@ mod tests {
             Err(ConsensusError::DuplicateParent)
         );
 
-        let leader1 = dag.round_leader(1).unwrap();
-        let leader1_idx = vals
-            .iter()
-            .position(|v| v.burn_commitment == leader1)
-            .unwrap();
-        let non_voter_idx = if leader1_idx == 6 { 5 } else { 6 };
+        let non_voter_idx = if leader0_idx == 6 { 5 } else { 6 };
         let hb_voter_idx = (0..7usize).find(|&i| i != non_voter_idx).unwrap();
+        let hc_voter_idx = (0..7usize)
+            .find(|&i| i != non_voter_idx && i != hb_voter_idx)
+            .unwrap();
 
-        // Honest round-1 header referencing H_B instead of H_A succeeds (no InvalidParent).
+        // Honest round-1 headers referencing H_B or H_C instead of H_A succeed (no 3-way partition halt).
         let mut r1_with_hb_parents = vec![h_b_digest];
+        let mut r1_with_hc_parents = vec![h_c_digest];
         for (i, d) in r0_digests.iter().enumerate() {
             if i != eq_idx && r1_with_hb_parents.len() < 5 {
                 r1_with_hb_parents.push(*d);
+                r1_with_hc_parents.push(*d);
             }
         }
-        // All 7 round-1 headers arrive (6 vote for leader0, `non_voter_idx` omits leader0).
         let mut r1_digests = Vec::new();
         let non_leader0_r0: Vec<[u8; 32]> = r0_digests
             .iter()
             .enumerate()
             .filter_map(|(i, d)| (i != leader0_idx).then_some(*d))
             .collect();
+        let mut dag_early = dag.clone();
         for (i, (v, s)) in vals.iter().zip(schedules.iter()).enumerate() {
             let parents = if i == hb_voter_idx {
                 r1_with_hb_parents.clone()
+            } else if i == hc_voter_idx {
+                r1_with_hc_parents.clone()
             } else if i == non_voter_idx {
                 non_leader0_r0.clone()
             } else {
@@ -1470,18 +1645,16 @@ mod tests {
             };
             let h = make_header(v, s, 1, parents, [0x10 + i as u8; 32]);
             r1_digests.push(h.digest());
-            dag.insert_header(h).unwrap();
+            dag.insert_header(h.clone()).unwrap();
+            dag_early.insert_header(h).unwrap();
         }
-        // Select 5 round-1 voters for leader0, guaranteed to include `leader1_idx`.
-        let mut r1_voter_indices: Vec<usize> = vec![leader1_idx];
-        for i in 0..7usize {
-            if i != leader1_idx && i != non_voter_idx && r1_voter_indices.len() < 5 {
-                r1_voter_indices.push(i);
-            }
-        }
+
+        let r1_voter_indices: Vec<usize> = (0..7usize)
+            .filter(|&i| i != non_voter_idx)
+            .take(5)
+            .collect();
         let r1_voters_subset: Vec<[u8; 32]> =
             r1_voter_indices.iter().map(|&i| r1_digests[i]).collect();
-        // 4 round-0 voters (including leader1_idx) + 1 non-voter: votes for leader1, does NOT certify round 0.
         let r1_four_voters_plus_nonvoter: Vec<[u8; 32]> = vec![
             r1_digests[r1_voter_indices[0]],
             r1_digests[r1_voter_indices[1]],
@@ -1490,8 +1663,8 @@ mod tests {
             r1_digests[non_voter_idx],
         ];
 
-        // Round 2 arrives with 5 headers: 0..4 certify round 0 (4 certifiers < 5), index 4 only has 4
-        // round-0 voters, while all 5 vote for leader1.
+        // Round 2 arrives with 5 headers: 0..4 certify round 0 (4 certifiers < 5), index 4 has only 4
+        // round-0 voters. Round 0 is not directly committed on `dag` yet.
         let mut r2_early_digests = Vec::new();
         for i in 0..5usize {
             let parents = if i < 4 {
@@ -1501,30 +1674,46 @@ mod tests {
             };
             let h = make_header(&vals[i], &schedules[i], 2, parents, [0x20 + i as u8; 32]);
             r2_early_digests.push(h.digest());
-            dag.insert_header(h).unwrap();
+            dag.insert_header(h.clone()).unwrap();
+            dag_early.insert_header(h).unwrap();
         }
-        // Round 3 arrives referencing the 5 round-2 headers -> Round 1 commits BEFORE round 0 gets its 5th certifier.
-        for i in 0..5usize {
-            let h = make_header(
-                &vals[i],
-                &schedules[i],
-                3,
-                r2_early_digests.clone(),
-                [0x30 + i as u8; 32],
-            );
-            dag.insert_header(h).unwrap();
-        }
-        assert_eq!(dag.committed_rounds, vec![1]);
+        assert!(dag.committed_rounds.is_empty());
 
-        // Delayed 5th round-2 certifier arrives (round 2 < max_round 3) -> round 0 commits and
-        // committed_rounds stays strictly monotonic [0, 1].
+        // `dag_early` receives the 5th round-2 certifier BEFORE wave 1 (rounds 3..=5) arrives.
         let h2_delayed_certifier =
             make_header(&vals[5], &schedules[5], 2, r1_voters_subset, [0x25; 32]);
-        dag.insert_header(h2_delayed_certifier).unwrap();
+        dag_early
+            .insert_header(h2_delayed_certifier.clone())
+            .unwrap();
+        assert_eq!(dag_early.committed_rounds, vec![0]);
 
-        assert_eq!(dag.committed_rounds, vec![0, 1]);
-        assert_eq!(dag.committed_anchors[0].round, 0);
-        assert_eq!(dag.committed_anchors[1].round, 1);
+        // Wave 1 (rounds 3, 4, 5) arrives on `dag` BEFORE `h2_delayed_certifier`.
+        // Committing wave 1 (round 3) MUST indirectly commit round 0 first so both nodes converge identically.
+        let mut prev_digests = r2_early_digests;
+        for round in 3..=5u64 {
+            let mut next_digests = Vec::new();
+            for (i, (v, s)) in vals.iter().zip(schedules.iter()).enumerate() {
+                let h = make_header(
+                    v,
+                    s,
+                    round,
+                    prev_digests.clone(),
+                    [(round as u8) * 0x10 + i as u8; 32],
+                );
+                next_digests.push(h.digest());
+                dag.insert_header(h.clone()).unwrap();
+                dag_early.insert_header(h).unwrap();
+            }
+            prev_digests = next_digests;
+        }
+        assert_eq!(dag.committed_rounds, vec![0, 3]);
+        assert_eq!(dag_early.committed_rounds, vec![0, 3]);
+        assert_eq!(dag.committed_anchors, dag_early.committed_anchors);
+
+        // Late arrival of the 5th round-2 certifier is idempotent.
+        dag.insert_header(h2_delayed_certifier).unwrap();
+        assert_eq!(dag.committed_rounds, vec![0, 3]);
+        assert_eq!(dag.committed_anchors, dag_early.committed_anchors);
     }
 
     #[test]
@@ -1732,6 +1921,68 @@ mod tests {
         assert_eq!(
             node1.ordered_causal_history(h_b_digest),
             node2.ordered_causal_history(h_b_digest)
+        );
+    }
+
+    #[test]
+    fn quorum_guarantees_honest_intersection_for_all_committee_sizes() {
+        let mut rng = DeterministicRng::from_seed(808);
+        for n in 1..=10usize {
+            let committee: Vec<EpochValidator> = (0..n)
+                .map(|_| {
+                    let k = TrapdoorValidatorKey::generate(&mut rng);
+                    let sched = k.prepare_epoch(1, 8).unwrap();
+                    EpochValidator {
+                        burn_commitment: k.burn_commitment,
+                        epoch_slope_root: sched.epoch_slope_root,
+                    }
+                })
+                .collect();
+            let dag = VeyDag::new(1, 8, committee).unwrap();
+            let q = dag.quorum();
+            let f = (n - 1) / 3;
+            assert!(
+                2 * q - n > f,
+                "n={n}, f={f}, q={q} violates honest quorum intersection"
+            );
+            assert!(
+                q <= n - f,
+                "n={n}, f={f}, q={q} violates liveness with f Byzantine faults"
+            );
+        }
+
+        // Duplicate eligible candidate weights must be permutation-invariant.
+        let id_a = [0x11u8; 32];
+        let id_b = [0x22u8; 32];
+        let fwd = vec![
+            StakeCandidate {
+                validator_id: id_a,
+                self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES,
+                delegated_motes: 0,
+                slashed: false,
+                unbonding: false,
+            },
+            StakeCandidate {
+                validator_id: id_a,
+                self_bond_motes: 50 * MIN_COMMITTEE_SELF_BOND_MOTES,
+                delegated_motes: 0,
+                slashed: false,
+                unbonding: false,
+            },
+            StakeCandidate {
+                validator_id: id_b,
+                self_bond_motes: 2 * MIN_COMMITTEE_SELF_BOND_MOTES,
+                delegated_motes: 0,
+                slashed: false,
+                unbonding: false,
+            },
+        ];
+        let mut rev = fwd.clone();
+        rev.reverse();
+        let beacon = [0x5Au8; 32];
+        assert_eq!(
+            select_epoch_committee_stake_weighted(&fwd, beacon, 2),
+            select_epoch_committee_stake_weighted(&rev, beacon, 2)
         );
     }
 }

@@ -4,18 +4,14 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use curve25519_dalek::{
-    ristretto::{CompressedRistretto, RistrettoPoint},
-    scalar::Scalar,
-    traits::VartimeMultiscalarMul,
-};
+use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar, traits::VartimeMultiscalarMul};
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    hash32, hash_to_scalar, hash_wide, is_valid_non_identity_point, random_nonzero_scalar,
-    random_scalar, DeterministicRng,
+    decompress_non_identity, hash32, hash_to_scalar, hash_wide, random_nonzero_scalar,
+    DeterministicRng,
 };
 
 /// Verified 32-byte unbiased VRF output `beta = BLAKE3(gamma)`.
@@ -108,7 +104,13 @@ impl VrfKeypair {
         let gamma_pt = self.secret * h_pt;
         let gamma = gamma_pt.compress().to_bytes();
 
-        let k = Zeroizing::new(random_scalar(rng));
+        let mut hedged_rand = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *hedged_rand);
+        let secret_bytes = Zeroizing::new(self.secret.to_bytes());
+        let k = Zeroizing::new(hash_to_scalar(
+            b"veylith.vrf.nonce.v1",
+            &[&*secret_bytes, &self.public, &h_bytes, &*hedged_rand],
+        ));
         let u_bytes = RistrettoPoint::mul_base(&k).compress().to_bytes();
         let v_bytes = (*k * h_pt).compress().to_bytes();
 
@@ -129,12 +131,8 @@ impl VrfKeypair {
 
 /// Verifies an ECVRF proof against `pubkey` and `alpha`, returning `Some(VrfOutput)` iff valid.
 pub fn verify_vrf(pubkey: &[u8; 32], alpha: &[u8], proof: &VrfProof) -> Option<VrfOutput> {
-    let pk_pt = CompressedRistretto(*pubkey)
-        .decompress()
-        .filter(|_| is_valid_non_identity_point(pubkey))?;
-    let gamma_pt = CompressedRistretto(proof.gamma)
-        .decompress()
-        .filter(|pt| *pt != RistrettoPoint::default())?;
+    let pk_pt = decompress_non_identity(pubkey)?;
+    let gamma_pt = decompress_non_identity(&proof.gamma)?;
     let c = Scalar::from_canonical_bytes(proof.challenge).into_option()?;
     let s = Scalar::from_canonical_bytes(proof.response).into_option()?;
 
@@ -281,5 +279,31 @@ mod tests {
         let b_rev = EpochBeacon::derive(4, prev, &[o3, o1, o2, o1]);
         assert_eq!(b_fwd, b_rev);
         assert_ne!(b_fwd, EpochBeacon::derive(5, prev, &[o1, o2, o3]));
+    }
+
+    #[test]
+    fn vrf_hedged_nonce_resists_reused_rng_state() {
+        let kp = VrfKeypair::from_seed(777);
+        let mut rng_a = DeterministicRng::from_seed(42);
+        let mut rng_b = DeterministicRng::from_seed(42);
+
+        let (o1, p1) = kp.prove(&mut rng_a, b"epoch-100");
+        let (o2, p2) = kp.prove(&mut rng_b, b"epoch-101");
+        assert_eq!(verify_vrf(&kp.public(), b"epoch-100", &p1), Some(o1));
+        assert_eq!(verify_vrf(&kp.public(), b"epoch-101", &p2), Some(o2));
+
+        let c1 = Scalar::from_canonical_bytes(p1.challenge).unwrap();
+        let s1 = Scalar::from_canonical_bytes(p1.response).unwrap();
+        let c2 = Scalar::from_canonical_bytes(p2.challenge).unwrap();
+        let s2 = Scalar::from_canonical_bytes(p2.response).unwrap();
+        // Distinct nonces mean (s1 - s2) / (c1 - c2) must not recover the secret key.
+        assert_ne!(c1, c2);
+        let candidate_sk = (s1 - s2) * (c1 - c2).invert();
+        assert_ne!(
+            RistrettoPoint::mul_base(&candidate_sk)
+                .compress()
+                .to_bytes(),
+            kp.public()
+        );
     }
 }

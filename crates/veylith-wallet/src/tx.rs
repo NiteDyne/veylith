@@ -22,17 +22,25 @@ use veylith_node::{
     DEFAULT_FEE_MOTES,
 };
 
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 use crate::scanner::{build_local_accumulator, format_vylt, scan_notes, ScannedNote};
 use crate::transport::RpcClient;
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct PreparedRingInput {
+    #[zeroize(skip)]
     ring_indices: Vec<u64>,
+    #[zeroize(skip)]
     ring: Vec<RingMember>,
+    #[zeroize(skip)]
     secret_index: usize,
     spend_sk: Scalar,
     input_blinding: Scalar,
     pseudo_blinding: Scalar,
+    #[zeroize(skip)]
     nullifier: [u8; 32],
+    #[zeroize(skip)]
     pseudo_commit: ValueCommitment,
 }
 
@@ -238,11 +246,23 @@ pub fn sample_recency_weighted_index(rng: &mut impl CryptoRngCore, total_outputs
     sample_uniform_index(rng, total_outputs)
 }
 
+#[cfg(test)]
 pub(crate) fn pick_ring_members(
     rng: &mut impl CryptoRngCore,
     notes: &NotesResponse,
     own_leaf_index: usize,
     ring_size: usize,
+) -> Result<(Vec<u64>, Vec<RingMember>, usize), String> {
+    let empty_excluded = HashSet::new();
+    pick_ring_members_excluding(rng, notes, own_leaf_index, ring_size, &empty_excluded)
+}
+
+pub(crate) fn pick_ring_members_excluding(
+    rng: &mut impl CryptoRngCore,
+    notes: &NotesResponse,
+    own_leaf_index: usize,
+    ring_size: usize,
+    excluded_indices: &HashSet<usize>,
 ) -> Result<(Vec<u64>, Vec<RingMember>, usize), String> {
     let total_outputs = notes.outputs.len();
     if ring_size == 0 || total_outputs < ring_size || own_leaf_index >= total_outputs {
@@ -250,15 +270,44 @@ pub(crate) fn pick_ring_members(
             "invalid ring selection parameters (own_leaf={own_leaf_index}, ring_size={ring_size}, outputs={total_outputs})"
         ));
     }
+    let own_item = notes
+        .outputs
+        .get(own_leaf_index)
+        .ok_or_else(|| format!("missing own ring output at index {own_leaf_index}"))?;
+    if own_item.leaf_index != own_leaf_index {
+        return Err(format!(
+            "non-contiguous ring output leaf_index {} (expected {own_leaf_index})",
+            own_item.leaf_index
+        ));
+    }
+    let target_asset = own_item.output.asset_id;
+    let eligible: Vec<usize> = notes
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(idx, item)| {
+            *idx != own_leaf_index
+                && !excluded_indices.contains(idx)
+                && item.leaf_index == *idx
+                && item.output.asset_id == target_asset
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if eligible.len() + 1 < ring_size {
+        return Err(format!(
+            "insufficient eligible ring decoys of matching asset (need {}, found {})",
+            ring_size - 1,
+            eligible.len()
+        ));
+    }
     let mut picked = HashSet::with_capacity(ring_size);
     picked.insert(own_leaf_index);
-    if ring_size == total_outputs {
-        for idx in 0..total_outputs {
-            picked.insert(idx);
-        }
+    if ring_size == eligible.len() + 1 {
+        picked.extend(eligible.iter().copied());
     } else {
         while picked.len() < ring_size {
-            picked.insert(sample_recency_weighted_index(rng, total_outputs));
+            let slot = sample_recency_weighted_index(rng, eligible.len());
+            picked.insert(eligible[slot]);
         }
     }
     let mut ring_indices: Vec<u64> = picked.into_iter().map(|i| i as u64).collect();
@@ -288,6 +337,33 @@ pub(crate) fn pick_ring_members(
     Ok((ring_indices, ring, secret_index))
 }
 
+fn select_ring_size_for_selected(
+    notes: &NotesResponse,
+    selected: &[ScannedNote],
+    target_ring_size: usize,
+) -> Result<usize, String> {
+    let excluded: HashSet<usize> = selected.iter().map(|n| n.leaf_index).collect();
+    let eligible_decoys = notes
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(idx, item)| {
+            !excluded.contains(idx)
+                && item.leaf_index == *idx
+                && item.output.asset_id == AssetId::NATIVE_VYLT
+        })
+        .count();
+    let avail_ring = eligible_decoys.saturating_add(1);
+    if avail_ring < MIN_RING_SIZE {
+        return Err(format!(
+            "need at least {MIN_RING_SIZE} eligible VYLT outputs for ring anonymity set (found {avail_ring})"
+        ));
+    }
+    let capped_target = target_ring_size.clamp(MIN_RING_SIZE, MAX_RING_SIZE);
+    let max_avail = avail_ring.min(capped_target);
+    Ok(1usize << max_avail.ilog2())
+}
+
 fn prepare_ring_inputs(
     rng: &mut impl CryptoRngCore,
     sender: &StealthKeypair,
@@ -295,6 +371,7 @@ fn prepare_ring_inputs(
     selected: Vec<ScannedNote>,
     ring_size: usize,
 ) -> Result<(Vec<PreparedRingInput>, Scalar), String> {
+    let excluded_indices: HashSet<usize> = selected.iter().map(|n| n.leaf_index).collect();
     let mut prepared = Vec::with_capacity(selected.len());
     let mut pseudo_blind_sum = Scalar::ZERO;
     for note in selected {
@@ -310,7 +387,7 @@ fn prepare_ring_inputs(
         let pseudo_commit =
             ValueCommitment::commit_asset(note.output.asset_id, note.value_motes, pseudo_blinding);
         let (ring_indices, ring, secret_index) =
-            pick_ring_members(rng, notes, note.leaf_index, ring_size)?;
+            pick_ring_members_excluding(rng, notes, note.leaf_index, ring_size, &excluded_indices)?;
         prepared.push(PreparedRingInput {
             ring_indices,
             ring,
@@ -331,7 +408,7 @@ fn prove_prepared_ring_spends(
     tx_binding: &[u8; 32],
 ) -> Result<Vec<RingSpend>, String> {
     let mut inputs = Vec::with_capacity(prepared.len());
-    for item in prepared {
+    for mut item in prepared {
         let (ki, pc, proof) = RingSpendProof::prove(
             rng,
             &item.ring,
@@ -346,7 +423,7 @@ fn prove_prepared_ring_spends(
             return Err(String::from("ring commitment derivation mismatch"));
         }
         inputs.push(RingSpend {
-            ring_indices: item.ring_indices,
+            ring_indices: std::mem::take(&mut item.ring_indices),
             nullifier: ki,
             pseudo_commit: pc,
             proof,
@@ -377,11 +454,8 @@ fn build_ring_shielded_send_tx_with_notes(
         ));
     }
 
-    let capped_target = target_ring_size.clamp(MIN_RING_SIZE, MAX_RING_SIZE);
-    let max_avail = notes.outputs.len().min(capped_target);
-    let ring_size = 1usize << max_avail.ilog2();
-
     let (selected, total_in) = select_unspent_vylt_notes(sender, notes, needed, "balance")?;
+    let ring_size = select_ring_size_for_selected(notes, &selected, target_ring_size)?;
     let change_motes = total_in - needed;
     let (outputs, out_blind_sum) = build_canonical_two_outputs(
         rng,
@@ -652,11 +726,9 @@ pub fn build_unshield_tx(
         ));
     }
 
-    let max_avail = notes.outputs.len().min(MAX_RING_SIZE);
-    let ring_size = 1usize << max_avail.ilog2();
-
     let (selected, total_in) =
         select_unspent_vylt_notes(sender, &notes, needed, "private balance")?;
+    let ring_size = select_ring_size_for_selected(&notes, &selected, MAX_RING_SIZE)?;
     let change_motes = total_in - needed;
     // Always emit a canonical 1-output shielded change note (real change or 0-mote dummy)
     // to eliminate exact-unshield vs split-unshield output-arity fingerprinting.

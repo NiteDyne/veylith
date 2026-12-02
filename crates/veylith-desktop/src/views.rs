@@ -8,7 +8,7 @@ use veylith_desktop::WalletController;
 use veylith_wallet::{
     format_vylt, parse_vylt_motes, turnstile_privacy_warnings, RpcClient, TurnstileFlow,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::theme::{card_frame, nested_frame, primary_button, Palette};
 use crate::{ActiveTab, SendMode, VeylithApp, WelcomeMode, WorkerEvent};
@@ -160,7 +160,7 @@ impl VeylithApp {
                 );
                 return;
             }
-            let pass = self.password_input.clone();
+            let pass = Zeroizing::new(self.password_input.clone());
             let node = self.node_input.trim().to_owned();
             let socks5 = self.socks5_input.trim().to_owned();
             let front = self.front_domain_input.trim().to_owned();
@@ -238,7 +238,7 @@ impl VeylithApp {
                 self.set_status("Choose a wallet save location in options below.", true);
                 return;
             }
-            let pass = self.password_input.clone();
+            let pass = Zeroizing::new(self.password_input.clone());
             let acct = self.initial_account_input.trim().to_owned();
             let node = self.node_input.trim().to_owned();
             let socks5 = self.socks5_input.trim().to_owned();
@@ -434,7 +434,7 @@ impl VeylithApp {
             ui.add_space(14.0);
             ui.columns(2, |cols| {
                 cols[0].label(
-                    RichText::new(format!("Private Balance · Block #{}", self.next_round))
+                    RichText::new(format!("Private Balance | Block #{}", self.next_round))
                         .size(12.5)
                         .color(pal.muted),
                 );
@@ -446,7 +446,7 @@ impl VeylithApp {
                         .strong(),
                 );
                 cols[1].label(
-                    RichText::new(format!("Public / Exchange · Nonce {}", self.public_nonce))
+                    RichText::new(format!("Public / Exchange | Nonce {}", self.public_nonce))
                         .size(12.5)
                         .color(pal.muted),
                 );

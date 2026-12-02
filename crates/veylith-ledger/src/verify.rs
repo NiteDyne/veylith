@@ -7,8 +7,9 @@ use veylith_crypto::{
 };
 
 use crate::{
-    LedgerError, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput, VeyTx, MAX_RING_SIZE,
-    MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
+    LedgerError, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput, VeyTx,
+    MAX_BASE_FEE_MOTES, MAX_RING_SIZE, MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE,
+    SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
 };
 
 /// Statelessly verified transaction proof token ready for fast stateful commit under lock.
@@ -300,6 +301,19 @@ fn verify_tx_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
 fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
     tx.validate_suite()?;
     match tx {
+        VeyTx::Shielded { fee_motes, .. }
+        | VeyTx::Mixed { fee_motes, .. }
+        | VeyTx::RingShielded { fee_motes, .. }
+        | VeyTx::Transparent { fee_motes, .. }
+        | VeyTx::Unshield { fee_motes, .. }
+        | VeyTx::Shield { fee_motes, .. }
+            if *fee_motes > MAX_BASE_FEE_MOTES =>
+        {
+            return Err(LedgerError::ArithmeticOverflow);
+        }
+        _ => {}
+    }
+    match tx {
         VeyTx::Shielded { .. } => verify_shielded_stateless(tx, verify_ranges),
         VeyTx::Mixed { .. } => verify_mixed_stateless(tx, verify_ranges),
         VeyTx::RingShielded { .. } => verify_ring_shielded_stateless(tx, verify_ranges),
@@ -470,7 +484,7 @@ fn verify_slash_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
         || sig_a.epoch != sig_b.epoch
         || sig_a.round != sig_b.round
         || sig_a.slope_commitment != sig_b.slope_commitment
-        || digest_a == digest_b
+        || digest_a >= digest_b
         || sig_a.challenge == sig_b.challenge
     {
         return Err(LedgerError::InvalidSlashProof);
@@ -601,6 +615,9 @@ fn verify_shield_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledger
     }
     if outputs.len() > MAX_TX_OUTPUTS {
         return Err(LedgerError::TxBatchTooLarge);
+    }
+    if outputs.iter().any(|o| o.asset_id != AssetId::NATIVE_VYLT) {
+        return Err(LedgerError::InvalidAssetId);
     }
     if !is_valid_non_identity_point(from_pubkey) {
         return Err(LedgerError::InvalidTransparentAddress);

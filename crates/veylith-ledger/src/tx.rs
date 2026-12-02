@@ -694,6 +694,10 @@ impl VeyTx {
         if count > max_txs {
             return Err(LedgerError::TxBatchTooLarge);
         }
+        // Each batch element carries a 4-byte non-zero length prefix plus at least 1 tx byte.
+        if count > (bytes.len() - pos) / 5 {
+            return Err(LedgerError::CorruptSnapshot("truncated binary tx batch"));
+        }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             if pos + 4 > bytes.len() {

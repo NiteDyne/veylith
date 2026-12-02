@@ -967,20 +967,30 @@ fn onion_relay_blocks_ssrf_to_unknown_next_hop() {
 
     let mut cli = ObfsBridgeStream::connect(&relay.local_addr(), &relay.onion_pubkey()).unwrap();
     let cli_addr = cli.local_addr().unwrap();
-    cli.write_msg(&WireMessage::OnionRelay(Box::new(pkt)))
+    cli.write_msg(&WireMessage::OnionRelay(Box::new(pkt.clone())))
         .unwrap();
-    drop(cli);
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && relay.peer_score(&cli_addr) == 0 {
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    assert!(relay.peer_score(&cli_addr) <= PENALTY_INVALID_PAYLOAD);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        relay.peer_score(&cli_addr),
+        0,
+        "previous relay hop must not be penalized for inner next_addr"
+    );
     assert_eq!(
         trap_hits.load(Ordering::Acquire),
         0,
         "unknown onion next_hop must never be dialed"
     );
+
+    // Replaying the same outer OnionRelay packet IS penalized as a hop replay.
+    cli.write_msg(&WireMessage::OnionRelay(Box::new(pkt)))
+        .unwrap();
+    drop(cli);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && relay.peer_score(&cli_addr) == 0 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(relay.peer_score(&cli_addr) <= PENALTY_INVALID_PAYLOAD);
+    assert_eq!(trap_hits.load(Ordering::Acquire), 0);
 
     stop_trap.store(true, Ordering::Release);
     let _ = trap_thread.join();
@@ -1178,6 +1188,10 @@ fn quic_mtls_authenticates_pinned_peers_and_blocks_mitm_impersonation() {
         quic::check_peer_identity_against_pins(eph_addr, [0xBB; 32], &pinned, &tofu, false),
         Err(NetError::InvalidHandshake)
     );
+    assert_eq!(
+        quic::check_peer_identity_against_pins(eph_addr, [0xBB; 32], &pinned, &tofu, true),
+        Err(NetError::InvalidHandshake)
+    );
     for idx in 0..512u16 {
         let addr = SocketAddr::from(([198, 51, 100, (idx / 250) as u8], 10000 + idx));
         assert!(
@@ -1208,7 +1222,16 @@ fn quic_mtls_authenticates_pinned_peers_and_blocks_mitm_impersonation() {
         assert!(!cache.contains_key(&second_tofu));
         assert!(cache.contains_key(&overflow_addr));
     }
-    // Explicitly pinned peer stays sticky despite TOFU churn.
+    // Explicitly pinned peer stays sticky despite TOFU churn, including IPv4-mapped IPv6 forms.
+    let mapped_pinned: SocketAddr = "[::ffff:203.0.113.10]:9000".parse().unwrap();
+    assert_eq!(
+        quic::check_peer_identity_against_pins(mapped_pinned, [0xAA; 32], &pinned, &tofu, true),
+        Ok([0xAA; 32])
+    );
+    assert_eq!(
+        quic::check_peer_identity_against_pins(mapped_pinned, [0xCC; 32], &pinned, &tofu, true),
+        Err(NetError::InvalidHandshake)
+    );
     assert_eq!(
         quic::check_peer_identity_against_pins(pinned_addr, [0xAA; 32], &pinned, &tofu, true),
         Ok([0xAA; 32])
@@ -1258,7 +1281,6 @@ fn peer_book_atomic_save_load_roundtrip_and_overwrite() {
     );
 
     let peers_v1: Vec<SocketAddr> = vec![
-        "127.0.0.1:9001".parse().unwrap(),
         "203.0.113.10:9002".parse().unwrap(),
         "[2001:db8::1]:9003".parse().unwrap(),
     ];
@@ -1351,21 +1373,28 @@ fn peer_book_filters_unspecified_duplicates_banned_loopback_and_enforces_cap() {
     save_peer_book(&book_path, &noisy).unwrap();
     let loaded = load_peer_book(&book_path).unwrap();
     assert_eq!(loaded.len(), MAX_PERSISTED_PEERS);
-    assert_eq!(loaded[0], "127.0.0.1:9001".parse::<SocketAddr>().unwrap());
+    assert_eq!(loaded[0], "198.51.1.0:9500".parse::<SocketAddr>().unwrap());
     assert!(loaded.iter().all(is_valid_peer_addr));
+    assert!(loaded.iter().all(|a| !is_loopback_ip(&a.ip())));
     let unique: std::collections::HashSet<SocketAddr> = loaded.iter().copied().collect();
     assert_eq!(unique.len(), loaded.len());
 
-    // Defense-in-depth: hand-edited peer book with invalid/duplicate/>512 entries is filtered on load.
+    // Defense-in-depth: hand-edited peer book with invalid/private/loopback/>512 entries is filtered on load.
+    let mut polluted = noisy;
+    polluted.insert(0, "169.254.169.254:80".parse().unwrap());
+    polluted.insert(1, "10.0.0.1:8080".parse().unwrap());
     let raw_path = dir.path.join("hand_edited.json");
     let raw_json = serde_json::json!({
         "version": 1,
-        "peers": noisy,
+        "peers": polluted,
     });
     std::fs::write(&raw_path, serde_json::to_vec(&raw_json).unwrap()).unwrap();
     let loaded_raw = load_peer_book(&raw_path).unwrap();
     assert_eq!(loaded_raw.len(), MAX_PERSISTED_PEERS);
     assert!(loaded_raw.iter().all(is_valid_peer_addr));
+    assert!(loaded_raw
+        .iter()
+        .all(|a| !is_loopback_ip(&a.ip()) && !is_private_or_internal_ip(&a.ip())));
 
     // Banned and loopback filtering helpers.
     let mut table = PeerTable::default();
@@ -1408,30 +1437,36 @@ fn resolve_dns_seeds_bounds_deduplicates_and_drops_invalid_seeds() {
         String::from("[::ffff:0.0.0.0]:9000"),
         String::from("127.0.0.1:0"),
         String::from("127.0.0.1:9101"),
-        String::from("127.0.0.1:9101"),
         String::from("[::1]:9102"),
         String::from("localhost:9103"),
+        String::from("169.254.169.254:80"),
+        String::from("10.0.0.1:8080"),
+        String::from("[fc00::1]:9000"),
         String::from("203.0.113.5:9104"),
+        String::from("203.0.113.5:9104"),
+        String::from("198.51.100.7:9105"),
+        String::from("[2001:db8::2]:9106"),
     ];
 
     assert!(resolve_dns_seeds(&seeds, 0).is_empty());
 
     let resolved_all = resolve_dns_seeds(&seeds, 16);
-    assert!(resolved_all.contains(&"127.0.0.1:9101".parse().unwrap()));
-    assert!(resolved_all.contains(&"[::1]:9102".parse().unwrap()));
-    assert!(resolved_all.contains(&"203.0.113.5:9104".parse().unwrap()));
+    assert_eq!(
+        resolved_all,
+        vec![
+            "203.0.113.5:9104".parse().unwrap(),
+            "198.51.100.7:9105".parse().unwrap(),
+            "[2001:db8::2]:9106".parse().unwrap(),
+        ]
+    );
     assert!(resolved_all.iter().all(is_valid_peer_addr));
 
-    let unique: std::collections::HashSet<SocketAddr> = resolved_all.iter().copied().collect();
-    assert_eq!(unique.len(), resolved_all.len());
-
     let capped = resolve_dns_seeds(&seeds, 2);
-    assert_eq!(capped.len(), 2);
     assert_eq!(
         capped,
         vec![
-            "127.0.0.1:9101".parse().unwrap(),
-            "[::1]:9102".parse().unwrap(),
+            "203.0.113.5:9104".parse().unwrap(),
+            "198.51.100.7:9105".parse().unwrap(),
         ]
     );
 }
@@ -1611,6 +1646,11 @@ fn pex_blocks_private_metadata_ips_and_cannot_authorize_onion_relay() {
         b"ssrf-pex-bypass-attempt",
     )
     .unwrap();
+    cli.write_msg(&WireMessage::OnionRelay(Box::new(pkt.clone())))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(relay.peer_score(&cli_addr), 0);
+    assert_eq!(trap_hits.load(Ordering::Acquire), 0);
     cli.write_msg(&WireMessage::OnionRelay(Box::new(pkt)))
         .unwrap();
     drop(cli);
@@ -1681,4 +1721,29 @@ fn handle_peer_stream_closes_silent_idle_connections() {
     let start = Instant::now();
     srv_handle.join().unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn ipv6_slash64_conn_bucket_and_discovered_peer_isolation() {
+    use std::net::IpAddr;
+
+    let a: IpAddr = "2001:db8:1:2::10".parse().unwrap();
+    let b: IpAddr = "2001:db8:1:2:dead:beef::99".parse().unwrap();
+    let c: IpAddr = "2001:db8:1:3::10".parse().unwrap();
+    assert_eq!(
+        discovery::conn_rate_limit_ip(a),
+        discovery::conn_rate_limit_ip(b)
+    );
+    assert_ne!(
+        discovery::conn_rate_limit_ip(a),
+        discovery::conn_rate_limit_ip(c)
+    );
+
+    let mut node =
+        P2pNode::spawn("127.0.0.1:0", 2029, 1, DandelionConfig::default(), vec![]).unwrap();
+    let pex_peer: SocketAddr = "203.0.113.44:9000".parse().unwrap();
+    assert_eq!(node.add_discovered_peers(vec![pex_peer]), 1);
+    assert!(node.known_peers().contains(&pex_peer));
+    assert!(!node.is_known_relay_peer(&pex_peer));
+    node.shutdown();
 }

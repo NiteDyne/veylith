@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    decompress_non_identity, hash32, hash_to_scalar, hash_wide, random_scalar,
+    decompress_non_identity, hash32, hash_to_scalar, hash_wide, random_nonzero_scalar,
+    random_scalar,
     stealth::{derive_stealth_output, OneTimeOutput, StealthAddress, StealthKeypair},
 };
 
@@ -519,14 +520,14 @@ pub fn prove_spend_auth(
     let u = key_image_generator();
     let nullifier = (one_time_spend_sk * u).compress().to_bytes();
 
-    let k = random_scalar(rng);
+    let k = Zeroizing::new(random_nonzero_scalar(rng));
     let r_g = RistrettoPoint::mul_base(&k).compress().to_bytes();
-    let r_h = (k * u).compress().to_bytes();
+    let r_h = (*k * u).compress().to_bytes();
     let c = hash_to_scalar(
         b"veylith.spend_auth.dleq.v2",
         &[&pk, &nullifier, commitment_hash, &r_g, &r_h, tx_binding],
     );
-    let s = k + c * one_time_spend_sk;
+    let s = *k + c * one_time_spend_sk;
     (
         nullifier,
         SpendAuthProof {
@@ -618,13 +619,13 @@ pub fn prove_blinding_excess(
     let excess_pk = RistrettoPoint::mul_base(&blinding_excess)
         .compress()
         .to_bytes();
-    let nonce = random_scalar(rng);
+    let nonce = Zeroizing::new(random_nonzero_scalar(rng));
     let r_point = RistrettoPoint::mul_base(&nonce).compress().to_bytes();
     let c = hash_to_scalar(
         b"veylith.pedersen.excess.v1",
         &[&excess_pk, &r_point, tx_binding],
     );
-    let s = nonce + c * blinding_excess;
+    let s = *nonce + c * blinding_excess;
     ExcessSchnorrProof {
         r_point,
         s_scalar: s.to_bytes(),

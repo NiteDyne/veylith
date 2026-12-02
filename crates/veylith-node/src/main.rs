@@ -544,18 +544,25 @@ fn main() -> ExitCode {
     let mut _sync_handle = None;
     let peer_book_path = cfg.data_dir.as_ref().map(|d| d.join("peers.json"));
     if let Some(p2p_bind) = &cfg.p2p_bind {
-        let mut initial_peers = cfg.peers.clone();
+        let mut configured_peers = Vec::with_capacity(cfg.peers.len());
+        let mut seen_peers = HashSet::new();
+        for addr in &cfg.peers {
+            if seen_peers.insert(*addr) && configured_peers.len() < MAX_PERSISTED_PEERS {
+                configured_peers.push(*addr);
+            }
+        }
         let allow_loopback = p2p_bind
             .parse::<SocketAddr>()
             .map(|a| a.ip().is_loopback())
             .unwrap_or(false)
-            || cfg.peers.iter().any(|p| p.ip().is_loopback());
+            || configured_peers.iter().any(|p| p.ip().is_loopback());
+        let mut discovered_peers = Vec::new();
         if !cfg.dns_seeds.is_empty() {
-            initial_peers.extend(resolve_dns_seeds(&cfg.dns_seeds, MAX_PERSISTED_PEERS));
+            discovered_peers.extend(resolve_dns_seeds(&cfg.dns_seeds, MAX_PERSISTED_PEERS));
         }
         if let Some(ref book_path) = peer_book_path {
             match load_peer_book_filtered(book_path, None, allow_loopback) {
-                Ok(persisted) => initial_peers.extend(persisted),
+                Ok(persisted) => discovered_peers.extend(persisted),
                 Err(err) => {
                     eprintln!(
                         "warning: failed loading persisted peers from '{}': {err}",
@@ -564,22 +571,22 @@ fn main() -> ExitCode {
                 }
             }
         }
-        let mut seen_peers = HashSet::new();
-        initial_peers.retain(|addr| seen_peers.insert(*addr));
-        if initial_peers.len() > MAX_PERSISTED_PEERS {
-            initial_peers.truncate(MAX_PERSISTED_PEERS);
+        discovered_peers.retain(|addr| seen_peers.insert(*addr));
+        if discovered_peers.len() > MAX_PERSISTED_PEERS {
+            discovered_peers.truncate(MAX_PERSISTED_PEERS);
         }
-        let initial_peer_count = initial_peers.len();
         match P2pNode::spawn_with_onion_key(
             p2p_bind,
             cfg.p2p_transport,
             p2p_seed,
             1,
             DandelionConfig::default(),
-            initial_peers,
+            configured_peers,
             onion_key,
         ) {
             Ok(p2p) => {
+                p2p.add_discovered_peers(discovered_peers);
+                let initial_peer_count = p2p.peer_count();
                 for (addr, pk) in &cfg.bridge_peers {
                     if let Err(err) = p2p.add_bridge_peer(*addr, *pk) {
                         eprintln!("failed registering bridge peer {addr}: {err}");

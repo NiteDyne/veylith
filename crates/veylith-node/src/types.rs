@@ -4,6 +4,7 @@ use crate::{
     DEFAULT_DEMO_EPOCH_ROUNDS, DEFAULT_TESTNET_EPOCH_ROUNDS, MAX_EPOCH_ROUNDS, MIN_EPOCH_ROUNDS,
 };
 use serde::{Deserialize, Serialize};
+use veylith_consensus::DagHeader;
 use veylith_crypto::{parse_stealth_address, MerkleProof, PaymentDisclosureProof, StealthAddress};
 use veylith_ledger::{LedgerSnapshot, ShieldedOutput};
 use veylith_net::BridgeTicket;
@@ -236,6 +237,8 @@ pub struct CheckpointSyncBundle {
     pub version: u32,
     pub summary: CheckpointStateSummary,
     pub snapshot: LedgerSnapshot,
+    #[serde(default)]
+    pub dag_headers: Vec<DagHeader>,
     pub bundle_digest: [u8; 32],
 }
 

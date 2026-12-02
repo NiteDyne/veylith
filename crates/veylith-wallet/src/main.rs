@@ -67,7 +67,7 @@ fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> bool {
 
 fn read_password_from_stdin() -> Result<Zeroizing<String>, String> {
     let stdin = io::stdin();
-    let mut line = String::new();
+    let mut line = Zeroizing::new(String::new());
     stdin
         .lock()
         .read_line(&mut line)
@@ -92,7 +92,14 @@ fn write_restricted_file(path: &str, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("failed creating proof file '{path}': {e}"))?;
     file.write_all(bytes)
         .and_then(|_| file.sync_all())
-        .map_err(|e| format!("failed writing proof to '{path}': {e}"))
+        .map_err(|e| format!("failed writing proof to '{path}': {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed setting proof file permissions '{path}': {e}"))?;
+    }
+    Ok(())
 }
 
 fn take_flag_value(args: &mut Vec<String>, flag: &str) -> Result<String, String> {
@@ -494,8 +501,7 @@ fn run_cli() -> Result<(), String> {
             let unspent_total: u64 = scanned
                 .iter()
                 .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
-                .map(|n| n.value_motes)
-                .sum();
+                .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
             println!(
                 "Wallet '{name}' unspent balance: {}",
                 format_vylt(unspent_total)

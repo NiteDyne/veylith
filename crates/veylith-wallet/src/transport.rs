@@ -202,7 +202,11 @@ fn default_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
 fn build_tls_client_config(
     custom_ca_pem: Option<&[u8]>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = base_root_store().clone();
+    let mut roots = if custom_ca_pem.is_some() {
+        rustls::RootCertStore::empty()
+    } else {
+        base_root_store().clone()
+    };
     if let Some(pem) = custom_ca_pem {
         let mut reader = Cursor::new(pem);
         let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
@@ -386,8 +390,7 @@ fn connect_via_socks5(proxy_addr: &str, target_host_port: &str) -> Result<TcpStr
     }
     let (target_host, target_port) = parse_target_host_port(target_host_port)?;
 
-    let mut stream = TcpStream::connect(proxy)
-        .map_err(|e| format!("failed connecting to SOCKS5 proxy {proxy}: {e}"))?;
+    let mut stream = connect_tcp_with_timeout(proxy, "SOCKS5 proxy")?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -475,7 +478,7 @@ fn check_http_status_error(status_code: u16, resp_body: &[u8]) -> Result<(), Str
     ))
 }
 
-struct ParsedHttpHead {
+pub(crate) struct ParsedHttpHead {
     split_pos: usize,
     sep_len: usize,
     status_code: u16,
@@ -483,7 +486,7 @@ struct ParsedHttpHead {
     is_chunked: bool,
 }
 
-fn try_parse_http_head(resp: &[u8]) -> Result<Option<ParsedHttpHead>, String> {
+pub(crate) fn try_parse_http_head(resp: &[u8]) -> Result<Option<ParsedHttpHead>, String> {
     let Some((split_pos, sep_len)) = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -528,6 +531,11 @@ fn try_parse_http_head(resp: &[u8]) -> Result<Option<ParsedHttpHead>, String> {
             }
         }
     }
+    if expected_len.is_some() && is_chunked {
+        return Err(String::from(
+            "node returned conflicting Content-Length and Transfer-Encoding: chunked headers",
+        ));
+    }
 
     Ok(Some(ParsedHttpHead {
         split_pos,
@@ -545,6 +553,48 @@ pub struct RpcClient {
     socks5_proxy: Option<String>,
     front_domain: Option<String>,
     tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connect_tcp_with_timeout(addr_spec: &str, label: &str) -> Result<TcpStream, String> {
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(addr_spec)
+        .map_err(|e| format!("failed resolving {label} {addr_spec}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "no socket addresses resolved for {label} {addr_spec}"
+        ));
+    }
+    let mut last_err = None;
+    for sa in addrs {
+        match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(format!(
+        "failed connecting to {label} {addr_spec}: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| String::from("connection failed"))
+    ))
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                || v6.to_ipv4().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 impl RpcClient {
@@ -662,26 +712,26 @@ impl RpcClient {
 
     /// Returns true if the dialed host is on local loopback (`127.0.0.1`, `::1`, `localhost`).
     pub fn is_loopback(&self) -> bool {
-        let host = if let Some(front) = &self.front_domain {
+        let addr_host = parse_rpc_endpoint(&self.addr)
+            .map(|ep| ep.host)
+            .unwrap_or_default();
+        if !host_is_loopback(&addr_host) {
+            return false;
+        }
+        if let Some(front) = &self.front_domain {
             let trimmed = front
                 .trim()
                 .strip_prefix("https://")
                 .or_else(|| front.trim().strip_prefix("http://"))
                 .unwrap_or(front.trim());
-            parse_target_host_port_with_default(trimmed, 443)
+            let front_host = parse_target_host_port_with_default(trimmed, 443)
                 .map(|(h, _, _)| h)
-                .unwrap_or_default()
-        } else {
-            parse_rpc_endpoint(&self.addr)
-                .map(|ep| ep.host)
-                .unwrap_or_default()
-        };
-        if host.eq_ignore_ascii_case("localhost") {
-            return true;
+                .unwrap_or_default();
+            if !host_is_loopback(&front_host) {
+                return false;
+            }
         }
-        host.parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+        true
     }
 
     fn resolve_dial_plan(&self) -> Result<(ParsedEndpoint, String, String), String> {
@@ -715,8 +765,7 @@ impl RpcClient {
         let tcp = if let Some(proxy) = &self.socks5_proxy {
             connect_via_socks5(proxy, dial_authority)?
         } else {
-            TcpStream::connect(dial_authority)
-                .map_err(|e| format!("failed connecting to node {dial_authority}: {e}"))?
+            connect_tcp_with_timeout(dial_authority, "node")?
         };
         let stream = if scheme.is_tls() {
             let tls_cfg = match &self.tls_config {

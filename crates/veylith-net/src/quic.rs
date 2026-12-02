@@ -15,7 +15,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use veylith_crypto::hash32;
 use zeroize::Zeroizing;
 
-use crate::discovery::{canonical_ip, is_loopback_ip};
+use crate::discovery::{canonical_ip, canonical_sock_addr, conn_rate_limit_ip, is_loopback_ip};
 use crate::{
     decode_wire_message, dispatch_inbound_wire_message, encode_wire_message, penalize_peer,
     NetError, NodeInner, OutboundSender, P2pConnGuard, WireMessage, MAX_KNOWN_PEERS, MAX_P2P_CONNS,
@@ -248,12 +248,13 @@ impl TofuCache {
 
     #[cfg(test)]
     pub(crate) fn contains_key(&self, addr: &SocketAddr) -> bool {
-        self.entries.contains_key(addr)
+        self.entries.contains_key(&canonical_sock_addr(*addr))
     }
 
     pub(crate) fn remove(&mut self, addr: &SocketAddr) {
-        if self.entries.remove(addr).is_some() {
-            if let Some(pos) = self.order.iter().position(|a| a == addr) {
+        let norm = canonical_sock_addr(*addr);
+        if self.entries.remove(&norm).is_some() {
+            if let Some(pos) = self.order.iter().position(|a| *a == norm) {
                 self.order.remove(pos);
             }
         }
@@ -264,6 +265,7 @@ impl TofuCache {
         addr: SocketAddr,
         actual_id: [u8; 32],
     ) -> Result<[u8; 32], NetError> {
+        let addr = canonical_sock_addr(addr);
         if let Some(prev) = self.entries.get(&addr).copied() {
             if actual_id != prev {
                 return Err(NetError::InvalidHandshake);
@@ -297,18 +299,23 @@ pub(crate) fn check_peer_identity_against_pins(
     tofu: &Mutex<TofuCache>,
     enforce_tofu: bool,
 ) -> Result<[u8; 32], NetError> {
+    let peer_addr = canonical_sock_addr(peer_addr);
     {
         let Ok(map) = pinned.lock() else {
             return Err(NetError::InvalidHandshake);
         };
-        if let Some(expected) = map.get(&peer_addr).copied() {
+        let exact_pin = map.get(&peer_addr).copied().or_else(|| {
+            map.iter()
+                .find_map(|(k, v)| (canonical_sock_addr(*k) == peer_addr).then_some(*v))
+        });
+        if let Some(expected) = exact_pin {
             if actual_id != expected {
                 return Err(NetError::InvalidHandshake);
             }
             return Ok(actual_id);
         }
-        // Inbound connections originate from ephemeral ports; enforce non-loopback IP pins across ports.
-        if !enforce_tofu && !is_loopback_ip(&peer_addr.ip()) {
+        // Enforce non-loopback IP pins across ports on both inbound and outbound connections.
+        if !is_loopback_ip(&peer_addr.ip()) {
             let target_ip = canonical_ip(peer_addr.ip());
             let mut has_ip_pin = false;
             let mut matched_ip_pin = false;
@@ -388,18 +395,22 @@ async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<
             max: MAX_P2P_FRAME_BYTES,
         })?
         .to_be_bytes();
-    let mut send = conn
-        .open_uni()
-        .await
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    send.write_all(&len_be)
-        .await
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    send.write_all(payload)
-        .await
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    send.finish().map_err(|e| NetError::Io(e.to_string()))?;
-    Ok(())
+    tokio::time::timeout(MAX_P2P_FRAME_DURATION, async {
+        let mut send = conn
+            .open_uni()
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        send.write_all(&len_be)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        send.write_all(payload)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        send.finish().map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| NetError::Timeout)?
 }
 
 /// Asynchronous `quinn` QUIC transport exposed synchronously to `P2pNode`.
@@ -420,21 +431,23 @@ impl QuicTransport {
     }
 
     pub(crate) fn is_pinned_peer(&self, addr: &SocketAddr) -> bool {
+        let norm = canonical_sock_addr(*addr);
         self.pinned_peers
             .lock()
-            .map(|pinned| pinned.contains_key(addr))
+            .map(|pinned| pinned.contains_key(&norm))
             .unwrap_or(false)
     }
 
     pub(crate) fn pin_peer(&self, addr: SocketAddr, peer_id: [u8; 32]) {
+        let norm = canonical_sock_addr(addr);
         if let Ok(mut pinned) = self.pinned_peers.lock() {
-            pinned.insert(addr, peer_id);
+            pinned.insert(norm, peer_id);
         }
         if let Ok(mut tofu) = self.tofu_peers.lock() {
-            tofu.remove(&addr);
+            tofu.remove(&norm);
         }
         if let Ok(mut conns) = self.conns.lock() {
-            if let Some(prev) = conns.remove(&addr) {
+            if let Some(prev) = conns.remove(&norm) {
                 prev.close(4u32.into(), b"peer_re_pinned");
             }
         }
@@ -536,7 +549,7 @@ impl QuicTransport {
                             break;
                         };
                         let peer_addr = incoming.remote_address();
-                        let peer_ip = canonical_ip(peer_addr.ip());
+                        let peer_ip = conn_rate_limit_ip(peer_addr.ip());
                         if accept_inner
                             .lock()
                             .map(|g| g.peer_table.is_banned(&peer_addr))
@@ -687,10 +700,11 @@ impl QuicTransport {
     }
 
     async fn send_wire_async(&self, target: SocketAddr, payload: &[u8]) -> Result<(), NetError> {
+        let cache_key = canonical_sock_addr(target);
         let cached = self.conns.lock().ok().and_then(|mut map| {
-            let conn = map.get(&target).cloned()?;
+            let conn = map.get(&cache_key).cloned()?;
             if conn.close_reason().is_some() {
-                map.remove(&target);
+                map.remove(&cache_key);
                 None
             } else {
                 Some(conn)
@@ -698,21 +712,34 @@ impl QuicTransport {
         });
 
         if let Some(conn) = cached {
-            if let Err(err) =
-                verify_peer_conn_identity(&conn, target, &self.pinned_peers, &self.tofu_peers, true)
-            {
+            if let Err(err) = verify_peer_conn_identity(
+                &conn,
+                cache_key,
+                &self.pinned_peers,
+                &self.tofu_peers,
+                true,
+            ) {
                 conn.close(4u32.into(), b"peer_id_mismatch");
                 if let Ok(mut map) = self.conns.lock() {
-                    map.remove(&target);
+                    map.remove(&cache_key);
                 }
-                penalize_peer(&self.inner, target, PENALTY_INVALID_PAYLOAD);
+                penalize_peer(&self.inner, cache_key, PENALTY_INVALID_PAYLOAD);
                 return Err(err);
             }
-            if write_quic_payload(&conn, payload).await.is_ok() {
-                return Ok(());
-            }
-            if let Ok(mut map) = self.conns.lock() {
-                map.remove(&target);
+            match write_quic_payload(&conn, payload).await {
+                Ok(()) => return Ok(()),
+                Err(NetError::Timeout) => {
+                    conn.close(0u32.into(), b"write_timeout");
+                    if let Ok(mut map) = self.conns.lock() {
+                        map.remove(&cache_key);
+                    }
+                    return Err(NetError::Timeout);
+                }
+                Err(_) => {
+                    if let Ok(mut map) = self.conns.lock() {
+                        map.remove(&cache_key);
+                    }
+                }
             }
         }
 
@@ -726,20 +753,20 @@ impl QuicTransport {
             .map_err(|e| NetError::Io(e.to_string()))?;
 
         if let Err(err) =
-            verify_peer_conn_identity(&conn, target, &self.pinned_peers, &self.tofu_peers, true)
+            verify_peer_conn_identity(&conn, cache_key, &self.pinned_peers, &self.tofu_peers, true)
         {
             conn.close(4u32.into(), b"peer_id_mismatch");
-            penalize_peer(&self.inner, target, PENALTY_INVALID_PAYLOAD);
+            penalize_peer(&self.inner, cache_key, PENALTY_INVALID_PAYLOAD);
             return Err(err);
         }
 
         if let Ok(mut map) = self.conns.lock() {
-            if !map.contains_key(&target) && map.len() >= MAX_KNOWN_PEERS {
+            if !map.contains_key(&cache_key) && map.len() >= MAX_KNOWN_PEERS {
                 if let Some(evict) = map.keys().next().copied() {
                     map.remove(&evict);
                 }
             }
-            map.insert(target, conn.clone());
+            map.insert(cache_key, conn.clone());
         }
         write_quic_payload(&conn, payload).await
     }

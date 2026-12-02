@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,6 +35,28 @@ pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
             Some(v4) => IpAddr::V4(v4),
             None => IpAddr::V6(v6),
         },
+    }
+}
+
+/// Normalizes IPv4-mapped IPv6 socket addresses to native IPv4 while preserving the port.
+pub(crate) fn canonical_sock_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonical_ip(addr.ip()), addr.port())
+}
+
+/// Groups non-loopback IPv6 addresses by `/64` prefix for per-IP connection rate limiting.
+pub(crate) fn conn_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                IpAddr::V6(v6)
+            } else {
+                let segs = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(
+                    segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+                ))
+            }
+        }
     }
 }
 
@@ -72,6 +94,11 @@ pub(crate) fn is_private_or_internal_ip(ip: &IpAddr) -> bool {
                 || is_reserved
         }
         IpAddr::V6(v6) => {
+            if !v6.is_loopback() && !v6.is_unspecified() {
+                if let Some(v4) = v6.to_ipv4() {
+                    return is_private_or_internal_ip(&IpAddr::V4(v4));
+                }
+            }
             let seg0 = v6.segments()[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
@@ -135,9 +162,9 @@ fn temp_peer_book_path(path: &Path) -> Result<PathBuf, NetError> {
     Ok(tmp_path)
 }
 
-/// Atomically persists up to `MAX_PERSISTED_PEERS` unique valid peer socket addresses to `path`.
+/// Atomically persists up to `MAX_PERSISTED_PEERS` unique valid public peer socket addresses to `path`.
 pub fn save_peer_book(path: &Path, peers: &[SocketAddr]) -> Result<(), NetError> {
-    let filtered = filter_peer_addrs(peers, None, true, MAX_PERSISTED_PEERS);
+    let filtered = filter_peer_addrs(peers, None, false, MAX_PERSISTED_PEERS);
     write_peer_book_file(path, &filtered)
 }
 
@@ -210,10 +237,10 @@ fn write_peer_book_file(path: &Path, peers: &[SocketAddr]) -> Result<(), NetErro
 
 /// Loads up to `MAX_PERSISTED_PEERS` unique valid peer addresses from `path`, enforcing bounded read size.
 pub fn load_peer_book(path: &Path) -> Result<Vec<SocketAddr>, NetError> {
-    load_peer_book_filtered(path, None, true)
+    load_peer_book_filtered(path, None, false)
 }
 
-/// Loads up to `MAX_PERSISTED_PEERS` peer addresses from `path`, filtering banned and optional loopback peers.
+/// Loads up to `MAX_PERSISTED_PEERS` peer addresses from `path`, filtering invalid, banned, private/internal, and optional loopback peers.
 pub fn load_peer_book_filtered(
     path: &Path,
     peer_table: Option<&PeerTable>,
@@ -256,15 +283,21 @@ pub fn load_peer_book_filtered(
             book.version
         )));
     }
+    let normalized: Vec<SocketAddr> = book
+        .peers
+        .into_iter()
+        .map(canonical_sock_addr)
+        .filter(|addr| !is_private_or_internal_ip(&addr.ip()))
+        .collect();
     Ok(filter_peer_addrs(
-        &book.peers,
+        &normalized,
         peer_table,
         allow_loopback,
         MAX_PERSISTED_PEERS,
     ))
 }
 
-/// Resolves `host:port` DNS or numeric seeds into bounded, unique, non-unspecified socket addresses.
+/// Resolves `host:port` DNS or numeric seeds into bounded, unique, public-routable socket addresses.
 pub fn resolve_dns_seeds(seeds: &[String], max_peers: usize) -> Vec<SocketAddr> {
     if max_peers == 0 || seeds.is_empty() {
         return Vec::new();
@@ -282,8 +315,12 @@ pub fn resolve_dns_seeds(seeds: &[String], max_peers: usize) -> Vec<SocketAddr> 
         let Ok(resolved) = trimmed.to_socket_addrs() else {
             continue;
         };
-        for addr in resolved {
-            if !is_valid_peer_addr(&addr) {
+        for raw_addr in resolved {
+            let addr = canonical_sock_addr(raw_addr);
+            if !is_valid_peer_addr(&addr)
+                || is_private_or_internal_ip(&addr.ip())
+                || is_loopback_ip(&addr.ip())
+            {
                 continue;
             }
             if seen.insert(addr) {

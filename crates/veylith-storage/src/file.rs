@@ -16,7 +16,7 @@ const SIGNED_ROUNDS_FILE_NAME: &str = "signed_rounds.json";
 const CONSENSUS_STATE_FILE_NAME: &str = "consensus_state.bin";
 const ENVELOPE_VERSION: u32 = 1;
 const WAL_VERSION: u8 = 1;
-const MAX_WAL_BATCH_TXS: usize = 1024;
+const MAX_WAL_BATCH_TXS: usize = 16_384;
 const MAX_LEDGER_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -41,6 +41,8 @@ struct PersistedEnvelope {
     accumulator_root_hex: String,
     poseidon2_root_hex: String,
     snapshot_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleared_wal_blake3_hex: Option<String>,
 }
 
 /// Crash-safe JSON checkpoint + BLAKE3-authenticated binary WAL persistence store.
@@ -84,6 +86,10 @@ impl FileLedgerStore {
 
     fn signed_rounds_file_path(&self) -> PathBuf {
         self.dir.join(SIGNED_ROUNDS_FILE_NAME)
+    }
+
+    pub(crate) fn signed_rounds_backup_file_path(&self) -> PathBuf {
+        self.dir.join("signed_rounds.json.bak")
     }
 
     fn consensus_state_file_path(&self) -> PathBuf {
@@ -136,18 +142,17 @@ impl FileLedgerStore {
         Ok(())
     }
 
-    fn load_signed_round_records(&self) -> Result<Vec<SignedRoundRecord>, StorageError> {
-        let path = self.signed_rounds_file_path();
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let meta = fs::metadata(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+    fn load_signed_round_records_from(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<SignedRoundRecord>, StorageError> {
+        let meta = fs::metadata(path).map_err(|e| StorageError::Io(e.to_string()))?;
         if meta.len() > MAX_LEDGER_FILE_BYTES {
             return Err(StorageError::InvalidSnapshot(format!(
                 "signed rounds file exceeds {MAX_LEDGER_FILE_BYTES} bytes"
             )));
         }
-        let raw = fs::read_to_string(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let raw = fs::read_to_string(path).map_err(|e| StorageError::Io(e.to_string()))?;
         let env: SignedRoundsEnvelope =
             serde_json::from_str(&raw).map_err(|e| StorageError::Serialization(e.to_string()))?;
         if env.version != ENVELOPE_VERSION {
@@ -163,6 +168,20 @@ impl FileLedgerStore {
             return Err(StorageError::ChecksumMismatch);
         }
         Ok(env.entries)
+    }
+
+    fn load_signed_round_records(&self) -> Result<Vec<SignedRoundRecord>, StorageError> {
+        let final_path = self.signed_rounds_file_path();
+        if final_path.exists() {
+            return self.load_signed_round_records_from(&final_path);
+        }
+        let bak_path = self.signed_rounds_backup_file_path();
+        if bak_path.exists() {
+            let recovered = self.load_signed_round_records_from(&bak_path)?;
+            fs::rename(&bak_path, &final_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            return Ok(recovered);
+        }
+        Ok(Vec::new())
     }
 
     /// Returns the root directory of this store.
@@ -243,21 +262,24 @@ impl FileLedgerStore {
         let raw = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
         let mut pos = 0usize;
         let mut replayed = 0usize;
+        let mut truncated_at: Option<usize> = None;
         while pos < raw.len() {
+            let record_start = pos;
             if pos + 4 > raw.len() {
-                return Err(StorageError::InvalidSnapshot(String::from(
-                    "truncated WAL record header",
-                )));
+                truncated_at = Some(record_start);
+                break;
             }
             let body_len =
                 u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
             pos += 4;
-            if body_len < 1 + 32 + 32 + 32 + 4
-                || pos.checked_add(body_len).is_none_or(|end| end > raw.len())
-            {
+            if body_len < 1 + 32 + 32 + 32 + 4 {
                 return Err(StorageError::InvalidSnapshot(String::from(
-                    "truncated WAL record body",
+                    "invalid WAL record length",
                 )));
+            }
+            if pos.checked_add(body_len).is_none_or(|end| end > raw.len()) {
+                truncated_at = Some(record_start);
+                break;
             }
             let body = &raw[pos..pos + body_len];
             pos += body_len;
@@ -280,7 +302,7 @@ impl FileLedgerStore {
                 b"veylith.storage.wal.v1",
                 &[&[body[0]], &acc_root, &p2_root, payload],
             );
-            if expected_mac != mac {
+            if !ct_eq_32(&expected_mac, &mac) {
                 return Err(StorageError::ChecksumMismatch);
             }
 
@@ -291,6 +313,7 @@ impl FileLedgerStore {
                     StorageError::InvalidSnapshot(format!("WAL tx replay failed: {e}"))
                 })?;
             }
+            ledger.fee_market.update_after_block(txs.len());
             if ledger.accumulator.root() != acc_root
                 || ledger.poseidon2_accumulator.root() != p2_root
             {
@@ -300,10 +323,23 @@ impl FileLedgerStore {
             }
             replayed = replayed.saturating_add(txs.len());
         }
+        if let Some(valid_len) = truncated_at {
+            let wal_file = OpenOptions::new()
+                .write(true)
+                .open(&wal_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            wal_file
+                .set_len(valid_len as u64)
+                .and_then(|_| wal_file.sync_all())
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+        }
         Ok(replayed)
     }
 
-    fn load_and_verify_path(&self, path: &Path) -> Result<LedgerState, StorageError> {
+    fn load_and_verify_path(
+        &self,
+        path: &Path,
+    ) -> Result<(LedgerState, Option<String>), StorageError> {
         let meta = fs::metadata(path).map_err(|e| StorageError::Io(e.to_string()))?;
         if meta.len() > MAX_LEDGER_FILE_BYTES {
             return Err(StorageError::InvalidSnapshot(format!(
@@ -320,10 +356,16 @@ impl FileLedgerStore {
             )));
         }
 
-        let expected = hash32(
-            b"veylith.storage.envelope.v1",
-            &[envelope.snapshot_json.as_bytes()],
-        );
+        let expected = match &envelope.cleared_wal_blake3_hex {
+            Some(wal_hex) => hash32(
+                b"veylith.storage.envelope.v1",
+                &[envelope.snapshot_json.as_bytes(), wal_hex.as_bytes()],
+            ),
+            None => hash32(
+                b"veylith.storage.envelope.v1",
+                &[envelope.snapshot_json.as_bytes()],
+            ),
+        };
         if encode_hex(&expected) != envelope.blake3_hex {
             return Err(StorageError::ChecksumMismatch);
         }
@@ -341,7 +383,7 @@ impl FileLedgerStore {
             )));
         }
 
-        Ok(ledger)
+        Ok((ledger, envelope.cleared_wal_blake3_hex))
     }
 }
 
@@ -349,10 +391,25 @@ impl LedgerStore for FileLedgerStore {
     fn save_ledger(&self, ledger: &LedgerState) -> Result<(), StorageError> {
         fs::create_dir_all(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
 
+        let wal_path = self.wal_file_path();
+        let cleared_wal_blake3_hex = if wal_path.exists() {
+            let wal_bytes = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            let wal_digest = hash32(b"veylith.storage.wal.cleared.v1", &[&wal_bytes]);
+            Some(encode_hex(&wal_digest))
+        } else {
+            None
+        };
+
         let snapshot = ledger.to_snapshot();
         let snapshot_json = serde_json::to_string(&snapshot)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
-        let digest = hash32(b"veylith.storage.envelope.v1", &[snapshot_json.as_bytes()]);
+        let digest = match &cleared_wal_blake3_hex {
+            Some(wal_hex) => hash32(
+                b"veylith.storage.envelope.v1",
+                &[snapshot_json.as_bytes(), wal_hex.as_bytes()],
+            ),
+            None => hash32(b"veylith.storage.envelope.v1", &[snapshot_json.as_bytes()]),
+        };
 
         let envelope = PersistedEnvelope {
             version: ENVELOPE_VERSION,
@@ -360,6 +417,7 @@ impl LedgerStore for FileLedgerStore {
             accumulator_root_hex: encode_hex(&ledger.accumulator.root()),
             poseidon2_root_hex: encode_hex(&ledger.poseidon2_accumulator.root()),
             snapshot_json,
+            cleared_wal_blake3_hex,
         };
         let encoded = serde_json::to_vec(&envelope)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -370,7 +428,6 @@ impl LedgerStore for FileLedgerStore {
             "ledger_state.json.bak",
             &encoded,
         )?;
-        let wal_path = self.wal_file_path();
         if wal_path.exists() {
             let _ = fs::remove_file(&wal_path);
         }
@@ -385,7 +442,7 @@ impl LedgerStore for FileLedgerStore {
 
     fn load_ledger(&self) -> Result<Option<LedgerState>, StorageError> {
         let final_path = self.state_file_path();
-        let mut ledger = if final_path.exists() {
+        let (mut ledger, cleared_wal_blake3_hex) = if final_path.exists() {
             self.load_and_verify_path(&final_path)?
         } else {
             let bak_path = self.backup_file_path();
@@ -403,6 +460,19 @@ impl LedgerStore for FileLedgerStore {
                 return Ok(None);
             }
         };
+        let wal_path = self.wal_file_path();
+        if let Some(expected_wal_hex) = cleared_wal_blake3_hex {
+            if wal_path.exists() {
+                let wal_bytes = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+                let actual_wal_hex =
+                    encode_hex(&hash32(b"veylith.storage.wal.cleared.v1", &[&wal_bytes]));
+                if actual_wal_hex == expected_wal_hex {
+                    let _ = fs::remove_file(&wal_path);
+                    self.wal_txs_since_checkpoint.store(0, Ordering::Release);
+                    return Ok(Some(ledger));
+                }
+            }
+        }
         let replayed = self.replay_wal(&mut ledger)?;
         self.wal_txs_since_checkpoint
             .store(replayed, Ordering::Release);

@@ -1385,3 +1385,130 @@ fn redb_and_file_stores_roundtrip_and_authenticate_bonds_ecosystem_and_pool_free
     let _ = fs::remove_dir_all(&dir_redb);
     let _ = fs::remove_dir_all(&dir_file);
 }
+
+#[test]
+fn file_store_recovers_signed_rounds_from_backup_after_mid_rename_crash() {
+    let dir = temp_store_dir("signed-rounds-bak-recovery");
+    let _ = fs::remove_dir_all(&dir);
+    let store = FileLedgerStore::new(&dir);
+    let author = [0x22u8; 32];
+    let digest_a = [0xAAu8; 32];
+    let digest_b = [0xBBu8; 32];
+
+    store.record_signed_round(1, 3, author, digest_a).unwrap();
+    let final_path = dir.join("signed_rounds.json");
+    let bak_path = store.signed_rounds_backup_file_path();
+    fs::rename(&final_path, &bak_path).expect("simulate mid-rename crash");
+    assert!(!final_path.exists());
+    assert!(bak_path.exists());
+
+    let loaded = store.load_signed_rounds(1).expect("recover from .bak");
+    assert_eq!(loaded, vec![(3, author, digest_a)]);
+    assert!(final_path.exists());
+    assert_eq!(
+        store.record_signed_round(1, 3, author, digest_b),
+        Err(StorageError::EquivocationBlocked { epoch: 1, round: 3 })
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_wal_updates_fee_market_tolerates_torn_tail_and_avoids_double_replay_while_redb_authenticates_anti_equivocation(
+) {
+    use veylith_crypto::TransparentKeypair;
+    use veylith_ledger::{
+        compute_transparent_tx_binding, TransparentOutput, TRANSPARENT_TX_SIG_DOMAIN,
+    };
+
+    let dir_file = temp_store_dir("wal_torn_and_fee_market");
+    let dir_redb = temp_store_dir("redb_anti_eq_mac");
+    let _ = fs::remove_dir_all(&dir_file);
+    let _ = fs::remove_dir_all(&dir_redb);
+
+    let file_store = FileLedgerStore::with_checkpoint_interval(&dir_file, 100);
+    let mut rng = DeterministicRng::from_seed(9_100);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [7u8; 32]).unwrap();
+    let alice = TransparentKeypair::generate(&mut rng);
+    let bob = TransparentKeypair::generate(&mut rng);
+    ledger
+        .assign_ops_gas_float_to_account(alice.public_key())
+        .unwrap();
+    file_store.save_ledger(&ledger).unwrap();
+
+    let fee = ledger.fee_market.base_fee_motes;
+    let outs = vec![TransparentOutput {
+        to_pubkey: bob.public_key(),
+        amount_motes: 1_000 * MOTES_PER_VYLT,
+        memo_tag: None,
+    }];
+    let bind = compute_transparent_tx_binding(&alice.public_key(), 0, &outs, fee);
+    let (sr, ss) = alice.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &bind);
+    let tx = VeyTx::Transparent {
+        from_pubkey: alice.public_key(),
+        nonce: 0,
+        outputs: outs,
+        fee_motes: fee,
+        sig_r: sr,
+        sig_s: ss,
+    };
+    ledger.apply_tx(&tx).unwrap();
+    ledger.fee_market.update_after_block(1);
+    file_store.persist_batch(&ledger, &[tx]).unwrap();
+
+    // Simulate a torn trailing WAL record appended after a valid batch.
+    let mut wal_bytes = fs::read(file_store.wal_file_path()).unwrap();
+    let valid_len = wal_bytes.len();
+    wal_bytes.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0xAB, 0xCD]);
+    fs::write(file_store.wal_file_path(), &wal_bytes).unwrap();
+
+    let reloaded = file_store.load_ledger().unwrap().unwrap();
+    assert_eq!(reloaded.fee_market, ledger.fee_market);
+    assert_eq!(reloaded.transparent_accounts, ledger.transparent_accounts);
+    assert_eq!(
+        fs::read(file_store.wal_file_path()).unwrap().len(),
+        valid_len
+    );
+
+    // Simulate crash inside save_ledger after writing ledger_state.json but before unlinking ledger.wal.
+    let stale_wal = fs::read(file_store.wal_file_path()).unwrap();
+    file_store.save_ledger(&ledger).unwrap();
+    fs::write(file_store.wal_file_path(), &stale_wal).unwrap();
+    let post_crash = file_store.load_ledger().unwrap().unwrap();
+    assert_eq!(post_crash.transparent_accounts, ledger.transparent_accounts);
+    assert!(!file_store.wal_file_path().exists());
+
+    // RedbLedgerStore detects tampering of REDB_ANTI_EQUIVOCATION via its MAC.
+    let redb_store = RedbLedgerStore::open(&dir_redb).unwrap();
+    let author = [0x44u8; 32];
+    let digest = [0x55u8; 32];
+    redb_store
+        .record_signed_round(1, 0, author, digest)
+        .unwrap();
+    assert_eq!(
+        redb_store.load_signed_rounds(1).unwrap(),
+        vec![(0, author, digest)]
+    );
+    {
+        let mut fake_key = [0u8; 48];
+        fake_key[..8].copy_from_slice(&1u64.to_be_bytes());
+        fake_key[8..16].copy_from_slice(&9u64.to_be_bytes());
+        fake_key[16..48].copy_from_slice(&[0x99u8; 32]);
+        let wtxn = redb_store.db.begin_write().unwrap();
+        {
+            let mut tbl = wtxn
+                .open_table(crate::redb::REDB_ANTI_EQUIVOCATION)
+                .unwrap();
+            tbl.insert(fake_key.as_slice(), [0x11u8; 32].as_slice())
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        redb_store.load_signed_rounds(1),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    let _ = fs::remove_dir_all(&dir_file);
+    let _ = fs::remove_dir_all(&dir_redb);
+}

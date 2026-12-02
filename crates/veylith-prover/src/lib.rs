@@ -52,6 +52,8 @@ pub const FRI_NUM_QUERIES: usize = 56;
 pub const FRI_QUERY_POW_BITS: usize = 16;
 /// Conjectured FRI soundness: `log_blowup * num_queries + query_pow_bits = 2 * 56 + 16 = 128` bits.
 pub const CONJECTURED_SOUNDNESS_BITS: usize = FRI_LOG_BLOWUP * FRI_NUM_QUERIES + FRI_QUERY_POW_BITS;
+/// Maximum accepted serialized STARK proof JSON byte length (`4 MiB`).
+pub const MAX_PROOF_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 const COL_IS_ACTIVE: usize = 0;
 const COL_IN_MOTES: usize = 1;
@@ -737,6 +739,13 @@ pub fn verify_batch_raw(
     public_inputs: &BatchPublicInputs,
 ) -> Result<(), ProverError> {
     let pis_vec = public_inputs_to_field_vec(public_inputs)?;
+    let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize;
+    if proof.degree_bits != expected_degree_bits {
+        return Err(ProverError::VerificationFailed(format!(
+            "proof degree_bits ({}) != expected ({expected_degree_bits})",
+            proof.degree_bits
+        )));
+    }
     let config = default_stark_config();
     verify(&config, &VeyBatchAir, proof, &pis_vec)
         .map_err(|err| ProverError::VerificationFailed(format!("{err:?}")))
@@ -767,6 +776,12 @@ pub fn prove_batch(
 
 /// Verify a portable `VeyBatchProof` (bounds, canonical Goldilocks checks, deserialization, and FRI-STARK check).
 pub fn verify_batch(batch_proof: &VeyBatchProof) -> Result<(), ProverError> {
+    if batch_proof.proof_json.len() > MAX_PROOF_JSON_BYTES {
+        return Err(ProverError::SerializationFailed(format!(
+            "proof_json ({} bytes) exceeds MAX_PROOF_JSON_BYTES ({MAX_PROOF_JSON_BYTES})",
+            batch_proof.proof_json.len()
+        )));
+    }
     let raw_proof: RawStarkProof = serde_json::from_slice(&batch_proof.proof_json)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
     verify_batch_raw(&raw_proof, &batch_proof.public_inputs)
@@ -865,6 +880,15 @@ mod tests {
         }
         assert!(flipped);
         assert!(verify_batch(&proof).is_err());
+
+        let oversized = VeyBatchProof {
+            public_inputs: proof.public_inputs,
+            proof_json: vec![b' '; MAX_PROOF_JSON_BYTES + 1],
+        };
+        assert!(matches!(
+            verify_batch(&oversized),
+            Err(ProverError::SerializationFailed(_))
+        ));
     }
 
     #[test]
@@ -904,6 +928,13 @@ mod tests {
             verify_batch_raw(&raw, &wrapped_pis),
             Err(ProverError::InvalidPublicInputs(_))
         ));
+
+        raw.degree_bits += 1;
+        assert!(matches!(
+            verify_batch_raw(&raw, &pis),
+            Err(ProverError::VerificationFailed(_))
+        ));
+        raw.degree_bits -= 1;
 
         raw.opened_values.trace_local[COL_IN_MOTES] += Challenge::ONE;
         assert!(verify_batch_raw(&raw, &pis).is_err());

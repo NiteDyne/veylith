@@ -464,6 +464,18 @@ impl PoolFreezeState {
         commitment: [u8; 32],
         amount_motes: u64,
     ) -> Result<(), LedgerError> {
+        if self.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
+        if commitment == [0u8; 32] {
+            return Err(LedgerError::InvalidRecoveryCommitment);
+        }
+        if amount_motes == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        if self.spent_recovery_commitments.contains(&commitment) {
+            return Err(LedgerError::RecoveryCommitmentAlreadyClaimed);
+        }
         let next_total = self
             .total_committed_recovery_motes
             .checked_add(amount_motes)

@@ -43,6 +43,8 @@ struct RpcLogEntry {
     address: String,
     topics: Vec<String>,
     data: String,
+    #[serde(default)]
+    removed: bool,
 }
 
 #[derive(Deserialize)]
@@ -185,14 +187,24 @@ fn read_http_response(stream: &mut dyn Read) -> Result<(u16, Vec<u8>), String> {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_ascii_lowercase();
             if key == "content-length" {
-                content_len = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| String::from("invalid Content-Length"))?,
-                );
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| String::from("invalid Content-Length"))?;
+                if let Some(prev) = content_len {
+                    if prev != parsed {
+                        return Err(String::from("conflicting Content-Length headers"));
+                    }
+                }
+                content_len = Some(parsed);
             } else if key == "transfer-encoding" && val.contains("chunked") {
                 is_chunked = true;
             }
         }
+    }
+    if is_chunked && content_len.is_some() {
+        return Err(String::from(
+            "conflicting Content-Length and Transfer-Encoding headers",
+        ));
     }
 
     let mut body_raw = raw[header_end..].to_vec();
@@ -251,14 +263,25 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         if chunk_len == 0 {
             return Ok(out);
         }
-        if pos + chunk_len + 2 > raw.len() {
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .and_then(|n| n.checked_add(2))
+            .ok_or_else(|| String::from("HTTP chunk size overflow"))?;
+        if chunk_end > raw.len() {
             return Err(String::from("truncated HTTP chunk"));
         }
-        if out.len() + chunk_len > MAX_HTTP_RESPONSE_BYTES {
+        if &raw[pos + chunk_len..chunk_end] != b"\r\n" {
+            return Err(String::from("missing CRLF after HTTP chunk"));
+        }
+        let next_total = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| String::from("decoded chunked body overflow"))?;
+        if next_total > MAX_HTTP_RESPONSE_BYTES {
             return Err(String::from("decoded chunked body exceeded 32 MiB"));
         }
         out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        pos = chunk_end;
     }
 }
 
@@ -279,12 +302,23 @@ fn post_json_rpc(url: &ParsedUrl, payload: &[u8]) -> Result<Vec<u8>, String> {
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for {}: {e}", url.host))?
         .collect();
-    let first_addr = addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no resolved address for {}:{}", url.host, url.port))?;
-    let mut tcp = TcpStream::connect_timeout(&first_addr, RPC_TIMEOUT)
-        .map_err(|e| format!("TCP connect to {first_addr} failed: {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!("no resolved address for {}:{}", url.host, url.port));
+    }
+    let mut tcp_opt = None;
+    let mut last_conn_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, RPC_TIMEOUT) {
+            Ok(stream) => {
+                tcp_opt = Some(stream);
+                break;
+            }
+            Err(e) => {
+                last_conn_err = format!("TCP connect to {addr} failed: {e}");
+            }
+        }
+    }
+    let mut tcp = tcp_opt.ok_or(last_conn_err)?;
     let _ = tcp.set_read_timeout(Some(RPC_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(RPC_TIMEOUT));
 
@@ -339,6 +373,9 @@ fn decode_topic_address(topic: &str) -> Result<String, String> {
         ));
     }
     let bytes = decode_hex(hex_part).ok_or_else(|| format!("invalid hex in topic '{topic}'"))?;
+    if bytes[..12].iter().any(|&b| b != 0) {
+        return Err(format!("non-zero address padding in topic '{topic}'"));
+    }
     let mut addr = [0u8; 20];
     addr.copy_from_slice(&bytes[12..32]);
     Ok(format!("0x{}", encode_hex(&addr)))
@@ -350,14 +387,13 @@ fn decode_data_u128(data: &str) -> Result<u128, String> {
         .strip_prefix("0x")
         .or_else(|| data.trim().strip_prefix("0X"))
         .ok_or_else(|| String::from("log data missing 0x prefix"))?;
-    if hex_part.len() < 64 {
+    if !hex_part.is_ascii() || hex_part.len() != 64 {
         return Err(format!(
-            "expected >= 32-byte uint256 data word, got {} hex chars",
+            "expected 32-byte ASCII uint256 data word, got {} bytes",
             hex_part.len()
         ));
     }
-    let bytes =
-        decode_hex(&hex_part[..64]).ok_or_else(|| String::from("invalid hex in log data"))?;
+    let bytes = decode_hex(hex_part).ok_or_else(|| String::from("invalid hex in log data"))?;
     if bytes[..16].iter().any(|&b| b != 0) {
         return Err(String::from("uint256 log amount exceeds 128-bit range"));
     }
@@ -410,9 +446,14 @@ pub fn fetch_archive_dataset(
         ),
         None => None,
     };
-    let presale_topic0 = match &cfg.presale_topic0 {
-        Some(t) => Some(parse_topic0(t)?),
-        None => None,
+    let presale_topic0 = match (&presale_addr, &cfg.presale_topic0) {
+        (Some(_), None) => {
+            return Err(String::from(
+                "presale_contract requires explicit presale_topic0",
+            ));
+        }
+        (_, Some(t)) => Some(parse_topic0(t)?),
+        (None, None) => None,
     };
 
     let mut addresses = vec![token_addr.clone()];
@@ -478,6 +519,11 @@ pub fn fetch_archive_dataset(
                     }
                 },
                 Err(e) => {
+                    if e.contains("32 MiB") && cur_chunk > 1 {
+                        should_halve_chunk = true;
+                        last_err = e;
+                        break;
+                    }
                     last_err = e;
                 }
             }
@@ -492,8 +538,16 @@ pub fn fetch_archive_dataset(
         })?;
 
         for log in logs {
+            if log.removed {
+                continue;
+            }
             let block_number = parse_hex_u64(&log.block_number)
                 .ok_or_else(|| format!("invalid log blockNumber '{}'", log.block_number))?;
+            if block_number < cursor || block_number > to_block {
+                return Err(format!(
+                    "RPC returned out-of-range log block {block_number} for {cursor}..={to_block}"
+                ));
+            }
             let log_index = parse_hex_u64(&log.log_index)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| format!("invalid logIndex '{}'", log.log_index))?;
@@ -521,11 +575,10 @@ pub fn fetch_archive_dataset(
                     to,
                     amount,
                 });
-            } else if let Some(ref pa) = presale_addr {
-                let matches_topic = presale_topic0
-                    .as_ref()
-                    .is_none_or(|expected| &topic0 == expected);
-                if &log_addr == pa && matches_topic && log.topics.len() >= 2 {
+            } else if let (Some(ref pa), Some(ref expected_topic0)) =
+                (&presale_addr, &presale_topic0)
+            {
+                if &log_addr == pa && &topic0 == expected_topic0 && log.topics.len() >= 2 {
                     let buyer = decode_topic_address(&log.topics[1])?;
                     let amount = decode_data_u128(&log.data)?;
                     events.push(ArchiveEvent::PresaleOwed {
@@ -538,9 +591,25 @@ pub fn fetch_archive_dataset(
             }
         }
 
-        cursor = to_block.saturating_add(1);
+        if to_block == cfg.cutoff_block {
+            break;
+        }
+        cursor = to_block + 1;
         cur_chunk = cfg.chunk_size;
     }
+
+    events.sort_by_key(|ev| match ev {
+        ArchiveEvent::Transfer {
+            block_number,
+            log_index,
+            ..
+        }
+        | ArchiveEvent::PresaleOwed {
+            block_number,
+            log_index,
+            ..
+        } => (*block_number, *log_index),
+    });
 
     Ok(ArchiveDataset {
         cutoff_block: cfg.cutoff_block,
@@ -635,6 +704,14 @@ mod tests {
                                 "address": token,
                                 "topics": [ERC20_TRANSFER_TOPIC0, topic_addr(team), topic_addr(victim_a)],
                                 "data": data_u128(300 * unit)
+                            },
+                            {
+                                "blockNumber": "0x65",
+                                "logIndex": "0x2",
+                                "address": token,
+                                "topics": [ERC20_TRANSFER_TOPIC0, topic_addr(team), topic_addr(victim_b)],
+                                "data": data_u128(999 * unit),
+                                "removed": true
                             }
                         ]
                     })
@@ -697,5 +774,35 @@ mod tests {
             audit.allocations[1].allocation_motes,
             2_500_000 * MOTES_PER_VYLT
         );
+    }
+
+    #[test]
+    fn rpc_decoders_reject_non_ascii_non_zero_topic_padding_and_bad_chunks() {
+        let non_ascii = format!("0x{}", "\u{00e9}".repeat(40));
+        assert!(decode_data_u128(&non_ascii).is_err());
+        assert!(decode_data_u128(&format!("0x{}", "00".repeat(64))).is_err());
+
+        let dirty_topic = "0x000000000000000000000001aaaa000000000000000000000000000000000001";
+        assert!(decode_topic_address(dirty_topic).is_err());
+
+        assert!(decode_chunked_body(b"4\r\nabcdXX0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nabcd\r\n").is_err());
+        assert_eq!(decode_chunked_body(b"2\r\nok\r\n0\r\n\r\n").unwrap(), b"ok");
+    }
+
+    #[test]
+    fn presale_contract_requires_explicit_presale_topic0() {
+        let cfg = RpcFetchConfig {
+            rpc_url: String::from("http://127.0.0.1:8545/"),
+            token_contract: String::from("0x9999000000000000000000000000000000000001"),
+            presale_contract: Some(String::from("0x9999000000000000000000000000000000000002")),
+            presale_topic0: None,
+            from_block: 100,
+            cutoff_block: 103,
+            chunk_size: 4,
+            max_retries: 0,
+        };
+        let err = fetch_archive_dataset(&cfg, 1_000, Vec::new()).unwrap_err();
+        assert!(err.contains("presale_topic0"));
     }
 }

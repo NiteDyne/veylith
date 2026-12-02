@@ -353,7 +353,11 @@ impl VeylithApp {
                             );
                         }
                     }
-                    WorkerEvent::Unlocked(Err(e)) => self.set_status(friendly_error(e), true),
+                    WorkerEvent::Unlocked(Err(e)) => {
+                        self.password_input.zeroize();
+                        self.confirm_password_input.zeroize();
+                        self.set_status(friendly_error(e), true);
+                    }
                     WorkerEvent::CreatedAccount(Ok((name, snap_opt))) => {
                         self.new_account_input.clear();
                         self.show_register_account = false;

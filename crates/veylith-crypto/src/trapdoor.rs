@@ -1,11 +1,9 @@
 //! VeilStake 2-of-2 equivocation trapdoor signatures bound to epoch slope Merkle commitments.
 
-use curve25519_dalek::{
-    constants::RISTRETTO_BASEPOINT_POINT, ristretto::RistrettoPoint, scalar::Scalar,
-};
+use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     decompress_non_identity, hash32, hash_to_scalar,
@@ -98,7 +96,7 @@ impl TrapdoorValidatorKey {
         }
         let mut tree = MerkleAccumulator::default();
         for r in 0..epoch_rounds {
-            let k_er = self.round_slope(epoch, r);
+            let k_er = Zeroizing::new(self.round_slope(epoch, r));
             let slope_commitment = RistrettoPoint::mul_base(&k_er).compress().to_bytes();
             tree.append(slope_commitment_leaf(epoch, r, &slope_commitment));
         }
@@ -121,7 +119,7 @@ impl TrapdoorValidatorKey {
             return None;
         }
         let idx = usize::try_from(round).ok()?;
-        let k_er = self.round_slope(schedule.epoch, round);
+        let k_er = Zeroizing::new(self.round_slope(schedule.epoch, round));
         let slope_commitment = RistrettoPoint::mul_base(&k_er).compress().to_bytes();
         let slope_proof = schedule.tree.prove(idx)?;
         let c = hash_to_scalar(
@@ -135,7 +133,7 @@ impl TrapdoorValidatorKey {
                 &header_digest,
             ],
         );
-        let y = self.nf_burn_secret + c * k_er;
+        let y = self.nf_burn_secret + c * (*k_er);
         Some(RoundTrapdoorSig {
             epoch: schedule.epoch,
             round,
@@ -245,9 +243,7 @@ pub fn extract_burn_secret(
     let denom = (c2 - c1).invert();
     let secret = (c2 * y1 - c1 * y2) * denom;
     let recovered_commit = RistrettoPoint::mul_base(&secret).compress().to_bytes();
-    if recovered_commit == burn_commitment
-        && secret * RISTRETTO_BASEPOINT_POINT == RistrettoPoint::mul_base(&secret)
-    {
+    if recovered_commit == burn_commitment {
         Some(secret)
     } else {
         None

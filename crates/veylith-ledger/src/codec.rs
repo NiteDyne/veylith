@@ -157,13 +157,17 @@ impl<'a> BinReader<'a> {
 
     pub fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, LedgerError> {
         let len = self.read_len(max)?;
-        let slice =
-            self.bytes
-                .get(self.pos..self.pos + len)
-                .ok_or(LedgerError::CorruptSnapshot(
-                    "unexpected EOF reading byte slice",
-                ))?;
-        self.pos += len;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(LedgerError::CorruptSnapshot("byte slice length overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or(LedgerError::CorruptSnapshot(
+                "unexpected EOF reading byte slice",
+            ))?;
+        self.pos = end;
         Ok(slice.to_vec())
     }
 

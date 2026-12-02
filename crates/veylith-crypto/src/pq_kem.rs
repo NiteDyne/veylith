@@ -14,8 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    decompress_non_identity, hash_to_scalar, DomainHasher, OneTimeOutput, StealthAddress,
-    StealthKeypair,
+    ct_eq_bytes, decompress_non_identity, hash_to_scalar, DomainHasher, OneTimeOutput,
+    StealthAddress, StealthKeypair,
 };
 
 /// Cryptographic suite identifier for v1 Ristretto255 keys and addresses.
@@ -144,15 +144,6 @@ fn is_zero_x25519_output_ct(pt: &MontgomeryPoint) -> bool {
     // MontgomeryPoint::eq delegates to FieldElement::ct_eq (mod p = 2^255 - 19).
     let mod_p_zero = u8::from(*pt == MontgomeryPoint([0u8; 32]));
     (byte_zero | mod_p_zero) != 0
-}
-
-#[inline]
-fn ct_eq_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
 }
 
 fn combine_hybrid_shared_secret_into(
@@ -546,15 +537,11 @@ impl HybridKemKeypair {
 
         let mut dk_bytes = Zeroizing::new([0u8; MLKEM768_SECRET_KEY_LEN]);
         dk_bytes.copy_from_slice(&bytes[X25519_SECRET_KEY_LEN..]);
-        let dk_moved = core::mem::replace(&mut *dk_bytes, [0u8; MLKEM768_SECRET_KEY_LEN]);
-        dk_bytes.zeroize();
-        let mlkem_dk = ml_kem_768::DecapsKey::try_from_bytes(dk_moved)
+        let mlkem_dk = ml_kem_768::DecapsKey::try_from_bytes(*dk_bytes)
             .map_err(|_| PqKemError::InvalidMlKemSecretKey)?;
 
-        let out_sk = core::mem::replace(&mut *x25519_sk, [0u8; X25519_SECRET_KEY_LEN]);
-        x25519_sk.zeroize();
         Ok(Self {
-            x25519_sk: out_sk,
+            x25519_sk: *x25519_sk,
             x25519_pk: x25519_pk.to_bytes(),
             mlkem_dk,
             mlkem_ek,
@@ -571,10 +558,7 @@ impl HybridKemKeypair {
         }
 
         let mut x25519_ss_pt = MontgomeryPoint(ct.x25519).mul_clamped(self.x25519_sk);
-        if is_zero_x25519_output_ct(&x25519_ss_pt) {
-            x25519_ss_pt.zeroize();
-            return Err(PqKemError::LowOrderSharedSecret);
-        }
+        let x25519_is_low_order = is_zero_x25519_output_ct(&x25519_ss_pt);
         let x25519_ss = Zeroizing::new(x25519_ss_pt.to_bytes());
         x25519_ss_pt.zeroize();
 
@@ -585,6 +569,10 @@ impl HybridKemKeypair {
             .try_decaps(&mlkem_ct)
             .map_err(PqKemError::MlKemFailure)?;
         let mlkem_ss = Zeroizing::new(mlkem_ssk.into_bytes());
+
+        if x25519_is_low_order {
+            return Err(PqKemError::LowOrderSharedSecret);
+        }
 
         let pk = self.public_key();
         let mut combined = Zeroizing::new([0u8; HYBRID_KEM_SHARED_SECRET_LEN]);
@@ -786,7 +774,7 @@ pub fn recover_hybrid_stealth_secret(
     let expected_pk = RistrettoPoint::mul_base(&one_time_spend_sk)
         .compress()
         .to_bytes();
-    if !ct_eq_bytes32(&expected_pk, &out.output_pubkey) {
+    if !ct_eq_bytes(&expected_pk, &out.output_pubkey) {
         return Err(PqKemError::InvalidStealthSecret);
     }
 

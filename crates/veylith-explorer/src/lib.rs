@@ -51,21 +51,20 @@ impl ExplorerProxy {
         ttl: Duration,
         fetch: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        if !ttl.is_zero() {
-            if let Ok(guard) = cache.lock() {
-                if let Some((ts, ref val)) = *guard {
-                    if ts.elapsed() < ttl {
-                        return Ok(val.clone());
-                    }
-                }
+        if ttl.is_zero() {
+            return fetch();
+        }
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((ts, ref val)) = *guard {
+            if ts.elapsed() < ttl {
+                return Ok(val.clone());
             }
         }
         let fresh = fetch()?;
-        if !ttl.is_zero() {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((Instant::now(), fresh.clone()));
-            }
-        }
+        *guard = Some((Instant::now(), fresh.clone()));
         Ok(fresh)
     }
 
@@ -198,10 +197,7 @@ fn handle_explorer_request(
             }
         }
         ("GET", "/api/account") => {
-            let addr = req
-                .query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("address="))
+            let addr = explorer_query_param(&req.query, "address")
                 .unwrap_or("")
                 .trim();
             if parse_transparent_address(addr).is_err() {
@@ -217,10 +213,7 @@ fn handle_explorer_request(
             }
         }
         ("GET", "/api/tx") => {
-            let digest = req
-                .query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("digest="))
+            let digest = explorer_query_param(&req.query, "digest")
                 .unwrap_or("")
                 .trim();
             if decode_hex32(digest).is_none() {

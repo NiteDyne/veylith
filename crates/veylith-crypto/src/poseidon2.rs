@@ -48,10 +48,11 @@ impl Goldilocks {
 
     /// Multiplicative inverse via Fermat's Little Theorem, returning `None` for zero.
     pub fn inv(self) -> Option<Self> {
-        if self.0 == 0 {
+        let reduced = self.0 % GOLDILOCKS_MODULUS;
+        if reduced == 0 {
             None
         } else {
-            Some(self.pow(GOLDILOCKS_MODULUS - 2))
+            Some(Self(reduced).pow(GOLDILOCKS_MODULUS - 2))
         }
     }
 
@@ -78,10 +79,12 @@ impl Sub for Goldilocks {
     type Output = Self;
 
     fn sub(self, rhs: Self) -> Self {
-        if self.0 >= rhs.0 {
-            Self(self.0 - rhs.0)
+        let lhs = self.0 % GOLDILOCKS_MODULUS;
+        let rhs = rhs.0 % GOLDILOCKS_MODULUS;
+        if lhs >= rhs {
+            Self(lhs - rhs)
         } else {
-            Self(GOLDILOCKS_MODULUS - (rhs.0 - self.0))
+            Self(GOLDILOCKS_MODULUS - (rhs - lhs))
         }
     }
 }
@@ -369,5 +372,21 @@ impl Poseidon2Accumulator {
             };
         }
         cur == expected_root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goldilocks_unreduced_sub_and_inv_never_panic() {
+        let unreduced = Goldilocks(u64::MAX);
+        let reduced = Goldilocks::new(u64::MAX);
+        assert_eq!(unreduced - Goldilocks::ZERO, reduced);
+        assert_eq!(Goldilocks::ZERO - unreduced, Goldilocks::ZERO - reduced);
+        assert_eq!(Goldilocks(GOLDILOCKS_MODULUS).inv(), None);
+        let inv = unreduced.inv().expect("non-zero inverse");
+        assert_eq!(reduced * inv, Goldilocks::ONE);
     }
 }

@@ -132,6 +132,11 @@ impl PreVerifyGate {
         Ok(hash32(b"veylith.net.tx_digest.v1", &[&raw]))
     }
 
+    /// Returns `true` if `digest` is currently recorded in the bounded seen set.
+    pub fn has_seen(&self, digest: &[u8; 32]) -> bool {
+        self.seen.contains(digest)
+    }
+
     /// Marks `digest` as seen, returning `true` if newly inserted or `false` if duplicate.
     pub fn record_seen(&mut self, digest: [u8; 32]) -> bool {
         if self.seen.contains(&digest) {

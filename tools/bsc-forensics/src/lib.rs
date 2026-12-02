@@ -54,6 +54,10 @@ pub struct BscAddress(pub [u8; 20]);
 impl BscAddress {
     /// EVM zero/burn address `0x0000...0000`.
     pub const ZERO: Self = Self([0u8; 20]);
+    /// Standard EVM dead/burn address `0x0000...dead`.
+    pub const DEAD: Self = Self([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad,
+    ]);
 
     /// Parses a `0x`-prefixed 40-hex-character EVM/BSC address (case-insensitive).
     pub fn parse(raw: &str) -> Result<Self, ForensicsError> {
@@ -199,6 +203,7 @@ pub struct ForensicsResult {
     pub csv_blake3_hex: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ParsedEventKind {
     Transfer {
         from: BscAddress,
@@ -211,6 +216,7 @@ enum ParsedEventKind {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ParsedEvent {
     block_number: u64,
     log_index: u32,
@@ -234,6 +240,7 @@ pub fn run_forensics(dataset: &ArchiveDataset) -> Result<ForensicsResult, Forens
 
     let mut excluded_set: BTreeSet<BscAddress> = BTreeSet::new();
     excluded_set.insert(BscAddress::ZERO);
+    excluded_set.insert(BscAddress::DEAD);
     for ex in &dataset.exclusions {
         excluded_set.insert(BscAddress::parse(&ex.address)?);
     }
@@ -271,7 +278,14 @@ pub fn run_forensics(dataset: &ArchiveDataset) -> Result<ForensicsResult, Forens
             }),
         }
     }
-    parsed.sort_by_key(|e| (e.block_number, e.log_index));
+    parsed.sort();
+    for pair in parsed.windows(2) {
+        if pair[0].block_number == pair[1].block_number && pair[0].log_index == pair[1].log_index {
+            return Err(ForensicsError::InvalidConfig(
+                "duplicate (block_number, log_index) archive event",
+            ));
+        }
+    }
 
     let mut token_balances: BTreeMap<BscAddress, u128> = BTreeMap::new();
     let mut presale_owed: BTreeMap<BscAddress, u128> = BTreeMap::new();
@@ -634,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_proofs_redeem_cleanly_in_veylith_ledger_restitution_vault() {
+    fn generated_proofs_redeem_in_veylith_ledger_restitution_vault() {
         let dataset = sample_archive_dataset();
         let res = run_forensics(&dataset).expect("forensics succeeds");
         let mut ledger = LedgerState::bootstrap(100_000_000, res.merkle_root).unwrap();
@@ -647,7 +661,7 @@ mod tests {
                 res.claims[0].allocation_motes,
                 &res.claims[0].proof,
             )
-            .expect("first claim must redeem cleanly");
+            .expect("first claim must redeem");
 
         let replay = ledger.restitution.record_claim(
             31,
@@ -666,7 +680,7 @@ mod tests {
                     claim.allocation_motes,
                     &claim.proof,
                 )
-                .expect("forensics proof must redeem cleanly on RestitutionVault");
+                .expect("forensics proof must redeem on RestitutionVault");
         }
 
         assert_eq!(ledger.restitution.remaining_motes, 0);
@@ -674,5 +688,36 @@ mod tests {
             ledger.restitution.claimed_motes,
             ledger.genesis.victim_vault_motes
         );
+    }
+
+    #[test]
+    fn duplicate_block_log_index_is_rejected() {
+        let mut dataset = sample_archive_dataset();
+        let dup = dataset.events[0].clone();
+        dataset.events.push(dup);
+        assert_eq!(
+            run_forensics(&dataset).unwrap_err(),
+            ForensicsError::InvalidConfig("duplicate (block_number, log_index) archive event")
+        );
+    }
+
+    #[test]
+    fn dead_burn_address_is_auto_excluded() {
+        let mut dataset = sample_archive_dataset();
+        let dead = "0x000000000000000000000000000000000000dEaD";
+        dataset.events.push(ArchiveEvent::Transfer {
+            block_number: 27_350_000,
+            log_index: 0,
+            from: "0x4444444444444444444444444444444444444444".to_owned(),
+            to: dead.to_owned(),
+            amount: 5_000_000 * 1_000_000_000_000_000_000u128,
+        });
+        let res = run_forensics(&dataset).expect("forensics succeeds");
+        assert!(!res
+            .allocations
+            .iter()
+            .any(|a| a.bsc_address == BscAddress::DEAD.to_canonical_string()));
+        let sum: u64 = res.allocations.iter().map(|a| a.allocation_motes).sum();
+        assert_eq!(sum, dataset.total_restitution_motes);
     }
 }

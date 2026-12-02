@@ -96,10 +96,12 @@ pub fn parse_stealth_address(raw: &str) -> Result<StealthAddress, String> {
 }
 
 /// Decrypted note owned by a scanned wallet.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct ScannedNote {
     pub leaf_index: usize,
+    #[zeroize(skip)]
     pub asset_id: AssetId,
+    #[zeroize(skip)]
     pub output: ShieldedOutput,
     pub value_motes: u64,
     pub blinding: Scalar,
