@@ -311,13 +311,14 @@ fn run_cli() -> Result<(), String> {
                 acct.nonce
             );
             for tx in acct.recent_txs {
+                let short_digest: String = tx.digest.chars().take(12).collect();
                 println!(
                     "  round #{:<4} | {:<15} | {:<20} | tag={:?} | tx={}",
                     tx.committed_round,
                     tx.kind,
                     format_vylt(tx.amount_motes),
                     tx.memo_tag,
-                    &tx.digest[..12.min(tx.digest.len())]
+                    short_digest
                 );
             }
         }
@@ -590,11 +591,13 @@ fn run_cli() -> Result<(), String> {
                 .map_err(|e| format!("invalid disclosure proof JSON: {e}"))?;
             let resp = verify_disclosure_via_node(&client, leaf_index, &auditor, &proof)?;
             println!(
-                "Disclosure verified={} | leaf #{} | amount={} | recipient_view_pk={}",
+                "Disclosure verified={} | leaf #{} | amount={} | recipient_address={} | recipient_view_pk={} | recipient_spend_pk={}",
                 resp.verified,
                 resp.leaf_index,
                 format_vylt(resp.amount_motes),
-                resp.recipient_view_pk
+                resp.recipient_address,
+                resp.recipient_view_pk,
+                resp.recipient_spend_pk
             );
             if !resp.verified {
                 return Err(String::from("disclosure proof verification failed"));

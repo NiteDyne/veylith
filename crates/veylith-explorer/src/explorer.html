@@ -592,11 +592,17 @@
           proof
         });
         box.classList.remove("hidden");
+        const rcptRows = res.verified
+          ? `<div class="kv-k">Recipient Address</div><div class="kv-v mono">${esc(res.recipient_address)}</div>` +
+            `<div class="kv-k">Recipient View Key</div><div class="kv-v mono">${esc(res.recipient_view_pk)}</div>` +
+            `<div class="kv-k">Recipient Spend Key</div><div class="kv-v mono">${esc(res.recipient_spend_pk)}</div>`
+          : "";
         box.innerHTML =
           `<div class="kv-list">` +
           `<div class="kv-k">Result</div><div class="kv-v"><span class="pill ${res.verified ? "ok" : "bad"}">${res.verified ? "Valid Receipt" : "Not Valid"}</span></div>` +
           `<div class="kv-k">Payment ID</div><div class="kv-v mono">#${esc(res.leaf_index)}</div>` +
           `<div class="kv-k">Amount</div><div class="kv-v mono">${esc(fmtVylt(res.amount_motes))}</div>` +
+          rcptRows +
           `</div>`;
         setStatus(res.verified ? "Receipt verified." : "Receipt could not be verified.", !res.verified);
       } catch (e) {

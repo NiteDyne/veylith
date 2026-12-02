@@ -137,8 +137,9 @@ fn handle_explorer_request(
     req: http::HttpRequest,
     stream: &mut http::ServerStream,
     proxy: &Arc<ExplorerProxy>,
+    allowed_hosts: &[String],
 ) -> std::io::Result<()> {
-    if let Err((status, msg)) = http::validate_post_security(&req) {
+    if let Err((status, msg)) = http::validate_post_security_with_hosts(&req, allowed_hosts) {
         return http::json_err(stream, status, msg);
     }
     match (req.method.as_str(), req.path.as_str()) {
@@ -255,11 +256,12 @@ pub fn run_explorer_server_with_options(
     proxy: Arc<ExplorerProxy>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
+    let allowed = options.allowed_hosts.clone();
     http::serve_http_with_options(
         listener,
         MAX_EXPLORER_BODY_BYTES,
         options,
-        move |req, stream| handle_explorer_request(req, stream, &proxy),
+        move |req, stream| handle_explorer_request(req, stream, &proxy, &allowed),
     )
 }
 
@@ -269,11 +271,12 @@ pub fn spawn_explorer_server_with_options(
     options: http::HttpServerOptions,
     proxy: Arc<ExplorerProxy>,
 ) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    let allowed = options.allowed_hosts.clone();
     http::spawn_http_with_options(
         bind_addr,
         MAX_EXPLORER_BODY_BYTES,
         options,
-        move |req, stream| handle_explorer_request(req, stream, &proxy),
+        move |req, stream| handle_explorer_request(req, stream, &proxy, &allowed),
     )
 }
 
@@ -417,7 +420,22 @@ mod tests {
             Some(&verify_body),
         );
         assert_eq!(s_ver, 200);
-        assert!(ver_resp.contains("\"verified\":true"));
+        let ver_body = ver_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&ver_resp);
+        let ver_parsed: veylith_node::VerifyDisclosureResponse =
+            serde_json::from_str(ver_body).unwrap();
+        assert!(ver_parsed.verified);
+        assert_eq!(
+            ver_parsed.recipient_view_pk,
+            encode_hex(&alice_kp.address().view_pk)
+        );
+        assert_eq!(
+            ver_parsed.recipient_spend_pk,
+            encode_hex(&alice_kp.address().spend_pk)
+        );
+        assert_eq!(ver_parsed.recipient_address, alice_addr);
 
         // Hosted explorer rejects any mutation or demo route.
         let (s_mut, _) = http_raw(exp_addr, "POST", "/api/demo/equivocate", Some("{}"));
@@ -542,5 +560,14 @@ mod tests {
         )
         .unwrap();
         assert!(ver.verified);
+        assert_eq!(
+            ver.recipient_view_pk,
+            encode_hex(&alice_kp.address().view_pk)
+        );
+        assert_eq!(
+            ver.recipient_spend_pk,
+            encode_hex(&alice_kp.address().spend_pk)
+        );
+        assert_eq!(ver.recipient_address, alice_addr);
     }
 }

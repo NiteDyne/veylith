@@ -1187,3 +1187,201 @@ fn redb_and_file_stores_enforce_anti_equivocation_wal_and_authenticate_consensus
     let _ = fs::remove_dir_all(&dir_redb);
     let _ = fs::remove_dir_all(&dir_file);
 }
+
+#[test]
+fn redb_and_file_stores_roundtrip_and_authenticate_bonds_ecosystem_and_pool_freeze() {
+    use veylith_crypto::{TransparentKeypair, TrapdoorValidatorKey};
+    use veylith_ledger::{
+        compute_pq_recovery_commitment, compute_shield_tx_binding, compute_transparent_tx_binding,
+        TransparentOutput, ValidatorEpochParticipation, DEFAULT_MIN_BASE_FEE_MOTES,
+        MIN_VALIDATOR_SELF_BOND_MOTES, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
+    };
+
+    let dir_redb = temp_store_dir("redb_veilstake_freeze");
+    let dir_file = temp_store_dir("file_veilstake_freeze");
+    let _ = fs::remove_dir_all(&dir_redb);
+    let _ = fs::remove_dir_all(&dir_file);
+
+    let redb_store = RedbLedgerStore::open(&dir_redb).expect("open redb");
+    let file_store = FileLedgerStore::new(&dir_file);
+
+    let mut rng = DeterministicRng::from_seed(9_090);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [5u8; 32]).unwrap();
+    let ops = TransparentKeypair::generate(&mut rng);
+    let val_self = TransparentKeypair::generate(&mut rng);
+    let del = TransparentKeypair::generate(&mut rng);
+    let val_eco = TransparentKeypair::generate(&mut rng);
+    let trap_self = TrapdoorValidatorKey::generate(&mut rng);
+    let trap_eco = TrapdoorValidatorKey::generate(&mut rng);
+    let fee = DEFAULT_MIN_BASE_FEE_MOTES;
+
+    // Assign OpsGasFloat to `ops` first, then shield 200 VYLT via VeyTx::Shield and fund validators.
+    ledger
+        .assign_ops_gas_float_to_account(ops.public_key())
+        .unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), 0).unwrap();
+    let blind = random_scalar(&mut rng);
+    let shield_amt = 200 * MOTES_PER_VYLT;
+    let (cm, rp) = RangeProof64::prove(&mut rng, shield_amt, blind);
+    let note = ShieldedOutput::new(
+        st,
+        cm,
+        rp,
+        encrypt_note_memo(sh, &st, shield_amt, blind, "freeze-seed"),
+    );
+    let a0 = ledger.accumulator.root();
+    let s_bind = compute_shield_tx_binding(
+        a0,
+        &ops.public_key(),
+        0,
+        shield_amt + fee,
+        &[note.commitment_hash],
+        fee,
+    );
+    let (sr, ss) = ops.sign(&mut rng, SHIELD_TX_SIG_DOMAIN, &s_bind);
+    ledger
+        .apply_tx(&VeyTx::Shield {
+            anchor_root: a0,
+            from_pubkey: ops.public_key(),
+            nonce: 0,
+            transparent_in_motes: shield_amt + fee,
+            outputs: vec![note],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, blind, &s_bind),
+            sig_r: sr,
+            sig_s: ss,
+        })
+        .unwrap();
+
+    let outs = vec![
+        TransparentOutput {
+            to_pubkey: val_self.public_key(),
+            amount_motes: 25_000 * MOTES_PER_VYLT,
+            memo_tag: None,
+        },
+        TransparentOutput {
+            to_pubkey: del.public_key(),
+            amount_motes: 50_000 * MOTES_PER_VYLT,
+            memo_tag: None,
+        },
+    ];
+    let t_bind = compute_transparent_tx_binding(&ops.public_key(), 1, &outs, fee);
+    let (tr, ts) = ops.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &t_bind);
+    ledger
+        .apply_tx(&VeyTx::Transparent {
+            from_pubkey: ops.public_key(),
+            nonce: 1,
+            outputs: outs,
+            fee_motes: fee,
+            sig_r: tr,
+            sig_s: ts,
+        })
+        .unwrap();
+
+    ledger
+        .register_validator_bond(
+            val_self.public_key(),
+            trap_self.burn_commitment,
+            MIN_VALIDATOR_SELF_BOND_MOTES,
+        )
+        .unwrap();
+    ledger
+        .delegate_to_validator(
+            del.public_key(),
+            val_self.public_key(),
+            20_000 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+
+    let eco_grant = 18_000 * MOTES_PER_VYLT;
+    ledger
+        .grant_ecosystem_validator_bond(val_eco.public_key(), trap_eco.burn_commitment, eco_grant)
+        .unwrap();
+    ledger
+        .register_validator_epoch_stake(0, 100, &val_eco.public_key(), [0x44; 32])
+        .unwrap();
+    ledger
+        .settle_epoch_rewards(
+            0,
+            &[ValidatorEpochParticipation {
+                burn_commitment: trap_eco.burn_commitment,
+                participated_rounds: 90,
+            }],
+        )
+        .unwrap();
+
+    // Pre-freeze PQ recovery registration, freeze, and partial post-freeze recovery.
+    let pq_seed = [0x99u8; 32];
+    let rec_amt = 120 * MOTES_PER_VYLT;
+    let rec_cm = compute_pq_recovery_commitment(&pq_seed, &ops.public_key(), rec_amt);
+    ledger
+        .register_pq_recovery_commitment(rec_cm, rec_amt)
+        .unwrap();
+    ledger.freeze_shielded_pool(1).unwrap();
+    ledger
+        .recover_frozen_shielded_note(&pq_seed, ops.public_key(), rec_amt)
+        .unwrap();
+
+    for store in [
+        &redb_store as &dyn LedgerStore,
+        &file_store as &dyn LedgerStore,
+    ] {
+        store.save_ledger(&ledger).expect("save ledger succeeds");
+        let loaded = store
+            .load_ledger()
+            .expect("load succeeds")
+            .expect("present");
+        assert_eq!(loaded.validator_bonds, ledger.validator_bonds);
+        assert_eq!(
+            loaded.ecosystem_infra_remaining_motes,
+            ledger.ecosystem_infra_remaining_motes
+        );
+        assert_eq!(
+            loaded.ecosystem_infra_vested_released_motes,
+            ledger.ecosystem_infra_vested_released_motes
+        );
+        assert_eq!(loaded.pool_freeze, ledger.pool_freeze);
+        assert_eq!(loaded.shielded_pool_motes, ledger.shielded_pool_motes);
+        assert_eq!(loaded.transparent_accounts, ledger.transparent_accounts);
+    }
+
+    // Tamper 1 byte of the persisted JSON envelope in FileLedgerStore -> ChecksumMismatch.
+    let file_path = file_store.state_file_path();
+    let mut raw_json = fs::read_to_string(&file_path).unwrap();
+    let needle = format!(
+        "\\\"frozen_pool_cap_motes\\\":{}",
+        ledger.pool_freeze.frozen_pool_cap_motes
+    );
+    let replacement = format!(
+        "\\\"frozen_pool_cap_motes\\\":{}",
+        ledger.pool_freeze.frozen_pool_cap_motes + 1
+    );
+    assert!(raw_json.contains(&needle));
+    raw_json = raw_json.replacen(&needle, &replacement, 1);
+    fs::write(&file_path, raw_json).unwrap();
+    assert!(matches!(
+        file_store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    // Tamper REDB_META header bytes in RedbLedgerStore -> ChecksumMismatch or Serialization error.
+    {
+        let wtxn = redb_store.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            let mut bytes = meta.get(REDB_HEADER_KEY).unwrap().unwrap().value().to_vec();
+            let idx = bytes.len() / 2;
+            bytes[idx] ^= 0x01;
+            meta.insert(REDB_HEADER_KEY, bytes.as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        redb_store.load_ledger(),
+        Err(StorageError::ChecksumMismatch | StorageError::Serialization(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir_redb);
+    let _ = fs::remove_dir_all(&dir_file);
+}

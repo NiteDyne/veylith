@@ -1,9 +1,9 @@
 //! Core stateful VeyDAG + Ledger validator node engine and persistence helpers.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -13,23 +13,29 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use veylith_consensus::{
     compute_batch_root, empty_batch_root, BatchManifestEntry, ConsensusError, DagHeader,
-    EpochValidator, VeyDag, MAX_BATCH_TX_DIGESTS,
+    EpochValidator, VeyDag, DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS,
 };
 use veylith_crypto::onion::OnionKeypair;
 use veylith_crypto::{
     decode_hex32, decrypt_note_memo, derive_key_image_nullifier, derive_stealth_output, encode_hex,
-    encrypt_note_memo, format_transparent_address, hash32, hash_to_scalar,
+    encrypt_note_memo, format_stealth_address, format_transparent_address, hash32, hash_to_scalar,
     prove_asset_payment_disclosure_as_recipient, prove_blinding_excess, prove_spend_auth,
-    random_nonzero_scalar, random_scalar, verify_payment_disclosure, AssetId, DeterministicRng,
-    EpochTrapdoorSchedule, MerkleAccumulator, RangeProof64, StealthKeypair, TransparentKeypair,
-    TrapdoorValidatorKey, ValueCommitment,
+    random_nonzero_scalar, random_scalar, verify_payment_disclosure_details, AssetId,
+    DeterministicRng, EpochTrapdoorSchedule, MerkleAccumulator, RangeProof64, StealthKeypair,
+    TransparentKeypair, TrapdoorValidatorKey, ValueCommitment,
 };
 use veylith_ledger::{
-    compute_shield_tx_binding, compute_tx_binding, LedgerState, RestitutionVault, ShieldedOutput,
-    ShieldedSpend, ValidatorEpochParticipation, VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
-    SHIELD_TX_SIG_DOMAIN,
+    compute_shield_tx_binding, compute_tx_binding, LedgerError, LedgerSnapshot, LedgerState,
+    RestitutionVault, ShieldedOutput, ShieldedSpend, ValidatorEpochParticipation, VerifiedCryptoTx,
+    VeyTx, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
 };
-use veylith_net::{current_unix_secs, BridgeDirectory, BridgeTicket, P2pNode};
+use veylith_net::{
+    current_unix_secs, save_peer_book_filtered, BridgeDirectory, BridgeTicket, P2pNode,
+};
+use veylith_prover::{
+    prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS, MAX_FEE_MOTES,
+    MAX_OUT_MOTES,
+};
 use veylith_storage::{FileLedgerStore, LedgerStore};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -44,7 +50,7 @@ use crate::{
 
 const PERSISTED_CONSENSUS_VERSION: u32 = 1;
 
-fn derive_testnet_faucet_keypair(seed: u64) -> TransparentKeypair {
+fn derive_deterministic_test_faucet_keypair(seed: u64) -> TransparentKeypair {
     let mut ctr = 0u32;
     loop {
         let sk = hash_to_scalar(
@@ -58,6 +64,72 @@ fn derive_testnet_faucet_keypair(seed: u64) -> TransparentKeypair {
     }
 }
 
+/// Parses a 32-byte canonical hex scalar into a `TransparentKeypair`, zeroizing intermediate bytes.
+pub fn parse_faucet_secret_hex(raw: &str) -> Result<TransparentKeypair, String> {
+    let bytes = Zeroizing::new(
+        decode_hex32(raw.trim())
+            .ok_or_else(|| String::from("invalid 32-byte faucet secret hex"))?,
+    );
+    let sk = Zeroizing::new(
+        Scalar::from_canonical_bytes(*bytes)
+            .into_option()
+            .ok_or_else(|| String::from("non-canonical faucet secret scalar"))?,
+    );
+    TransparentKeypair::from_secret_scalar(*sk)
+        .ok_or_else(|| String::from("zero faucet secret scalar disallowed"))
+}
+
+/// Loads persisted CSPRNG faucet secret from `<data_dir>/faucet_key.secret.hex` or generates a fresh `OsRng` key with `0o600` permissions.
+pub fn load_or_generate_faucet_key(data_dir: Option<&Path>) -> Result<TransparentKeypair, String> {
+    if let Some(dir) = data_dir {
+        let key_path = dir.join("faucet_key.secret.hex");
+        if key_path.exists() {
+            let meta = fs::metadata(&key_path)
+                .map_err(|e| format!("failed reading faucet_key.secret.hex metadata: {e}"))?;
+            if meta.len() > 4096 {
+                return Err(String::from("faucet_key.secret.hex exceeds maximum size"));
+            }
+            let raw = Zeroizing::new(
+                fs::read_to_string(&key_path)
+                    .map_err(|e| format!("failed reading faucet_key.secret.hex: {e}"))?,
+            );
+            return parse_faucet_secret_hex(&raw);
+        }
+    }
+
+    let sk = Zeroizing::new(random_nonzero_scalar(&mut OsRng));
+    let key = TransparentKeypair::from_secret_scalar(*sk)
+        .ok_or_else(|| String::from("generated zero faucet scalar"))?;
+    if let Some(dir) = data_dir {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed creating faucet key directory: {e}"))?;
+        let key_path = dir.join("faucet_key.secret.hex");
+        let tmp_path = dir.join("faucet_key.secret.hex.tmp");
+        let secret_bytes = Zeroizing::new(sk.to_bytes());
+        let secret_hex = Zeroizing::new(encode_hex(&*secret_bytes));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed creating faucet_key.secret.hex.tmp: {e}"))?;
+        if let Err(e) = f
+            .write_all(secret_hex.as_bytes())
+            .and_then(|_| f.sync_all())
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed writing faucet_key.secret.hex.tmp: {e}"));
+        }
+        fs::rename(&tmp_path, &key_path)
+            .map_err(|e| format!("failed committing faucet_key.secret.hex: {e}"))?;
+    }
+    Ok(key)
+}
+
 #[derive(Serialize, Deserialize)]
 struct PersistedConsensusState {
     version: u32,
@@ -69,6 +141,8 @@ struct PersistedConsensusState {
     dag_headers: Vec<DagHeader>,
     executed_headers: Vec<[u8; 32]>,
     executed_anchor_count: usize,
+    #[serde(default)]
+    executed_anchor_rounds: Vec<u64>,
     batch_manifests: Vec<BatchManifestEntry>,
     applied_tx_digests: Vec<[u8; 32]>,
     discarded_tx_digests: Vec<[u8; 32]>,
@@ -77,11 +151,14 @@ struct PersistedConsensusState {
     transparent_history: Vec<([u8; 32], Vec<TransparentTxRecord>)>,
     round_log: Vec<RoundRecord>,
     faucet_next_nonce: u64,
+    #[serde(default)]
+    last_wave_cert: Option<WaveCertSummary>,
 }
 
 struct RestoredConsensusData {
     state: PersistedConsensusState,
     signed_rounds: HashMap<(u64, [u8; 32]), [u8; 32]>,
+    reconciled_rollover: bool,
 }
 
 struct BootstrappedChain {
@@ -180,6 +257,53 @@ impl BootstrappedChain {
             .map(|s| s.epoch)
             .max()
             .unwrap_or(1);
+
+        if persisted_epoch == state.epoch.saturating_add(1) && persisted_epoch > state.epoch {
+            let (committee, schedules) = Self::build_committee_and_schedules(
+                &persisted_ledger,
+                persisted_epoch,
+                epoch_rounds,
+                validators,
+            )?;
+            NodeEngine::verify_stakes_match_committee(
+                &persisted_ledger,
+                persisted_epoch,
+                epoch_rounds,
+                &committee,
+            )?;
+            let dag = VeyDag::new(persisted_epoch, epoch_rounds, committee)
+                .map_err(|e| format!("dag rollover restore init failed: {e}"))?;
+            state.epoch = persisted_epoch;
+            state.epoch_rounds = epoch_rounds;
+            state.next_round = 0;
+            state.confirm_until_round = 0;
+            state.dag_headers.clear();
+            state.executed_headers.clear();
+            state.executed_anchor_count = 0;
+            state.executed_anchor_rounds.clear();
+            state.round_log.clear();
+
+            let loaded_rounds = store
+                .load_signed_rounds(persisted_epoch)
+                .map_err(|e| format!("failed loading anti-equivocation WAL: {e}"))?;
+            let mut signed_rounds = HashMap::with_capacity(loaded_rounds.len());
+            for (round, author, digest) in loaded_rounds {
+                signed_rounds.insert((round, author), digest);
+            }
+            return Ok(Self {
+                ledger: persisted_ledger,
+                dag,
+                epoch: persisted_epoch,
+                schedules,
+                loaded_persisted: true,
+                restored: Some(RestoredConsensusData {
+                    state,
+                    signed_rounds,
+                    reconciled_rollover: true,
+                }),
+            });
+        }
+
         if state.epoch != persisted_epoch {
             return Err(format!(
                 "persisted consensus epoch {} mismatches ledger stake epoch {persisted_epoch}",
@@ -203,20 +327,33 @@ impl BootstrappedChain {
             .map_err(|e| format!("dag restore init failed: {e}"))?;
         state
             .dag_headers
-            .sort_by_key(|h| (h.round, h.author_burn_commitment));
+            .sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
         for hdr in state.dag_headers.drain(..) {
-            if let Ok(Some(_)) = dag
+            let _ = dag
                 .insert_header(hdr)
-                .map_err(|e| format!("persisted dag header restore failed: {e}"))
-            {
+                .map_err(|e| format!("persisted dag header restore failed: {e}"))?;
+        }
+        if state.executed_anchor_rounds.is_empty() && state.executed_anchor_count > 0 {
+            if state.executed_anchor_count > dag.committed_anchors.len() {
                 return Err(String::from(
-                    "persisted consensus state contains conflicting header equivocation",
+                    "persisted executed_anchor_count exceeds rebuilt DAG anchors",
                 ));
             }
+            state.executed_anchor_rounds = dag
+                .committed_anchors
+                .iter()
+                .take(state.executed_anchor_count)
+                .map(|a| a.round)
+                .collect();
         }
-        if state.executed_anchor_count > dag.committed_anchors.len() {
+        if state.executed_anchor_rounds.len() > dag.committed_anchors.len()
+            || !state
+                .executed_anchor_rounds
+                .iter()
+                .all(|r| dag.committed_rounds.contains(r))
+        {
             return Err(String::from(
-                "persisted executed_anchor_count exceeds rebuilt DAG anchors",
+                "persisted executed_anchor_rounds mismatches rebuilt DAG anchors",
             ));
         }
 
@@ -238,6 +375,7 @@ impl BootstrappedChain {
             restored: Some(RestoredConsensusData {
                 state,
                 signed_rounds,
+                reconciled_rollover: false,
             }),
         })
     }
@@ -365,8 +503,10 @@ pub fn load_or_generate_validator_keys(
                     "validator_keys.secret.json exceeds maximum size",
                 ));
             }
-            let raw = fs::read_to_string(&key_path)
-                .map_err(|e| format!("failed reading validator_keys.secret.json: {e}"))?;
+            let raw = Zeroizing::new(
+                fs::read_to_string(&key_path)
+                    .map_err(|e| format!("failed reading validator_keys.secret.json: {e}"))?,
+            );
             let records: Vec<PersistedValidatorKeyRecord> = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid validator_keys.secret.json: {e}"))?;
             if records.len() != 4 {
@@ -376,17 +516,20 @@ pub fn load_or_generate_validator_keys(
             }
             let mut out = Vec::with_capacity(4);
             for rec in records {
-                let mut sk_bytes = decode_hex32(&rec.burn_secret_hex)
-                    .ok_or_else(|| String::from("invalid validator burn_secret_hex"))?;
-                let nf_burn_opt = Scalar::from_canonical_bytes(sk_bytes).into_option();
-                sk_bytes.zeroize();
-                let nf_burn_secret = nf_burn_opt
+                let sk_bytes = Zeroizing::new(
+                    decode_hex32(&rec.burn_secret_hex)
+                        .ok_or_else(|| String::from("invalid validator burn_secret_hex"))?,
+                );
+                let nf_burn_secret = Scalar::from_canonical_bytes(*sk_bytes)
+                    .into_option()
                     .ok_or_else(|| String::from("non-canonical validator burn_secret"))?;
                 if nf_burn_secret == Scalar::ZERO {
                     return Err(String::from("zero validator burn_secret"));
                 }
-                let round_seed = decode_hex32(&rec.round_seed_hex)
-                    .ok_or_else(|| String::from("invalid validator round_seed_hex"))?;
+                let round_seed = Zeroizing::new(
+                    decode_hex32(&rec.round_seed_hex)
+                        .ok_or_else(|| String::from("invalid validator round_seed_hex"))?,
+                );
                 let burn_commitment = decode_hex32(&rec.burn_commitment_hex)
                     .ok_or_else(|| String::from("invalid validator burn_commitment_hex"))?;
                 let derived = RistrettoPoint::mul_base(&nf_burn_secret)
@@ -400,7 +543,7 @@ pub fn load_or_generate_validator_keys(
                 out.push(TrapdoorValidatorKey {
                     nf_burn_secret,
                     burn_commitment,
-                    round_seed,
+                    round_seed: *round_seed,
                 });
             }
             return Ok(out);
@@ -423,8 +566,10 @@ pub fn load_or_generate_validator_keys(
                 burn_commitment_hex: encode_hex(&v.burn_commitment),
             })
             .collect();
-        let encoded = serde_json::to_vec_pretty(&records)
-            .map_err(|e| format!("failed serializing validator keys: {e}"))?;
+        let encoded = Zeroizing::new(
+            serde_json::to_vec_pretty(&records)
+                .map_err(|e| format!("failed serializing validator keys: {e}"))?,
+        );
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -513,7 +658,7 @@ pub struct NodeEngine {
     faucet_cooldown_secs: u64,
     max_faucet_vylt: u64,
     faucet_last_claim: HashMap<String, Instant>,
-    faucet_key: TransparentKeypair,
+    faucet_key: Option<TransparentKeypair>,
     faucet_next_nonce: u64,
     pub ledger: LedgerState,
     pub dag: VeyDag,
@@ -535,14 +680,16 @@ pub struct NodeEngine {
     applied_tx_digests: HashSet<[u8; 32]>,
     discarded_tx_order: VecDeque<[u8; 32]>,
     discarded_tx_digests: HashSet<[u8; 32]>,
-    pending_verified_txs: HashMap<[u8; 32], VerifiedCryptoTx>,
+    pub(crate) pending_verified_txs: HashMap<[u8; 32], VerifiedCryptoTx>,
     pending_tx_order: VecDeque<[u8; 32]>,
     batch_manifests: HashMap<[u8; 32], Vec<[u8; 32]>>,
     batch_manifest_order: VecDeque<[u8; 32]>,
     mempool_digests: VecDeque<[u8; 32]>,
     mempool_set: HashSet<[u8; 32]>,
     executed_headers: HashSet<[u8; 32]>,
+    pub(crate) executed_anchor_rounds: BTreeSet<u64>,
     executed_anchor_count: usize,
+    last_wave_cert: Option<WaveCertSummary>,
     onion_key: OnionKeypair,
     onion_tag_order: VecDeque<[u8; 32]>,
     onion_tags: HashSet<[u8; 32]>,
@@ -552,6 +699,7 @@ pub struct NodeEngine {
     round_log: Vec<RoundRecord>,
     pub(crate) store: Option<Arc<dyn LedgerStore>>,
     p2p: Option<Arc<P2pNode>>,
+    peer_book_path: Option<PathBuf>,
     p2p_sync_gaps: u64,
     needs_state_sync: bool,
 }
@@ -652,6 +800,30 @@ impl NodeEngine {
         store: Option<Arc<dyn LedgerStore>>,
         validators: Vec<TrapdoorValidatorKey>,
     ) -> Result<Self, String> {
+        let (faucet_key, faucet_pk) = match config.mode {
+            NodeMode::Demo => (None, None),
+            NodeMode::Testnet => {
+                if config.enable_faucet {
+                    let fk = derive_deterministic_test_faucet_keypair(config.seed);
+                    let pk = fk.public_key();
+                    (Some(fk), Some(pk))
+                } else {
+                    let ephemeral = TransparentKeypair::generate(&mut OsRng);
+                    (None, Some(ephemeral.public_key()))
+                }
+            }
+        };
+        Self::new_with_store_and_faucet(config, store, validators, faucet_key, faucet_pk)
+    }
+
+    /// Boots a validator node with explicit faucet signing key and/or genesis `OpsGasFloat` public key override.
+    pub fn new_with_store_and_faucet(
+        config: NodeConfig,
+        store: Option<Arc<dyn LedgerStore>>,
+        validators: Vec<TrapdoorValidatorKey>,
+        faucet_key: Option<TransparentKeypair>,
+        faucet_pubkey_override: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
         if validators.is_empty() {
             return Err(String::from("node requires at least one validator"));
         }
@@ -666,8 +838,27 @@ impl NodeEngine {
             }
         }
         let epoch_rounds = config.resolved_epoch_rounds()?;
-        let faucet_key = derive_testnet_faucet_keypair(config.seed);
-        let testnet_faucet_pk = (config.mode == NodeMode::Testnet).then(|| faucet_key.public_key());
+        let testnet_faucet_pk = match config.mode {
+            NodeMode::Demo => None,
+            NodeMode::Testnet => {
+                if let (Some(ref fk), Some(pk)) = (&faucet_key, faucet_pubkey_override) {
+                    if fk.public_key() != pk {
+                        return Err(String::from(
+                            "faucet signing key does not match faucet_pubkey_override",
+                        ));
+                    }
+                }
+                let resolved_pk = faucet_pubkey_override
+                    .or_else(|| faucet_key.as_ref().map(|k| k.public_key()))
+                    .unwrap_or_else(|| TransparentKeypair::generate(&mut OsRng).public_key());
+                if config.enable_faucet && faucet_key.is_none() {
+                    return Err(String::from(
+                        "faucet enabled in testnet mode without a faucet signing key",
+                    ));
+                }
+                Some(resolved_pk)
+            }
+        };
         let persisted_ledger = match &store {
             Some(s) => s
                 .load_ledger()
@@ -704,7 +895,7 @@ impl NodeEngine {
         config: NodeConfig,
         validators: Vec<TrapdoorValidatorKey>,
         store: Option<Arc<dyn LedgerStore>>,
-        faucet_key: TransparentKeypair,
+        faucet_key: Option<TransparentKeypair>,
         mut chain: BootstrappedChain,
     ) -> Result<Self, String> {
         let mut rng = DeterministicRng::from_seed(config.seed);
@@ -759,7 +950,9 @@ impl NodeEngine {
             mempool_digests: VecDeque::new(),
             mempool_set: HashSet::new(),
             executed_headers: HashSet::new(),
+            executed_anchor_rounds: BTreeSet::new(),
             executed_anchor_count: 0,
+            last_wave_cert: None,
             onion_key,
             onion_tag_order: VecDeque::new(),
             onion_tags: HashSet::new(),
@@ -775,6 +968,7 @@ impl NodeEngine {
             round_log: Vec::new(),
             store,
             p2p: None,
+            peer_book_path: None,
             p2p_sync_gaps: 0,
             needs_state_sync: false,
         };
@@ -783,7 +977,9 @@ impl NodeEngine {
             engine.next_round = st.next_round;
             engine.confirm_until_round = st.confirm_until_round;
             engine.executed_headers = st.executed_headers.into_iter().collect();
-            engine.executed_anchor_count = st.executed_anchor_count;
+            engine.executed_anchor_rounds = st.executed_anchor_rounds.into_iter().collect();
+            engine.executed_anchor_count = engine.executed_anchor_rounds.len();
+            engine.last_wave_cert = st.last_wave_cert;
             engine.faucet_next_nonce = st.faucet_next_nonce;
             engine.round_log = st.round_log;
             engine.signed_rounds = restored_data.signed_rounds;
@@ -816,6 +1012,9 @@ impl NodeEngine {
                     engine.push_transparent_history_entry(acct, rec);
                 }
             }
+            if restored_data.reconciled_rollover {
+                engine.persist_consensus_checkpoint()?;
+            }
             return Ok(engine);
         }
         if chain.loaded_persisted {
@@ -846,6 +1045,212 @@ impl NodeEngine {
     /// Attaches a live `veylith-net` P2P node for Dandelion++ transaction gossip.
     pub fn attach_p2p(&mut self, p2p: Arc<P2pNode>) {
         self.p2p = Some(p2p);
+    }
+
+    /// Configures the persistent `<data-dir>/peers.json` path updated by `spawn_p2p_sync_loop`.
+    pub fn set_peer_book_path(&mut self, path: Option<PathBuf>) {
+        self.peer_book_path = path;
+    }
+
+    /// Returns the configured persistent peer book file path, if any.
+    pub fn peer_book_path(&self) -> Option<&Path> {
+        self.peer_book_path.as_deref()
+    }
+
+    fn verify_stakes_match_committee(
+        ledger: &LedgerState,
+        epoch: u64,
+        epoch_rounds: u64,
+        committee: &[EpochValidator],
+    ) -> Result<(), String> {
+        for member in committee {
+            let matched = ledger.stakes.iter().any(|s| {
+                s.epoch == epoch
+                    && !s.slashed
+                    && s.epoch_rounds == epoch_rounds
+                    && s.burn_commitment == member.burn_commitment
+                    && s.epoch_slope_root == member.epoch_slope_root
+            });
+            if !matched {
+                return Err(format!(
+                    "ledger stakes for epoch {epoch} do not match validator committee schedule"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compute_checkpoint_bundle_digest(
+        version: u32,
+        summary: &CheckpointStateSummary,
+        snapshot: &LedgerSnapshot,
+    ) -> Result<[u8; 32], String> {
+        let summary_bytes = serde_json::to_vec(summary)
+            .map_err(|e| format!("failed serializing checkpoint summary: {e}"))?;
+        let snapshot_bytes = serde_json::to_vec(snapshot)
+            .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?;
+        Ok(hash32(
+            b"veylith.node.checkpoint.v1",
+            &[&version.to_le_bytes(), &summary_bytes, &snapshot_bytes],
+        ))
+    }
+
+    /// Exports an authenticated bounded `CheckpointSyncBundle` (`GET /api/checkpoint`).
+    pub fn export_checkpoint_bundle(&self) -> Result<CheckpointSyncBundle, String> {
+        let snapshot = self.ledger.to_snapshot();
+        let summary = CheckpointStateSummary {
+            epoch: self.epoch,
+            next_round: self.next_round,
+            epoch_rounds: self.epoch_rounds,
+            accumulator_root: self.ledger.accumulator.root(),
+            poseidon2_root: self.ledger.poseidon2_accumulator.root(),
+            committed_output_count: snapshot.committed_outputs.len(),
+            spent_nullifier_count: snapshot.spent_nullifiers.len(),
+            shielded_pool_motes: snapshot.shielded_pool_motes,
+            transparent_pool_motes: snapshot.transparent_pool_motes,
+            burned_fees_motes: snapshot.burned_fees_motes,
+            last_wave_cert: self.last_wave_cert.clone(),
+        };
+        let bundle_digest =
+            Self::compute_checkpoint_bundle_digest(CHECKPOINT_BUNDLE_VERSION, &summary, &snapshot)?;
+        let bundle = CheckpointSyncBundle {
+            version: CHECKPOINT_BUNDLE_VERSION,
+            summary,
+            snapshot,
+            bundle_digest,
+        };
+        let encoded_len = serde_json::to_vec(&bundle)
+            .map_err(|e| format!("failed sizing checkpoint bundle: {e}"))?
+            .len();
+        if encoded_len > MAX_CHECKPOINT_BUNDLE_BYTES {
+            return Err(format!(
+                "checkpoint bundle size {encoded_len} exceeds maximum {MAX_CHECKPOINT_BUNDLE_BYTES}"
+            ));
+        }
+        Ok(bundle)
+    }
+
+    /// Verifies and imports an authenticated `CheckpointSyncBundle`, checking BLAKE3 digest,
+    /// genesis identity, `LedgerState::from_snapshot` supply/pool invariants, and committee stakes.
+    pub fn import_verified_checkpoint(
+        &mut self,
+        bundle: CheckpointSyncBundle,
+    ) -> Result<(), String> {
+        if bundle.version != CHECKPOINT_BUNDLE_VERSION {
+            return Err(format!("unsupported checkpoint version {}", bundle.version));
+        }
+        let encoded_len = serde_json::to_vec(&bundle)
+            .map_err(|e| format!("failed serializing checkpoint bundle: {e}"))?
+            .len();
+        if encoded_len > MAX_CHECKPOINT_BUNDLE_BYTES {
+            return Err(format!(
+                "checkpoint bundle size {encoded_len} exceeds maximum {MAX_CHECKPOINT_BUNDLE_BYTES}"
+            ));
+        }
+        let expected_digest = Self::compute_checkpoint_bundle_digest(
+            bundle.version,
+            &bundle.summary,
+            &bundle.snapshot,
+        )?;
+        if expected_digest != bundle.bundle_digest {
+            return Err(String::from("checkpoint bundle BLAKE3 digest mismatch"));
+        }
+        if bundle.summary.epoch_rounds != self.epoch_rounds {
+            return Err(format!(
+                "checkpoint epoch_rounds {} mismatches local {}",
+                bundle.summary.epoch_rounds, self.epoch_rounds
+            ));
+        }
+        if bundle.summary.epoch < self.epoch {
+            return Err(format!(
+                "checkpoint epoch {} precedes local epoch {}",
+                bundle.summary.epoch, self.epoch
+            ));
+        }
+        if bundle.summary.next_round > self.epoch_rounds {
+            return Err(format!(
+                "checkpoint next_round {} exceeds epoch_rounds {}",
+                bundle.summary.next_round, self.epoch_rounds
+            ));
+        }
+        if bundle.summary.committed_output_count != bundle.snapshot.committed_outputs.len()
+            || bundle.summary.spent_nullifier_count != bundle.snapshot.spent_nullifiers.len()
+            || bundle.summary.shielded_pool_motes != bundle.snapshot.shielded_pool_motes
+            || bundle.summary.transparent_pool_motes != bundle.snapshot.transparent_pool_motes
+            || bundle.summary.burned_fees_motes != bundle.snapshot.burned_fees_motes
+        {
+            return Err(String::from(
+                "checkpoint summary mismatches ledger snapshot",
+            ));
+        }
+        if bundle.snapshot.genesis != self.ledger.genesis
+            || bundle.snapshot.restitution.merkle_root != self.ledger.restitution.merkle_root
+        {
+            return Err(String::from(
+                "checkpoint genesis or restitution root mismatches local chain",
+            ));
+        }
+
+        let verified_ledger = LedgerState::from_snapshot(bundle.snapshot)
+            .map_err(|e| format!("checkpoint snapshot failed ledger verification: {e}"))?;
+        if verified_ledger.accumulator.root() != bundle.summary.accumulator_root
+            || verified_ledger.poseidon2_accumulator.root() != bundle.summary.poseidon2_root
+        {
+            return Err(String::from(
+                "checkpoint rebuilt accumulator root mismatches summary",
+            ));
+        }
+        let stake_epoch = verified_ledger
+            .stakes
+            .iter()
+            .map(|s| s.epoch)
+            .max()
+            .unwrap_or(1);
+        if stake_epoch != bundle.summary.epoch {
+            return Err(format!(
+                "checkpoint summary epoch {} mismatches ledger stake epoch {stake_epoch}",
+                bundle.summary.epoch
+            ));
+        }
+
+        let (committee, schedules) = BootstrappedChain::build_committee_and_schedules(
+            &verified_ledger,
+            bundle.summary.epoch,
+            self.epoch_rounds,
+            &self.validators,
+        )?;
+        Self::verify_stakes_match_committee(
+            &verified_ledger,
+            bundle.summary.epoch,
+            self.epoch_rounds,
+            &committee,
+        )?;
+        let dag = VeyDag::new(bundle.summary.epoch, self.epoch_rounds, committee)
+            .map_err(|e| format!("checkpoint DAG init failed: {e}"))?;
+
+        self.ledger = verified_ledger;
+        self.dag = dag;
+        self.epoch = bundle.summary.epoch;
+        self.next_round = bundle.summary.next_round;
+        self.confirm_until_round = bundle.summary.next_round;
+        self.schedules = schedules;
+        self.pending_remote_headers.clear();
+        self.executed_headers.clear();
+        self.executed_anchor_rounds.clear();
+        self.executed_anchor_count = 0;
+        self.pending_verified_txs.clear();
+        self.pending_tx_order.clear();
+        self.mempool_digests.clear();
+        self.mempool_set.clear();
+        self.last_wave_cert = bundle.summary.last_wave_cert;
+        self.needs_state_sync = false;
+        self.p2p_sync_gaps = 0;
+        if let Some(s) = &self.store {
+            s.save_ledger(&self.ledger)
+                .map_err(|e| format!("failed persisting imported checkpoint ledger: {e}"))?;
+        }
+        self.persist_consensus_checkpoint()?;
+        Ok(())
     }
 
     /// Returns the number of configured P2P peers (`0` when running standalone).
@@ -1199,9 +1604,12 @@ impl NodeEngine {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        let mut dag_headers: Vec<DagHeader> = self.dag.headers.values().cloned().collect();
-        dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment));
+        let mut dag_headers: Vec<DagHeader> =
+            self.dag.headers_by_digest.values().cloned().collect();
+        dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
         let executed_headers: Vec<[u8; 32]> = self.executed_headers.iter().copied().collect();
+        let executed_anchor_rounds: Vec<u64> =
+            self.executed_anchor_rounds.iter().copied().collect();
         let batch_manifests: Vec<BatchManifestEntry> = self
             .batch_manifest_order
             .iter()
@@ -1228,7 +1636,8 @@ impl NodeEngine {
             confirm_until_round: self.confirm_until_round,
             dag_headers,
             executed_headers,
-            executed_anchor_count: self.executed_anchor_count,
+            executed_anchor_count: self.executed_anchor_rounds.len(),
+            executed_anchor_rounds,
             batch_manifests,
             applied_tx_digests,
             discarded_tx_digests,
@@ -1237,6 +1646,7 @@ impl NodeEngine {
             transparent_history,
             round_log: self.round_log.clone(),
             faucet_next_nonce: self.faucet_next_nonce,
+            last_wave_cert: self.last_wave_cert.clone(),
         };
         let bytes = serde_json::to_vec(&state)
             .map_err(|e| format!("failed serializing consensus state: {e}"))?;
@@ -1291,10 +1701,160 @@ impl NodeEngine {
         (manifests, txs)
     }
 
+    fn build_wave_transition_row(
+        tx_digest: [u8; 32],
+        tx: &VeyTx,
+    ) -> Result<BatchTransitionRow, String> {
+        let nullifier_hash = match tx {
+            VeyTx::Shielded { inputs, .. } if inputs.len() == 1 => inputs[0].nullifier,
+            VeyTx::Shielded { inputs, .. } => {
+                let mut refs: Vec<&[u8]> = Vec::with_capacity(1 + inputs.len());
+                refs.push(&tx_digest);
+                for sp in inputs {
+                    refs.push(&sp.nullifier);
+                }
+                hash32(b"veylith.wave.nf.v1", &refs)
+            }
+            VeyTx::Mixed {
+                shielded_inputs, ..
+            } if shielded_inputs.len() == 1 => shielded_inputs[0].nullifier,
+            VeyTx::Mixed {
+                shielded_inputs, ..
+            } if !shielded_inputs.is_empty() => {
+                let mut refs: Vec<&[u8]> = Vec::with_capacity(1 + shielded_inputs.len());
+                refs.push(&tx_digest);
+                for sp in shielded_inputs {
+                    refs.push(&sp.nullifier);
+                }
+                hash32(b"veylith.wave.nf.v1", &refs)
+            }
+            VeyTx::RingShielded { inputs, .. } | VeyTx::Unshield { inputs, .. }
+                if inputs.len() == 1 =>
+            {
+                inputs[0].nullifier
+            }
+            VeyTx::RingShielded { inputs, .. } | VeyTx::Unshield { inputs, .. } => {
+                let mut refs: Vec<&[u8]> = Vec::with_capacity(1 + inputs.len());
+                refs.push(&tx_digest);
+                for sp in inputs {
+                    refs.push(&sp.nullifier);
+                }
+                hash32(b"veylith.wave.nf.v1", &refs)
+            }
+            VeyTx::Transparent { .. }
+            | VeyTx::Shield { .. }
+            | VeyTx::Mixed { .. }
+            | VeyTx::Slash { .. } => hash32(b"veylith.wave.tx_nf.v1", &[&tx_digest]),
+        };
+
+        let shielded_outputs: &[ShieldedOutput] = match tx {
+            VeyTx::Shielded { outputs, .. }
+            | VeyTx::RingShielded { outputs, .. }
+            | VeyTx::Shield { outputs, .. } => outputs.as_slice(),
+            VeyTx::Mixed {
+                shielded_outputs, ..
+            } => shielded_outputs.as_slice(),
+            VeyTx::Unshield {
+                shielded_change, ..
+            } => shielded_change.as_slice(),
+            VeyTx::Transparent { .. } | VeyTx::Slash { .. } => &[],
+        };
+        let output_commitment = if shielded_outputs.len() == 1 {
+            shielded_outputs[0].commitment_hash
+        } else if !shielded_outputs.is_empty() {
+            let mut refs: Vec<&[u8]> = Vec::with_capacity(1 + shielded_outputs.len());
+            refs.push(&tx_digest);
+            for out in shielded_outputs {
+                refs.push(&out.commitment_hash);
+            }
+            hash32(b"veylith.wave.cm.v1", &refs)
+        } else {
+            hash32(b"veylith.wave.tx_cm.v1", &[&tx_digest])
+        };
+
+        let (out_motes, fee_motes) = match tx {
+            VeyTx::Shielded { fee_motes, .. } | VeyTx::RingShielded { fee_motes, .. } => {
+                (0u64, *fee_motes)
+            }
+            VeyTx::Transparent {
+                outputs, fee_motes, ..
+            } => {
+                let mut sum = 0u64;
+                for o in outputs {
+                    sum = sum
+                        .checked_add(o.amount_motes)
+                        .ok_or_else(|| String::from("wave cert transparent out_motes overflow"))?;
+                }
+                (sum, *fee_motes)
+            }
+            VeyTx::Shield {
+                transparent_in_motes,
+                fee_motes,
+                ..
+            } => (
+                transparent_in_motes
+                    .checked_sub(*fee_motes)
+                    .ok_or_else(|| String::from("wave cert shield underflow"))?,
+                *fee_motes,
+            ),
+            VeyTx::Unshield {
+                transparent_outputs,
+                fee_motes,
+                ..
+            } => {
+                let mut sum = 0u64;
+                for o in transparent_outputs {
+                    sum = sum
+                        .checked_add(o.amount_motes)
+                        .ok_or_else(|| String::from("wave cert unshield out_motes overflow"))?;
+                }
+                (sum, *fee_motes)
+            }
+            VeyTx::Mixed {
+                transparent_in_motes,
+                transparent_out_motes,
+                fee_motes,
+                ..
+            } => {
+                let out = if *transparent_in_motes > 0 {
+                    transparent_in_motes.saturating_sub(*fee_motes)
+                } else {
+                    *transparent_out_motes
+                };
+                (out, *fee_motes)
+            }
+            VeyTx::Slash { .. } => (0u64, 0u64),
+        };
+
+        if out_motes >= MAX_OUT_MOTES {
+            return Err(format!(
+                "wave cert out_motes {out_motes} exceeds MAX_OUT_MOTES ({MAX_OUT_MOTES})"
+            ));
+        }
+        if fee_motes >= MAX_FEE_MOTES {
+            return Err(format!(
+                "wave cert fee_motes {fee_motes} exceeds MAX_FEE_MOTES ({MAX_FEE_MOTES})"
+            ));
+        }
+        let in_motes = out_motes
+            .checked_add(fee_motes)
+            .ok_or_else(|| String::from("wave cert in_motes overflow"))?;
+        Ok(BatchTransitionRow {
+            in_motes,
+            out_motes,
+            fee_motes,
+            nullifier_hash,
+            output_commitment,
+        })
+    }
+
     fn execute_committed_anchors(&mut self) -> Result<usize, String> {
         let mut executed_tx_total = 0usize;
-        while self.executed_anchor_count < self.dag.committed_anchors.len() {
-            let anchor = self.dag.committed_anchors[self.executed_anchor_count];
+        let anchors = self.dag.committed_anchors.clone();
+        for anchor in anchors {
+            if self.executed_anchor_rounds.contains(&anchor.round) {
+                continue;
+            }
             let history = self.dag.ordered_causal_history(anchor.digest);
             let mut pending_hdrs = Vec::with_capacity(history.len());
             for hdr_digest in history {
@@ -1324,7 +1884,10 @@ impl NodeEngine {
                 }
             }
 
+            let burned_before = self.ledger.burned_fees_motes;
+            let tips_before = self.ledger.validator_tips_motes;
             let mut wave_applied_txs = Vec::new();
+            let mut wave_cert_rows = Vec::new();
             let mut mempool_touched = false;
             for hdr in &pending_hdrs {
                 let hdr_digest = hdr.digest();
@@ -1349,7 +1912,8 @@ impl NodeEngine {
                         };
                         let slash_blocked = matches!(vtx.tx(), VeyTx::Slash { .. })
                             && self.active_validator_indices().len() <= 1;
-                        if slash_blocked
+                        if !self.allow_external_gossip_tx(vtx.tx())
+                            || slash_blocked
                             || self.ledger.validate_tx_fee(vtx.tx()).is_err()
                             || self.ledger.apply_verified_tx(&vtx).is_err()
                         {
@@ -1357,6 +1921,8 @@ impl NodeEngine {
                             continue;
                         }
                         let tx = vtx.into_tx();
+                        let row = Self::build_wave_transition_row(tx_d, &tx)?;
+                        wave_cert_rows.push(row);
                         let (kind, summary) = Self::summarize_tx(&tx);
                         self.record_applied_digest(tx_d);
                         self.push_tx_log_with_digest(
@@ -1383,13 +1949,76 @@ impl NodeEngine {
                 self.ledger
                     .fee_market
                     .update_after_block(wave_applied_txs.len());
+                let burned_fees_delta = self
+                    .ledger
+                    .burned_fees_motes
+                    .checked_sub(burned_before)
+                    .ok_or_else(|| String::from("wave burned fees delta underflow"))?;
+                let tips_delta = self
+                    .ledger
+                    .validator_tips_motes
+                    .checked_sub(tips_before)
+                    .ok_or_else(|| String::from("wave validator tips delta underflow"))?;
+                let wave_total_fees = burned_fees_delta
+                    .checked_add(tips_delta)
+                    .ok_or_else(|| String::from("wave total fees overflow"))?;
+                let row_fee_sum = wave_cert_rows.iter().try_fold(0u64, |acc, r| {
+                    acc.checked_add(r.fee_motes)
+                        .ok_or_else(|| String::from("wave cert fee sum overflow"))
+                })?;
+                if row_fee_sum != wave_total_fees {
+                    return Err(format!(
+                        "wave cert fee accounting mismatch: rows={row_fee_sum}, ledger_delta={wave_total_fees}"
+                    ));
+                }
+                let init_pool = self
+                    .ledger
+                    .shielded_pool_motes
+                    .checked_add(wave_total_fees)
+                    .filter(|&p| p < MAX_OUT_MOTES)
+                    .unwrap_or(wave_total_fees);
+                let init_burned = burned_before
+                    .checked_add(tips_before)
+                    .filter(|&b| {
+                        b.checked_add(wave_total_fees)
+                            .is_some_and(|f| f < MAX_OUT_MOTES)
+                    })
+                    .unwrap_or(0);
+                let (init_acc1, init_acc2) = self
+                    .last_wave_cert
+                    .as_ref()
+                    .map(|c| (c.final_acc1, c.final_acc2))
+                    .unwrap_or((0, 0));
+                let proof = prove_batch(
+                    &wave_cert_rows,
+                    init_pool,
+                    init_burned,
+                    init_acc1,
+                    init_acc2,
+                )
+                .map_err(|e| format!("wave STARK proving failed: {e}"))?;
+                verify_batch(&proof)
+                    .map_err(|e| format!("wave STARK self-verification failed: {e}"))?;
+                let proof_digest =
+                    encode_hex(&hash32(b"veylith.wave.stark.v1", &[&proof.proof_json]));
+                self.last_wave_cert = Some(WaveCertSummary {
+                    committed_round: anchor.round,
+                    tx_count: wave_applied_txs.len(),
+                    soundness_bits: CONJECTURED_SOUNDNESS_BITS,
+                    final_acc1: proof.public_inputs.final_acc1,
+                    final_acc2: proof.public_inputs.final_acc2,
+                    proof_bytes: proof.proof_bytes_len(),
+                    proof_digest,
+                    verified: true,
+                });
                 if let Some(s) = &self.store {
                     s.persist_batch(&self.ledger, &wave_applied_txs)
                         .map_err(|e| format!("failed persisting DAG anchor batch: {e}"))?;
                 }
                 executed_tx_total = executed_tx_total.saturating_add(wave_applied_txs.len());
             }
-            self.executed_anchor_count += 1;
+            self.executed_anchor_rounds.insert(anchor.round);
+            self.executed_anchor_count = self.executed_anchor_rounds.len();
         }
         Ok(executed_tx_total)
     }
@@ -1427,6 +2056,7 @@ impl NodeEngine {
         self.confirm_until_round = 0;
         self.pending_remote_headers.clear();
         self.executed_headers.clear();
+        self.executed_anchor_rounds.clear();
         self.executed_anchor_count = 0;
         self.signed_rounds.clear();
         let mut committee = Vec::new();
@@ -1469,6 +2099,7 @@ impl NodeEngine {
 
     fn rollover_epoch(&mut self) -> Result<(), String> {
         let _ = self.execute_committed_anchors();
+        self.persist_consensus_checkpoint()?;
         self.settle_completed_epoch_rewards()?;
         self.reset_epoch_dag_and_rotate()?;
         if let Some(s) = &self.store {
@@ -1541,6 +2172,7 @@ impl NodeEngine {
                 continue;
             };
             let d = DagHeader::compute_digest(
+                DAG_HEADER_SUITE_V1_TRAPDOOR,
                 self.epoch,
                 round,
                 &v.burn_commitment,
@@ -1563,14 +2195,14 @@ impl NodeEngine {
             let round_sig = v
                 .sign_round_header(sched, round, d)
                 .ok_or_else(|| String::from("header sign failed"))?;
-            let header = DagHeader {
-                epoch: self.epoch,
+            let header = DagHeader::new(
+                self.epoch,
                 round,
-                author_burn_commitment: v.burn_commitment,
-                parents: parents.clone(),
-                tx_batch_root: batch_root,
+                v.burn_commitment,
+                parents.clone(),
+                batch_root,
                 round_sig,
-            };
+            );
             self.dag
                 .insert_header(header.clone())
                 .map_err(|e| format!("dag insert failed: {e}"))?;
@@ -1909,7 +2541,7 @@ impl NodeEngine {
         self.push_tx_log(record);
     }
 
-    fn tx_digest(tx: &VeyTx) -> Result<[u8; 32], String> {
+    pub(crate) fn tx_digest(tx: &VeyTx) -> Result<[u8; 32], String> {
         let raw = tx.encode_binary();
         Ok(hash32(b"veylith.tx.id.v1", &[&raw]))
     }
@@ -2259,6 +2891,7 @@ impl NodeEngine {
         &mut self,
         verified: Vec<VerifiedCryptoTx>,
     ) -> (usize, PendingGossipBatch) {
+        let referenced = self.active_referenced_tx_digests();
         let mut admitted_digests = Vec::with_capacity(verified.len());
         for vtx in verified {
             let Ok(digest) = Self::tx_digest(vtx.tx()) else {
@@ -2269,17 +2902,29 @@ impl NodeEngine {
             {
                 continue;
             }
-            let admissible = self.allow_external_gossip_tx(vtx.tx())
-                && !(matches!(vtx.tx(), VeyTx::Slash { .. })
-                    && self.active_validator_indices().len() <= 1)
-                && self.ledger.check_verified_tx_admissible(&vtx).is_ok();
-            // Store every cryptographically valid unseen tx so headers in committed causal history never stall.
-            self.store_pending_tx(digest, vtx);
+            if !self.allow_external_gossip_tx(vtx.tx()) {
+                continue;
+            }
+            let slash_blocked = matches!(vtx.tx(), VeyTx::Slash { .. })
+                && self.active_validator_indices().len() <= 1;
+            let fee_ok = self.ledger.validate_tx_fee(vtx.tx()).is_ok();
+            let ledger_check = self.ledger.check_verified_tx_admissible(&vtx);
+            let admissible = !slash_blocked && fee_ok && ledger_check.is_ok();
             if admissible {
+                self.store_pending_tx(digest, vtx);
                 if self.validator_slots.is_some() {
                     self.enqueue_mempool_digest(digest);
                 }
                 admitted_digests.push(digest);
+            } else if referenced.contains(&digest) {
+                // Only cache inadmissible txs already named by a received manifest/header so waves cannot stall.
+                self.store_pending_tx(digest, vtx);
+            } else if matches!(
+                ledger_check,
+                Err(LedgerError::DuplicateNullifier | LedgerError::DuplicateNoteOutput)
+            ) {
+                // Record conflicting double-spend/replay digests compactly so late headers do not stall execution.
+                self.record_discarded_digest(digest);
             }
         }
 
@@ -2415,7 +3060,13 @@ impl NodeEngine {
                 )
             }
             NodeMode::Testnet => {
-                let from_pk = self.faucet_key.public_key();
+                let Some(faucet_key) = self.faucet_key.as_ref() else {
+                    return Err((
+                        "403 Forbidden",
+                        String::from("testnet faucet signing key is not configured on this node"),
+                    ));
+                };
+                let from_pk = faucet_key.public_key();
                 let ledger_nonce = self
                     .ledger
                     .transparent_accounts
@@ -2431,9 +3082,7 @@ impl NodeEngine {
                     &[out.commitment_hash],
                     fee_motes,
                 );
-                let (sig_r, sig_s) =
-                    self.faucet_key
-                        .sign(&mut OsRng, SHIELD_TX_SIG_DOMAIN, &binding);
+                let (sig_r, sig_s) = faucet_key.sign(&mut OsRng, SHIELD_TX_SIG_DOMAIN, &binding);
                 let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
                 (
                     VeyTx::Shield {
@@ -2781,12 +3430,13 @@ impl NodeEngine {
         )
         .ok_or_else(|| String::from("failed creating disclosure proof"))?;
 
-        let verified = verify_payment_disclosure(
+        let verified = verify_payment_disclosure_details(
             &indexed.output.stealth,
             &indexed.output.value_commit,
             auditor.as_bytes(),
             &proof,
-        );
+        )
+        .is_some_and(|d| d.recipient == proof.recipient && d.amount_motes == proof.amount_motes);
 
         Ok(DemoDiscloseResponse {
             verified,
@@ -2812,19 +3462,35 @@ impl NodeEngine {
             .committed_outputs
             .get(req.leaf_index)
             .ok_or_else(|| format!("unknown note leaf index {}", req.leaf_index))?;
-        let verified = req.proof.asset_id == indexed.output.asset_id
-            && verify_payment_disclosure(
-                &indexed.output.stealth,
-                &indexed.output.value_commit,
-                req.auditor.as_bytes(),
-                &req.proof,
-            );
-        Ok(VerifyDisclosureResponse {
-            verified,
-            leaf_index: req.leaf_index,
-            amount_motes: req.proof.amount_motes,
-            recipient_view_pk: encode_hex(&req.proof.recipient.view_pk),
-        })
+        let verified_details = (req.proof.asset_id == indexed.output.asset_id)
+            .then(|| {
+                verify_payment_disclosure_details(
+                    &indexed.output.stealth,
+                    &indexed.output.value_commit,
+                    req.auditor.as_bytes(),
+                    &req.proof,
+                )
+            })
+            .flatten();
+        if let Some(details) = verified_details {
+            Ok(VerifyDisclosureResponse {
+                verified: true,
+                leaf_index: req.leaf_index,
+                amount_motes: details.amount_motes,
+                recipient_view_pk: encode_hex(&details.recipient.view_pk),
+                recipient_spend_pk: encode_hex(&details.recipient.spend_pk),
+                recipient_address: format_stealth_address(&details.recipient),
+            })
+        } else {
+            Ok(VerifyDisclosureResponse {
+                verified: false,
+                leaf_index: req.leaf_index,
+                amount_motes: 0,
+                recipient_view_pk: String::new(),
+                recipient_spend_pk: String::new(),
+                recipient_address: String::new(),
+            })
+        }
     }
 
     /// Simulates a live Byzantine double-sign by an active validator and burns its confidential stake.
@@ -2860,14 +3526,14 @@ impl NodeEngine {
         let placeholder = v
             .sign_round_header(sched, target_round, [0u8; 32])
             .ok_or_else(|| String::from("failed signing conflict header"))?;
-        let mut evil = DagHeader {
-            epoch: self.epoch,
-            round: target_round,
-            author_burn_commitment: v.burn_commitment,
-            parents: existing.parents,
-            tx_batch_root: conflict_root,
-            round_sig: placeholder,
-        };
+        let mut evil = DagHeader::new(
+            self.epoch,
+            target_round,
+            v.burn_commitment,
+            existing.parents,
+            conflict_root,
+            placeholder,
+        );
         let d_evil = evil.digest();
         evil.round_sig = v
             .sign_round_header(sched, target_round, d_evil)
@@ -2997,6 +3663,7 @@ impl NodeEngine {
             wallets,
             recent_rounds: self.round_log.clone(),
             tx_log: self.tx_log.iter().cloned().collect(),
+            last_wave_cert: self.last_wave_cert.clone(),
         }
     }
 
@@ -3129,6 +3796,29 @@ impl NodeEngine {
     }
 }
 
+fn persist_peer_book_if_changed(
+    book_path: &Path,
+    p2p: &P2pNode,
+    last_saved: &mut Vec<std::net::SocketAddr>,
+) {
+    let mut peers = p2p.known_peers();
+    peers.sort_unstable();
+    peers.dedup();
+    if peers == *last_saved {
+        return;
+    }
+    let allow_loopback =
+        p2p.local_addr().ip().is_loopback() || peers.iter().any(|addr| addr.ip().is_loopback());
+    if let Err(err) = save_peer_book_filtered(book_path, &peers, None, allow_loopback) {
+        eprintln!(
+            "failed persisting peer book '{}': {err}",
+            book_path.display()
+        );
+    } else {
+        *last_saved = peers;
+    }
+}
+
 /// Spawns a background polling loop that verifies P2P txs in parallel outside locks and syncs multi-operator DAG headers.
 pub fn spawn_p2p_sync_loop(
     engine: Arc<RwLock<NodeEngine>>,
@@ -3139,8 +3829,14 @@ pub fn spawn_p2p_sync_loop(
         let mut manifest_cursor = 0usize;
         let mut hdr_cursor = 0usize;
         let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
+        let mut last_peer_check = Instant::now() - Duration::from_secs(5);
+        let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
         while !shutdown.load(Ordering::Acquire) {
-            let p2p_opt = engine.read().ok().and_then(|e| e.p2p_node());
+            let (p2p_opt, book_path_opt) = engine
+                .read()
+                .ok()
+                .map(|e| (e.p2p_node(), e.peer_book_path().map(Path::to_path_buf)))
+                .unwrap_or((None, None));
             if let Some(p2p) = p2p_opt {
                 let (raw_txs, next_tx_cursor, tx_dropped) =
                     p2p.received_txs_since_with_cursor(tx_cursor);
@@ -3220,8 +3916,13 @@ pub fn spawn_p2p_sync_loop(
                 if !rebroadcast_txs.is_empty() {
                     p2p.rebroadcast_txs(&rebroadcast_txs);
                 }
-                for tx in outgoing_txs {
-                    let _ = p2p.submit_local_tx(tx);
+                if !outgoing_txs.is_empty() {
+                    // Broadcast slash proofs directly as well as registering them locally so
+                    // Dandelion stem embargo cannot delay equivocation punishment.
+                    p2p.rebroadcast_txs(&outgoing_txs);
+                    for tx in outgoing_txs {
+                        let _ = p2p.submit_local_tx(tx);
+                    }
                 }
                 for (batch_root, tx_digests) in outgoing_manifests {
                     let _ = p2p.broadcast_manifest(batch_root, tx_digests);
@@ -3229,8 +3930,19 @@ pub fn spawn_p2p_sync_loop(
                 for hdr in outgoing_hdrs {
                     let _ = p2p.broadcast_header(hdr);
                 }
+                if let Some(ref book_path) = book_path_opt {
+                    if last_peer_check.elapsed() >= Duration::from_millis(500) {
+                        persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);
+                        last_peer_check = Instant::now();
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Ok(guard) = engine.read() {
+            if let (Some(p2p), Some(book_path)) = (guard.p2p_node(), guard.peer_book_path()) {
+                persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);
+            }
         }
     })
 }

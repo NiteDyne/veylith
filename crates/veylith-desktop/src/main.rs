@@ -45,7 +45,7 @@ pub(crate) enum WorkerEvent {
     FaucetDone(Result<(u64, SyncSnapshot), String>),
     SendDone(Result<(u64, String, SyncSnapshot), String>),
     ProofCreated(Result<(usize, String, PaymentDisclosureProof), String>),
-    ProofVerified(Result<(bool, usize, u64), String>),
+    ProofVerified(Result<(bool, usize, u64, String), String>),
 }
 
 struct DesktopCliConfig {
@@ -398,10 +398,13 @@ impl VeylithApp {
                         self.set_status("Receipt created and ready to share.", false);
                     }
                     WorkerEvent::ProofCreated(Err(e)) => self.set_status(friendly_error(e), true),
-                    WorkerEvent::ProofVerified(Ok((valid, _leaf, motes))) => {
+                    WorkerEvent::ProofVerified(Ok((valid, _leaf, motes, recipient_address))) => {
                         if valid {
                             self.set_status(
-                                format!("Verified receipt for {}.", format_vylt(motes)),
+                                format!(
+                                    "Verified receipt for {} ({recipient_address}).",
+                                    format_vylt(motes)
+                                ),
                                 false,
                             );
                         } else {

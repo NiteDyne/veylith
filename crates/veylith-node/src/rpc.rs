@@ -108,8 +108,12 @@ pub fn node_route_max_body_bytes(path: &str) -> usize {
     }
 }
 
-fn dispatch_node_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
-    if let Err((status_line, msg)) = http::validate_post_security(req) {
+fn dispatch_node_rpc(
+    req: &http::HttpRequest,
+    engine: &Arc<RwLock<NodeEngine>>,
+    allowed_hosts: &[String],
+) -> RpcReply {
+    if let Err((status_line, msg)) = http::validate_post_security_with_hosts(req, allowed_hosts) {
         return RpcReply::json_err(status_code_from_line(status_line), status_line, msg);
     }
 
@@ -245,6 +249,15 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<RwLock<NodeEngine>>) -
                 return RpcReply::poisoned_lock();
             };
             RpcReply::json_ok(&guard.list_bridges())
+        }
+        "/api/checkpoint" => {
+            let Ok(guard) = engine.read() else {
+                return RpcReply::poisoned_lock();
+            };
+            match guard.export_checkpoint_bundle() {
+                Ok(bundle) => RpcReply::json_ok(&bundle),
+                Err(e) => RpcReply::json_err(500, "500 Internal Server Error", &e),
+            }
         }
         _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),
     }
@@ -669,10 +682,13 @@ fn handle_node_ws_upgrade(
     let mut consecutive_pings = 0usize;
 
     loop {
-        if ws_started.elapsed() >= http::WS_MAX_CONN_LIFETIME {
+        let elapsed = ws_started.elapsed();
+        if elapsed >= http::WS_MAX_CONN_LIFETIME {
             let _ = http::ws::write_ws_frame(stream, http::ws::OP_CLOSE, &[], None);
             break;
         }
+        let rem_lifetime = http::WS_MAX_CONN_LIFETIME.saturating_sub(elapsed);
+        let _ = stream.set_read_timeout(Some(http::WS_IDLE_TIMEOUT.min(rem_lifetime)));
         let Ok(frame) = http::ws::read_ws_frame(stream, MAX_HTTP_BODY_BYTES, true) else {
             break;
         };
@@ -729,7 +745,7 @@ fn handle_node_ws_upgrade(
                                     body: inner_body,
                                     peer_addr: origin_peer,
                                 };
-                                dispatch_node_rpc(&inner_req, engine)
+                                dispatch_node_rpc(&inner_req, engine, allowed_hosts)
                             }
                         }
                         Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
@@ -763,7 +779,7 @@ fn handle_node_request(
     if req.method == "GET" && req.path == "/api/ws" {
         return handle_node_ws_upgrade(&req, stream, engine, allowed_hosts);
     }
-    let reply = dispatch_node_rpc(&req, engine);
+    let reply = dispatch_node_rpc(&req, engine, allowed_hosts);
     http::write_http_response(stream, reply.status_line, reply.content_type, &reply.body)
 }
 

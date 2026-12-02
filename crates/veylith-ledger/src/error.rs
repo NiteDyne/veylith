@@ -46,6 +46,24 @@ pub enum LedgerError {
     },
     InvalidTransparentSignature,
     InvalidTransparentAddress,
+    UnsupportedCryptoSuite(u8),
+    ShieldedPoolFrozen,
+    ShieldedPoolNotFrozen,
+    DuplicateRecoveryCommitment,
+    InvalidRecoveryCommitment,
+    UnknownRecoveryCommitment,
+    RecoveryCommitmentAlreadyClaimed,
+    InsufficientValidatorSelfBond,
+    ValidatorAlreadyRegistered,
+    UnknownValidatorBond,
+    ValidatorUnbonding,
+    ValidatorNotUnbonding,
+    UnbondingPeriodNotElapsed {
+        unlock_epoch: u64,
+        current_epoch: u64,
+    },
+    DelegationCapExceeded,
+    ExceedsEcosystemInfraVault,
     CorruptSnapshot(&'static str),
 }
 
@@ -62,6 +80,16 @@ impl fmt::Display for LedgerError {
             Self::InvalidTransparentNonce { expected, got } => write!(
                 f,
                 "transparent account nonce mismatch: expected {expected}, got {got}"
+            ),
+            Self::UnsupportedCryptoSuite(suite) => {
+                write!(f, "unsupported transaction crypto suite: 0x{suite:02x}")
+            }
+            Self::UnbondingPeriodNotElapsed {
+                unlock_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "validator unbonding locked until epoch {unlock_epoch} (current epoch {current_epoch})"
             ),
             Self::CorruptSnapshot(reason) => f.write_str(reason),
             _ => {
@@ -125,8 +153,37 @@ impl fmt::Display for LedgerError {
                     Self::InvalidTransparentAddress => {
                         "invalid or identity transparent account public key"
                     }
+                    Self::ShieldedPoolFrozen => {
+                        "shielded pool is frozen by emergency quantum guardrail"
+                    }
+                    Self::ShieldedPoolNotFrozen => "shielded pool is not frozen",
+                    Self::DuplicateRecoveryCommitment => "PQ recovery commitment already registered",
+                    Self::InvalidRecoveryCommitment => "PQ recovery commitment cannot be all-zero",
+                    Self::UnknownRecoveryCommitment => {
+                        "PQ recovery preimage does not match any registered commitment"
+                    }
+                    Self::RecoveryCommitmentAlreadyClaimed => {
+                        "PQ recovery commitment already claimed"
+                    }
+                    Self::InsufficientValidatorSelfBond => {
+                        "validator self-bond is below MIN_VALIDATOR_SELF_BOND_VYLT"
+                    }
+                    Self::ValidatorAlreadyRegistered => {
+                        "validator bond or burn commitment already registered"
+                    }
+                    Self::UnknownValidatorBond => "validator bond not found",
+                    Self::ValidatorUnbonding => "validator bond is currently unbonding",
+                    Self::ValidatorNotUnbonding => "validator bond has not requested unbonding",
+                    Self::DelegationCapExceeded => {
+                        "delegation exceeds MAX_DELEGATION_MULTIPLE times validator self-bond"
+                    }
+                    Self::ExceedsEcosystemInfraVault => {
+                        "grant exceeds remaining ecosystem_infra_remaining_motes"
+                    }
                     Self::FeeBelowBaseFee { .. }
                     | Self::InvalidTransparentNonce { .. }
+                    | Self::UnsupportedCryptoSuite(_)
+                    | Self::UnbondingPeriodNotElapsed { .. }
                     | Self::CorruptSnapshot(_) => "",
                 };
                 f.write_str(msg)

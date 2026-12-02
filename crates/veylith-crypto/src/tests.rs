@@ -217,7 +217,7 @@ fn payment_disclosure_proves_amount_and_recipient_without_leaking_keys() {
     bad_amount.amount_motes = amount + 1;
     assert!(!verify_payment_disclosure(&out, &commit, ctx, &bad_amount));
 
-    let mut bad_recipient = recv_proof;
+    let mut bad_recipient = recv_proof.clone();
     bad_recipient.recipient = carol.address();
     assert!(!verify_payment_disclosure(
         &out,
@@ -225,6 +225,63 @@ fn payment_disclosure_proves_amount_and_recipient_without_leaking_keys() {
         ctx,
         &bad_recipient
     ));
+
+    // Recipient-bound verification checks both view_pk and spend_pk.
+    let details = verify_payment_disclosure_details(&out, &commit, ctx, &recv_proof)
+        .expect("verified details");
+    assert_eq!(details.recipient, bob.address());
+    assert_eq!(details.amount_motes, amount);
+    assert!(verify_payment_disclosure_for_recipient(
+        &out,
+        &commit,
+        &bob.address(),
+        ctx,
+        &send_proof
+    )
+    .is_some());
+    assert!(verify_payment_disclosure_for_recipient(
+        &out,
+        &commit,
+        &carol.address(),
+        ctx,
+        &send_proof
+    )
+    .is_none());
+
+    // Rogue-spend_pk spoofing: sender constructs an output with victim's view_pk paired with an
+    // unspendable spend_pk = P - H(r * victim.view_pk, idx) * G. Recipient-bound verification
+    // rejects it because full (view_pk, spend_pk) does not match victim.address().
+    let attacker_spend = random_nonzero_scalar(&mut rng);
+    let rogue_addr = StealthAddress {
+        view_pk: carol.address().view_pk,
+        spend_pk: RistrettoPoint::mul_base(&attacker_spend)
+            .compress()
+            .to_bytes(),
+    };
+    let (rogue_out, _) = derive_stealth_output(&rogue_addr, tx_sk, 2).unwrap();
+    let rogue_proof = prove_payment_disclosure_as_sender(
+        &mut rng,
+        tx_sk,
+        &rogue_addr,
+        &rogue_out,
+        &commit,
+        amount,
+        blind,
+        ctx,
+    )
+    .expect("sender rogue proof");
+    let rogue_verified = verify_payment_disclosure_details(&rogue_out, &commit, ctx, &rogue_proof)
+        .expect("details verify against rogue_addr");
+    assert_eq!(rogue_verified.recipient.view_pk, carol.address().view_pk);
+    assert_ne!(rogue_verified.recipient.spend_pk, carol.address().spend_pk);
+    assert!(verify_payment_disclosure_for_recipient(
+        &rogue_out,
+        &commit,
+        &carol.address(),
+        ctx,
+        &rogue_proof
+    )
+    .is_none());
 }
 
 #[test]
@@ -963,4 +1020,449 @@ fn non_ascii_and_signed_hex_inputs_never_panic() {
         let uri = format!("VYLT:{raw}");
         assert!(PaymentUri::parse(&uri).is_err());
     }
+}
+
+#[test]
+fn pq_hybrid_kem_roundtrip_serialization_and_zeroize() {
+    use serde::de::value::{Error as SerdeValueError, SeqDeserializer};
+    use serde::Deserialize;
+
+    let mut rng = DeterministicRng::from_seed(2_026_001);
+    assert_eq!(CRYPTO_SUITE_V1_RISTRETTO, 0x01);
+    assert_eq!(CRYPTO_SUITE_PQ0_HYBRID_MLKEM768, 0x02);
+    assert_eq!(
+        validate_crypto_suite(CRYPTO_SUITE_V1_RISTRETTO),
+        Ok(CRYPTO_SUITE_V1_RISTRETTO)
+    );
+    assert_eq!(
+        validate_crypto_suite(CRYPTO_SUITE_PQ0_HYBRID_MLKEM768),
+        Ok(CRYPTO_SUITE_PQ0_HYBRID_MLKEM768)
+    );
+    assert_eq!(
+        validate_crypto_suite(0x99),
+        Err(PqKemError::UnsupportedCryptoSuite(0x99))
+    );
+
+    let kp = HybridKemKeypair::generate(&mut rng).expect("generate hybrid KEM keypair");
+    let pk = kp.public_key();
+    let pk_bytes = pk.to_bytes();
+    assert_eq!(pk_bytes.len(), HYBRID_KEM_PUBLIC_KEY_LEN);
+    assert_eq!(pk.to_byte_array().as_slice(), pk_bytes.as_slice());
+    let pk_decoded = HybridKemPublicKey::from_bytes(&pk_bytes).expect("decode hybrid pk");
+    assert_eq!(pk_decoded, pk);
+
+    let sk_bytes = kp.to_secret_bytes();
+    assert_eq!(sk_bytes.len(), HYBRID_KEM_SECRET_KEY_LEN);
+    let kp_restored =
+        HybridKemKeypair::from_secret_bytes(sk_bytes.as_slice()).expect("restore hybrid sk");
+    assert_eq!(kp_restored.public_key(), pk);
+
+    let (ss_enc, ct) = pk.encapsulate(&mut rng).expect("encapsulate hybrid KEM");
+    let ct_bytes = ct.to_bytes();
+    assert_eq!(ct_bytes.len(), HYBRID_KEM_CIPHERTEXT_LEN);
+    assert_eq!(ct.to_byte_array().as_slice(), ct_bytes.as_slice());
+    let ct_decoded = HybridKemCiphertext::from_bytes(&ct_bytes).expect("decode hybrid ct");
+    assert_eq!(ct_decoded, ct);
+
+    let ss_dec = kp.decapsulate(&ct_decoded).expect("decapsulate original");
+    let ss_dec_restored = kp_restored
+        .decapsulate(&ct_decoded)
+        .expect("decapsulate restored");
+    assert_eq!(*ss_enc, *ss_dec);
+    assert_eq!(*ss_enc, *ss_dec_restored);
+    assert_ne!(*ss_enc, [0u8; HYBRID_KEM_SHARED_SECRET_LEN]);
+
+    // Deterministic seed keypair matches across invocations and differs across distinct seeds.
+    let seed_a = [0x5Au8; 32];
+    let seed_b = [0x5Bu8; 32];
+    let det_a = HybridKemKeypair::from_seed(&seed_a).expect("det keygen A");
+    let det_b = HybridKemKeypair::from_seed(&seed_a).expect("det keygen B");
+    let det_c = HybridKemKeypair::from_seed(&seed_b).expect("det keygen C");
+    assert_eq!(det_a.public_key(), det_b.public_key());
+    assert_eq!(*det_a.to_secret_bytes(), *det_b.to_secret_bytes());
+    assert_ne!(det_a.public_key(), det_c.public_key());
+
+    // Serde Deserialize validates canonical public key and ciphertext byte sequences.
+    let pk_de: SeqDeserializer<_, SerdeValueError> =
+        SeqDeserializer::new(pk.to_bytes().into_iter());
+    assert_eq!(
+        HybridKemPublicKey::deserialize(pk_de).expect("serde pk"),
+        pk
+    );
+    let ct_de: SeqDeserializer<_, SerdeValueError> =
+        SeqDeserializer::new(ct.to_bytes().into_iter());
+    assert_eq!(
+        HybridKemCiphertext::deserialize(ct_de).expect("serde ct"),
+        ct
+    );
+
+    // Zeroize wipes secret key material and prevents subsequent decapsulation.
+    let mut wiped = kp;
+    wiped.zeroize();
+    assert_eq!(*wiped.to_secret_bytes(), [0u8; HYBRID_KEM_SECRET_KEY_LEN]);
+    assert_eq!(wiped.decapsulate(&ct), Err(PqKemError::InvalidX25519Key));
+}
+
+#[test]
+fn pq_hybrid_kem_rejects_wrong_key_tampered_ciphertext_and_low_order_points() {
+    let mut rng = DeterministicRng::from_seed(2_026_002);
+    let alice = HybridKemKeypair::generate(&mut rng).expect("alice keygen");
+    let bob = HybridKemKeypair::generate(&mut rng).expect("bob keygen");
+
+    let pk = alice.public_key();
+    let (ss_enc, ct) = pk.encapsulate(&mut rng).expect("encapsulate");
+
+    // Wrong recipient secret key produces an independent non-matching shared secret.
+    let ss_wrong = bob.decapsulate(&ct).expect("implicit rejection decaps");
+    assert_ne!(*ss_wrong, *ss_enc);
+
+    // Tampered X25519 ciphertext byte changes the derived shared secret.
+    let mut bad_x25519_ct = ct.to_bytes();
+    bad_x25519_ct[0] ^= 0x01;
+    let bad_x25519_ct =
+        HybridKemCiphertext::from_bytes(&bad_x25519_ct).expect("parse tampered x25519 ct");
+    let ss_bad_x = alice
+        .decapsulate(&bad_x25519_ct)
+        .expect("decaps tampered x25519 ct");
+    assert_ne!(*ss_bad_x, *ss_enc);
+
+    // Tampered ML-KEM-768 ciphertext byte triggers implicit rejection and KDF mismatch.
+    let mut bad_mlkem_ct = ct.to_bytes();
+    bad_mlkem_ct[X25519_CIPHERTEXT_LEN + 17] ^= 0x80;
+    let bad_mlkem_ct =
+        HybridKemCiphertext::from_bytes(&bad_mlkem_ct).expect("parse tampered mlkem ct");
+    let ss_bad_ml = alice
+        .decapsulate(&bad_mlkem_ct)
+        .expect("decaps tampered mlkem ct");
+    assert_ne!(*ss_bad_ml, *ss_enc);
+
+    // All-zero X25519 public key and ciphertext bytes are rejected immediately.
+    let mut zero_pk_bytes = pk.to_bytes();
+    zero_pk_bytes[..X25519_PUBLIC_KEY_LEN].fill(0);
+    assert_eq!(
+        HybridKemPublicKey::from_bytes(&zero_pk_bytes),
+        Err(PqKemError::InvalidX25519Key)
+    );
+    assert_eq!(
+        HybridKemPublicKey::from_parts([0u8; 32], *pk.mlkem768_bytes()),
+        Err(PqKemError::InvalidX25519Key)
+    );
+
+    // Non-canonical zero mod p (p = 2^255 - 19) is also rejected in constant time.
+    let p_bytes: [u8; 32] = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    assert_eq!(
+        HybridKemPublicKey::from_parts(p_bytes, *pk.mlkem768_bytes()),
+        Err(PqKemError::InvalidX25519Key)
+    );
+
+    let mut zero_ct_bytes = ct.to_bytes();
+    zero_ct_bytes[..X25519_CIPHERTEXT_LEN].fill(0);
+    assert_eq!(
+        HybridKemCiphertext::from_bytes(&zero_ct_bytes),
+        Err(PqKemError::InvalidX25519Key)
+    );
+
+    // Low-order Curve25519 points (u = 1, u = p - 1, order-8 point) produce all-zero shared secret
+    // under clamped scalar multiplication and must be rejected in constant time.
+    let mut u_one = [0u8; 32];
+    u_one[0] = 1;
+    let u_p_minus_1: [u8; 32] = [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    let u_order8: [u8; 32] = [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ];
+
+    for low_order in [u_one, u_p_minus_1, u_order8] {
+        let low_pk = HybridKemPublicKey::from_parts(low_order, *pk.mlkem768_bytes())
+            .expect("construct low-order pk");
+        assert_eq!(
+            low_pk.encapsulate(&mut rng),
+            Err(PqKemError::LowOrderSharedSecret)
+        );
+
+        let low_ct = HybridKemCiphertext::from_parts(low_order, *ct.mlkem768_bytes())
+            .expect("construct low-order ct");
+        assert_eq!(
+            alice.decapsulate(&low_ct),
+            Err(PqKemError::LowOrderSharedSecret)
+        );
+    }
+}
+
+#[test]
+fn pq_hybrid_kem_rejects_malformed_lengths_invalid_mlkem_and_checks_domain_separation() {
+    use serde::de::value::{Error as SerdeValueError, SeqDeserializer};
+    use serde::Deserialize;
+
+    let mut rng = DeterministicRng::from_seed(2_026_003);
+    let kp = HybridKemKeypair::generate(&mut rng).expect("keygen");
+    let pk = kp.public_key();
+    let (ss_enc, ct) = pk.encapsulate(&mut rng).expect("encapsulate");
+
+    // Malformed public key lengths.
+    assert_eq!(
+        HybridKemPublicKey::from_bytes(&[]),
+        Err(PqKemError::InvalidPublicKeyLength {
+            expected: HYBRID_KEM_PUBLIC_KEY_LEN,
+            actual: 0,
+        })
+    );
+    assert_eq!(
+        HybridKemPublicKey::from_bytes(&pk.to_bytes()[..HYBRID_KEM_PUBLIC_KEY_LEN - 1]),
+        Err(PqKemError::InvalidPublicKeyLength {
+            expected: HYBRID_KEM_PUBLIC_KEY_LEN,
+            actual: HYBRID_KEM_PUBLIC_KEY_LEN - 1,
+        })
+    );
+    let mut oversized_pk = pk.to_bytes();
+    oversized_pk.push(0x42);
+    assert_eq!(
+        HybridKemPublicKey::from_bytes(&oversized_pk),
+        Err(PqKemError::InvalidPublicKeyLength {
+            expected: HYBRID_KEM_PUBLIC_KEY_LEN,
+            actual: HYBRID_KEM_PUBLIC_KEY_LEN + 1,
+        })
+    );
+
+    // Malformed ciphertext lengths.
+    assert_eq!(
+        HybridKemCiphertext::from_bytes(&[]),
+        Err(PqKemError::InvalidCiphertextLength {
+            expected: HYBRID_KEM_CIPHERTEXT_LEN,
+            actual: 0,
+        })
+    );
+    assert_eq!(
+        HybridKemCiphertext::from_bytes(&ct.to_bytes()[..HYBRID_KEM_CIPHERTEXT_LEN - 1]),
+        Err(PqKemError::InvalidCiphertextLength {
+            expected: HYBRID_KEM_CIPHERTEXT_LEN,
+            actual: HYBRID_KEM_CIPHERTEXT_LEN - 1,
+        })
+    );
+    let mut oversized_ct = ct.to_bytes();
+    oversized_ct.push(0x42);
+    assert_eq!(
+        HybridKemCiphertext::from_bytes(&oversized_ct),
+        Err(PqKemError::InvalidCiphertextLength {
+            expected: HYBRID_KEM_CIPHERTEXT_LEN,
+            actual: HYBRID_KEM_CIPHERTEXT_LEN + 1,
+        })
+    );
+
+    // Malformed secret key lengths, zero X25519 sk, and corrupted ML-KEM sk digest.
+    let sk_bytes = kp.to_secret_bytes();
+    assert_eq!(
+        HybridKemKeypair::from_secret_bytes(&sk_bytes[..HYBRID_KEM_SECRET_KEY_LEN - 1])
+            .unwrap_err(),
+        PqKemError::InvalidSecretKeyLength {
+            expected: HYBRID_KEM_SECRET_KEY_LEN,
+            actual: HYBRID_KEM_SECRET_KEY_LEN - 1,
+        }
+    );
+    let mut zero_x_sk = *sk_bytes;
+    zero_x_sk[..X25519_SECRET_KEY_LEN].fill(0);
+    assert_eq!(
+        HybridKemKeypair::from_secret_bytes(&zero_x_sk).unwrap_err(),
+        PqKemError::InvalidX25519Key
+    );
+    let mut bad_mlkem_sk = *sk_bytes;
+    bad_mlkem_sk[HYBRID_KEM_SECRET_KEY_LEN - 40] ^= 0x01;
+    assert_eq!(
+        HybridKemKeypair::from_secret_bytes(&bad_mlkem_sk).unwrap_err(),
+        PqKemError::InvalidMlKemSecretKey
+    );
+
+    // Out-of-range FIPS 203 ML-KEM-768 encapsulation key coefficients (>= q = 3329) are rejected.
+    let mut bad_mlkem_pk = [0xffu8; MLKEM768_PUBLIC_KEY_LEN];
+    bad_mlkem_pk[MLKEM768_PUBLIC_KEY_LEN - 32..].copy_from_slice(&[0x11; 32]);
+    assert_eq!(
+        HybridKemPublicKey::from_parts(*pk.x25519_bytes(), bad_mlkem_pk),
+        Err(PqKemError::InvalidMlKemPublicKey)
+    );
+
+    // Serde rejects malformed length payloads.
+    let bad_pk_de: SeqDeserializer<_, SerdeValueError> =
+        SeqDeserializer::new(vec![1u8; 100].into_iter());
+    assert!(HybridKemPublicKey::deserialize(bad_pk_de).is_err());
+    let bad_ct_de: SeqDeserializer<_, SerdeValueError> =
+        SeqDeserializer::new(vec![1u8; 100].into_iter());
+    assert!(HybridKemCiphertext::deserialize(bad_ct_de).is_err());
+
+    // Domain separation: HYBRID_KEM_KDF_DOMAIN binds public keys, ciphertexts, and suite byte.
+    assert_eq!(HYBRID_KEM_KDF_DOMAIN, b"veylith.pq0.hybrid-kem.v1");
+    let alt_domain_digest = hash32(
+        b"veylith.pq0.hybrid-kem.alt",
+        &[
+            &[CRYPTO_SUITE_PQ0_HYBRID_MLKEM768],
+            pk.x25519_bytes(),
+            pk.mlkem768_bytes(),
+            ct.x25519_bytes(),
+            ct.mlkem768_bytes(),
+        ],
+    );
+    assert_ne!(*ss_enc, alt_domain_digest);
+}
+
+#[test]
+fn pq_hybrid_stealth_derivation_recovery_memo_and_domain_separation() {
+    let mut rng = DeterministicRng::from_seed(2_026_004);
+    let recipient_stealth = StealthKeypair::generate(&mut rng);
+    let recipient_addr = recipient_stealth.address();
+    let recipient_kem = HybridKemKeypair::generate(&mut rng).expect("recipient kem keygen");
+    let wrong_stealth = StealthKeypair::generate(&mut rng);
+    let wrong_kem = HybridKemKeypair::generate(&mut rng).expect("wrong kem keygen");
+
+    let tx_secret = random_nonzero_scalar(&mut rng);
+    let derived = derive_hybrid_stealth_secret(
+        &mut rng,
+        &recipient_addr,
+        &recipient_kem.public_key(),
+        tx_secret,
+        7,
+    )
+    .expect("derive hybrid stealth secret");
+
+    let recovered = recover_hybrid_stealth_secret(
+        &recipient_stealth,
+        &recipient_kem,
+        &derived.output,
+        &derived.kem_ciphertext,
+    )
+    .expect("recover hybrid stealth secret");
+
+    assert_eq!(recovered.shared_secret(), derived.shared_secret());
+    assert_eq!(recovered.shared_scalar(), derived.shared_scalar());
+    assert_eq!(
+        RistrettoPoint::mul_base(&recovered.one_time_spend_sk())
+            .compress()
+            .to_bytes(),
+        derived.output.output_pubkey
+    );
+
+    // Hybrid stealth scalar binds with existing note memo encryption without altering v1.
+    let blinding = random_nonzero_scalar(&mut rng);
+    let memo = encrypt_note_memo(
+        derived.shared_scalar(),
+        &derived.output,
+        42_000_000_000,
+        blinding,
+        "pq0-hybrid-stealth-memo",
+    );
+    let plain = decrypt_note_memo(recovered.shared_scalar(), &derived.output, &memo)
+        .expect("decrypt hybrid stealth memo");
+    assert_eq!(plain.value_motes, 42_000_000_000);
+    assert_eq!(plain.blinding, blinding);
+    assert_eq!(plain.note_text, "pq0-hybrid-stealth-memo");
+
+    // Existing v1 DKSAP-v2 derivation remains operational and domain-separated from hybrid PQ-0.
+    let (v1_out, v1_shared) =
+        derive_stealth_output(&recipient_addr, tx_secret, 7).expect("v1 stealth derive");
+    assert_ne!(v1_shared, derived.shared_scalar());
+    assert_ne!(v1_out.output_pubkey, derived.output.output_pubkey);
+    let (v1_spend, v1_rec) = recipient_stealth
+        .recover_output(&v1_out)
+        .expect("v1 stealth recover");
+    assert_eq!(v1_rec, v1_shared);
+    assert_eq!(
+        RistrettoPoint::mul_base(&v1_spend).compress().to_bytes(),
+        v1_out.output_pubkey
+    );
+
+    // Reject wrong stealth keys, wrong KEM keys, tampered ciphertexts, and swapped output index.
+    assert_eq!(
+        recover_hybrid_stealth_secret(
+            &wrong_stealth,
+            &recipient_kem,
+            &derived.output,
+            &derived.kem_ciphertext,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
+    assert_eq!(
+        recover_hybrid_stealth_secret(
+            &recipient_stealth,
+            &wrong_kem,
+            &derived.output,
+            &derived.kem_ciphertext,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
+
+    let mut bad_ct_x = derived.kem_ciphertext.to_bytes();
+    bad_ct_x[3] ^= 0x04;
+    let bad_ct_x = HybridKemCiphertext::from_bytes(&bad_ct_x).expect("bad ct x25519");
+    assert_eq!(
+        recover_hybrid_stealth_secret(
+            &recipient_stealth,
+            &recipient_kem,
+            &derived.output,
+            &bad_ct_x,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
+
+    let mut bad_ct_ml = derived.kem_ciphertext.to_bytes();
+    bad_ct_ml[X25519_CIPHERTEXT_LEN + 9] ^= 0x20;
+    let bad_ct_ml = HybridKemCiphertext::from_bytes(&bad_ct_ml).expect("bad ct mlkem");
+    assert_eq!(
+        recover_hybrid_stealth_secret(
+            &recipient_stealth,
+            &recipient_kem,
+            &derived.output,
+            &bad_ct_ml,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
+
+    let mut bad_idx_out = derived.output;
+    bad_idx_out.output_index = 8;
+    assert_eq!(
+        recover_hybrid_stealth_secret(
+            &recipient_stealth,
+            &recipient_kem,
+            &bad_idx_out,
+            &derived.kem_ciphertext,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
+
+    // Reject zero tx_secret and identity stealth points.
+    assert_eq!(
+        derive_hybrid_stealth_secret(
+            &mut rng,
+            &recipient_addr,
+            &recipient_kem.public_key(),
+            Scalar::ZERO,
+            0,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
+    let mut bad_addr = recipient_addr;
+    bad_addr.view_pk = RistrettoPoint::default().compress().to_bytes();
+    assert_eq!(
+        derive_hybrid_stealth_secret(
+            &mut rng,
+            &bad_addr,
+            &recipient_kem.public_key(),
+            tx_secret,
+            0,
+        )
+        .unwrap_err(),
+        PqKemError::InvalidStealthSecret
+    );
 }

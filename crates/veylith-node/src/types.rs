@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{parse_stealth_address, MerkleProof, PaymentDisclosureProof, StealthAddress};
-use veylith_ledger::ShieldedOutput;
+use veylith_ledger::{LedgerSnapshot, ShieldedOutput};
 use veylith_net::BridgeTicket;
 /// Runtime mode controlling whether demo key-holding endpoints are exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +191,52 @@ pub struct NodeStateResponse {
     pub wallets: Vec<WalletSummary>,
     pub recent_rounds: Vec<RoundRecord>,
     pub tx_log: Vec<FinalizedTxRecord>,
+    #[serde(default)]
+    pub last_wave_cert: Option<WaveCertSummary>,
+}
+
+/// Compact 128-bit FRI-STARK wave certification summary returned by `GET /api/state`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaveCertSummary {
+    pub committed_round: u64,
+    pub tx_count: usize,
+    pub soundness_bits: usize,
+    pub final_acc1: u64,
+    pub final_acc2: u64,
+    pub proof_bytes: usize,
+    pub proof_digest: String,
+    pub verified: bool,
+}
+
+/// Current checkpoint bundle format version.
+pub const CHECKPOINT_BUNDLE_VERSION: u32 = 1;
+/// Maximum serialized byte size permitted for `CheckpointSyncBundle` responses and imports (8 MiB).
+pub const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Authenticated chain summary included in `CheckpointSyncBundle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointStateSummary {
+    pub epoch: u64,
+    pub next_round: u64,
+    pub epoch_rounds: u64,
+    pub accumulator_root: [u8; 32],
+    pub poseidon2_root: [u8; 32],
+    pub committed_output_count: usize,
+    pub spent_nullifier_count: usize,
+    pub shielded_pool_motes: u64,
+    pub transparent_pool_motes: u64,
+    pub burned_fees_motes: u64,
+    #[serde(default)]
+    pub last_wave_cert: Option<WaveCertSummary>,
+}
+
+/// Authenticated state snapshot bundle served by `GET /api/checkpoint` for bounded catch-up sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSyncBundle {
+    pub version: u32,
+    pub summary: CheckpointStateSummary,
+    pub snapshot: LedgerSnapshot,
+    pub bundle_digest: [u8; 32],
 }
 
 /// Public and demo-scanned representation of a committed shielded note.
@@ -325,6 +371,10 @@ pub struct VerifyDisclosureResponse {
     pub leaf_index: usize,
     pub amount_motes: u64,
     pub recipient_view_pk: String,
+    #[serde(default)]
+    pub recipient_spend_pk: String,
+    #[serde(default)]
+    pub recipient_address: String,
 }
 
 /// Response payload for `POST /api/demo/equivocate`.

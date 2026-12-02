@@ -406,6 +406,23 @@ pub fn compute_shield_tx_binding(
     hasher.finalize32()
 }
 
+/// Canonical transaction cryptographic suite version 1 (Ristretto255 + Bulletproofs + Triptych).
+pub const TX_CRYPTO_SUITE_V1: u8 = 0x01;
+
+/// Returns `true` if `suite` is an active supported transaction cryptographic suite.
+pub fn is_supported_tx_suite(suite: u8) -> bool {
+    suite == TX_CRYPTO_SUITE_V1
+}
+
+/// Validates an explicit transaction cryptographic suite identifier.
+pub fn validate_tx_suite(suite: u8) -> Result<(), LedgerError> {
+    if is_supported_tx_suite(suite) {
+        Ok(())
+    } else {
+        Err(LedgerError::UnsupportedCryptoSuite(suite))
+    }
+}
+
 /// Canonical VeyTx variants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VeyTx {
@@ -477,6 +494,24 @@ pub enum VeyTx {
 }
 
 impl VeyTx {
+    /// Returns the cryptographic suite version byte governing this transaction variant.
+    pub fn tx_suite_version(&self) -> u8 {
+        match self {
+            Self::Shielded { .. }
+            | Self::Mixed { .. }
+            | Self::RingShielded { .. }
+            | Self::Slash { .. }
+            | Self::Transparent { .. }
+            | Self::Unshield { .. }
+            | Self::Shield { .. } => TX_CRYPTO_SUITE_V1,
+        }
+    }
+
+    /// Validates that this transaction targets a supported cryptographic suite.
+    pub fn validate_suite(&self) -> Result<(), LedgerError> {
+        validate_tx_suite(self.tx_suite_version())
+    }
+
     /// Returns the canonical transaction binding digest for shielded/mixed/transparent transactions.
     pub fn binding_digest(&self) -> Option<[u8; 32]> {
         match self {
@@ -607,6 +642,28 @@ impl VeyTx {
         let mut r = codec::BinReader::new(bytes);
         let tx = codec::read_tx(&mut r)?;
         r.finish()?;
+        tx.validate_suite()?;
+        Ok(tx)
+    }
+
+    /// Encodes `self` with an explicit leading cryptographic suite byte prefix.
+    pub fn encode_versioned_binary(&self) -> Vec<u8> {
+        let mut w = codec::BinWriter::with_capacity(257);
+        w.write_u8(self.tx_suite_version());
+        codec::write_tx(&mut w, self);
+        w.into_vec()
+    }
+
+    /// Decodes a suite-prefixed binary `VeyTx`, rejecting unsupported cryptographic suites.
+    pub fn decode_versioned_binary(bytes: &[u8]) -> Result<Self, LedgerError> {
+        let mut r = codec::BinReader::new(bytes);
+        let suite = r.read_u8()?;
+        validate_tx_suite(suite)?;
+        let tx = codec::read_tx(&mut r)?;
+        r.finish()?;
+        if tx.tx_suite_version() != suite {
+            return Err(LedgerError::UnsupportedCryptoSuite(suite));
+        }
         Ok(tx)
     }
 
@@ -648,7 +705,7 @@ impl VeyTx {
                 u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
                     as usize;
             pos += 4;
-            if len == 0 || pos + len > bytes.len() {
+            if len == 0 || pos.checked_add(len).is_none_or(|end| end > bytes.len()) {
                 return Err(LedgerError::CorruptSnapshot(
                     "invalid binary tx payload slice",
                 ));

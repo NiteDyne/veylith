@@ -42,6 +42,16 @@ pub const EPOCHS_PER_YEAR: u64 = 365;
 pub const BPS_DENOMINATOR: u64 = 10_000;
 /// Minimum validator round participation required to receive epoch staking rewards (`80.00%`).
 pub const MIN_VALIDATOR_LIVENESS_BPS: u64 = 8_000;
+/// Minimum validator operator self-bond required for active VeilStake committee eligibility (`10,000 VYLT`).
+pub const MIN_VALIDATOR_SELF_BOND_VYLT: u64 = 10_000;
+/// Minimum validator operator self-bond in motes.
+pub const MIN_VALIDATOR_SELF_BOND_MOTES: u64 = MIN_VALIDATOR_SELF_BOND_VYLT * MOTES_PER_VYLT;
+/// Maximum delegated stake multiple relative to validator self-bond (`10x`).
+pub const MAX_DELEGATION_MULTIPLE: u64 = 10;
+/// Mandatory validator unbonding delay in epochs (`14` epochs).
+pub const UNBONDING_EPOCHS: u64 = 14;
+/// Number of sustained `>= 80%`-liveness epochs required to fully vest an ecosystem grant bond (`180` epochs).
+pub const ECOSYSTEM_GRANT_VESTING_EPOCHS: u64 = 180;
 /// Annual validator emission schedule in whole VYLT (Years 1-4 + permanent Year 5+ flat tail).
 pub const YEAR_1_EMISSION_VYLT: u64 = 4_000_000;
 pub const YEAR_2_EMISSION_VYLT: u64 = 3_000_000;
@@ -94,6 +104,14 @@ pub struct LedgerSnapshot {
     pub settled_reward_epochs: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transparent_accounts: Vec<([u8; 32], TransparentAccount)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validator_bonds: Vec<ValidatorBondRecord>,
+    #[serde(default)]
+    pub ecosystem_infra_remaining_motes: u64,
+    #[serde(default)]
+    pub ecosystem_infra_vested_released_motes: u64,
+    #[serde(default)]
+    pub pool_freeze: PoolFreezeState,
 }
 
 /// Stateful MASP ledger engine for simulation, devnet execution, and storage persistence.
@@ -115,6 +133,10 @@ pub struct LedgerState {
     pub burned_fees_motes: u64,
     pub shielded_asset_pools: BTreeMap<AssetId, u64>,
     pub stakes: Vec<ConfidentialStake>,
+    pub validator_bonds: BTreeMap<[u8; 32], ValidatorBondRecord>,
+    pub ecosystem_infra_remaining_motes: u64,
+    pub ecosystem_infra_vested_released_motes: u64,
+    pub pool_freeze: PoolFreezeState,
     pub total_slashed_motes: u64,
     pub slash_burned_motes: u64,
     pub slash_bounty_motes: u64,
@@ -138,6 +160,7 @@ impl LedgerState {
         valid_roots.insert(initial_root);
         let mut valid_roots_order = VecDeque::new();
         valid_roots_order.push_back(initial_root);
+        let ecosystem_infra_remaining_motes = genesis.ecosystem_infra_motes;
         Ok(Self {
             transparent_pool_motes: genesis.ops_gas_float_motes,
             transparent_accounts: BTreeMap::new(),
@@ -155,6 +178,10 @@ impl LedgerState {
             committed_commitments: HashSet::new(),
             committed_output_pubkeys: HashSet::new(),
             stakes: Vec::new(),
+            validator_bonds: BTreeMap::new(),
+            ecosystem_infra_remaining_motes,
+            ecosystem_infra_vested_released_motes: 0,
+            pool_freeze: PoolFreezeState::default(),
             total_slashed_motes: 0,
             slash_burned_motes: 0,
             slash_bounty_motes: 0,
@@ -236,6 +263,8 @@ impl LedgerState {
             .iter()
             .map(|(k, v)| (*k, *v))
             .collect();
+        let validator_bonds: Vec<ValidatorBondRecord> =
+            self.validator_bonds.values().cloned().collect();
 
         LedgerSnapshot {
             genesis: self.genesis.clone(),
@@ -258,6 +287,10 @@ impl LedgerState {
             validator_rewards_motes,
             settled_reward_epochs,
             transparent_accounts,
+            validator_bonds,
+            ecosystem_infra_remaining_motes: self.ecosystem_infra_remaining_motes,
+            ecosystem_infra_vested_released_motes: self.ecosystem_infra_vested_released_motes,
+            pool_freeze: self.pool_freeze.clone(),
         }
     }
 
@@ -268,7 +301,36 @@ impl LedgerState {
             .transparent_accounts
             .iter()
             .fold(0u128, |acc, (_, acct)| acc + u128::from(acct.balance_motes));
-        validate_snapshot_pools(&snap, transparent_acct_total)?;
+        let (
+            validator_bonds,
+            active_user_bonded_motes,
+            active_eco_bonded_motes,
+            slashed_eco_bonded_motes,
+            slashed_bond_motes,
+            slashed_bond_burns,
+            bond_burns,
+        ) = validate_snapshot_bonds(&snap.validator_bonds)?;
+        let eco_tracked = u128::from(snap.ecosystem_infra_remaining_motes)
+            + active_eco_bonded_motes
+            + slashed_eco_bonded_motes
+            + u128::from(snap.ecosystem_infra_vested_released_motes);
+        if eco_tracked > u128::from(snap.genesis.ecosystem_infra_motes) {
+            return Err(LedgerError::CorruptSnapshot(
+                "ecosystem infra state exceeds genesis allocation",
+            ));
+        }
+        validate_snapshot_pools(
+            &snap,
+            transparent_acct_total,
+            active_user_bonded_motes,
+            active_eco_bonded_motes,
+            slashed_bond_motes,
+        )?;
+        validate_snapshot_pool_freeze(
+            &snap.pool_freeze,
+            snap.shielded_pool_motes,
+            snap.genesis.total_motes,
+        )?;
         let (transparent_accounts, _) = rebuild_transparent_accounts(snap.transparent_accounts)?;
 
         let (
@@ -287,6 +349,9 @@ impl LedgerState {
             snap.total_slashed_motes,
             snap.slash_burned_motes,
             snap.slash_bounty_motes,
+            &bond_burns,
+            &slashed_bond_burns,
+            slashed_bond_motes,
         )?;
         let validator_rewards_motes = validate_snapshot_rewards(
             snap.validator_rewards_motes,
@@ -311,6 +376,10 @@ impl LedgerState {
             burned_fees_motes: snap.burned_fees_motes,
             shielded_asset_pools,
             stakes: snap.stakes,
+            validator_bonds,
+            ecosystem_infra_remaining_motes: snap.ecosystem_infra_remaining_motes,
+            ecosystem_infra_vested_released_motes: snap.ecosystem_infra_vested_released_motes,
+            pool_freeze: snap.pool_freeze,
             total_slashed_motes: snap.total_slashed_motes,
             slash_burned_motes: snap.slash_burned_motes,
             slash_bounty_motes: snap.slash_bounty_motes,
@@ -325,6 +394,9 @@ impl LedgerState {
 
     /// Seeds an initial shielded note after verifying its integrity and uniqueness.
     pub fn insert_shielded_note(&mut self, output: ShieldedOutput) -> Result<usize, LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
         self.verify_outputs(std::slice::from_ref(&output))?;
         let leaf_index = self.accumulator.append(output.commitment_hash);
         self.poseidon2_accumulator.append(output.commitment_hash);
@@ -382,6 +454,13 @@ impl LedgerState {
             return Err(LedgerError::InvalidBurnCommitment);
         }
         if self
+            .validator_bonds
+            .values()
+            .any(|b| b.burn_commitment == burn_commitment && b.slashed)
+        {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        if self
             .stakes
             .iter()
             .any(|s| s.epoch == epoch && s.burn_commitment == burn_commitment)
@@ -396,6 +475,492 @@ impl LedgerState {
             staked_motes,
             slashed: false,
         });
+        Ok(())
+    }
+
+    fn is_burn_commitment_slashed(&self, burn_commitment: &[u8; 32]) -> bool {
+        self.validator_bonds
+            .values()
+            .any(|b| b.burn_commitment == *burn_commitment && b.slashed)
+            || self
+                .stakes
+                .iter()
+                .any(|s| s.burn_commitment == *burn_commitment && s.slashed)
+    }
+
+    /// Registers an operator self-bonded VeilStake validator, debiting `self_bond_motes` from `validator_id`.
+    pub fn register_validator_bond(
+        &mut self,
+        validator_id: [u8; 32],
+        burn_commitment: [u8; 32],
+        self_bond_motes: u64,
+    ) -> Result<(), LedgerError> {
+        if !is_valid_non_identity_point(&validator_id) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        if !is_valid_non_identity_point(&burn_commitment) {
+            return Err(LedgerError::InvalidBurnCommitment);
+        }
+        if self_bond_motes < MIN_VALIDATOR_SELF_BOND_MOTES {
+            return Err(LedgerError::InsufficientValidatorSelfBond);
+        }
+        if self.is_burn_commitment_slashed(&burn_commitment) {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        if self.validator_bonds.contains_key(&validator_id)
+            || self
+                .validator_bonds
+                .values()
+                .any(|b| b.burn_commitment == burn_commitment)
+        {
+            return Err(LedgerError::ValidatorAlreadyRegistered);
+        }
+        let mut acct = self
+            .transparent_accounts
+            .get(&validator_id)
+            .copied()
+            .unwrap_or_default();
+        acct.balance_motes = acct
+            .balance_motes
+            .checked_sub(self_bond_motes)
+            .ok_or(LedgerError::InsufficientTransparentBalance)?;
+        self.transparent_accounts.insert(validator_id, acct);
+        self.validator_bonds.insert(
+            validator_id,
+            ValidatorBondRecord {
+                validator_id,
+                burn_commitment,
+                self_bond_motes,
+                ecosystem_grant_bond_motes: 0,
+                vested_ecosystem_motes: 0,
+                ecosystem_live_epochs: 0,
+                delegated_motes: 0,
+                delegations: Vec::new(),
+                slashed: false,
+                unbonding_unlock_epoch: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Allocates a non-transferable, slashable ecosystem self-bond strictly from `ecosystem_infra_remaining_motes`.
+    pub fn grant_ecosystem_validator_bond(
+        &mut self,
+        validator_id: [u8; 32],
+        burn_commitment: [u8; 32],
+        grant_motes: u64,
+    ) -> Result<(), LedgerError> {
+        if !is_valid_non_identity_point(&validator_id) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        if !is_valid_non_identity_point(&burn_commitment) {
+            return Err(LedgerError::InvalidBurnCommitment);
+        }
+        if grant_motes == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        if self.is_burn_commitment_slashed(&burn_commitment) {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        let next_eco_remaining = self
+            .ecosystem_infra_remaining_motes
+            .checked_sub(grant_motes)
+            .ok_or(LedgerError::ExceedsEcosystemInfraVault)?;
+
+        if let Some(existing) = self.validator_bonds.get(&validator_id) {
+            if existing.slashed {
+                return Err(LedgerError::StakeAlreadySlashed);
+            }
+            if existing.unbonding_unlock_epoch.is_some() {
+                return Err(LedgerError::ValidatorUnbonding);
+            }
+            if existing.burn_commitment != burn_commitment
+                || existing.ecosystem_grant_bond_motes > 0
+            {
+                return Err(LedgerError::ValidatorAlreadyRegistered);
+            }
+            let next_self = existing
+                .self_bond_motes
+                .checked_add(grant_motes)
+                .ok_or(LedgerError::ArithmeticOverflow)?;
+            if next_self < MIN_VALIDATOR_SELF_BOND_MOTES {
+                return Err(LedgerError::InsufficientValidatorSelfBond);
+            }
+            self.ecosystem_infra_remaining_motes = next_eco_remaining;
+            if let Some(bond) = self.validator_bonds.get_mut(&validator_id) {
+                bond.ecosystem_grant_bond_motes = grant_motes;
+            }
+            return Ok(());
+        }
+
+        if self
+            .validator_bonds
+            .values()
+            .any(|b| b.burn_commitment == burn_commitment)
+        {
+            return Err(LedgerError::ValidatorAlreadyRegistered);
+        }
+        if grant_motes < MIN_VALIDATOR_SELF_BOND_MOTES {
+            return Err(LedgerError::InsufficientValidatorSelfBond);
+        }
+
+        self.ecosystem_infra_remaining_motes = next_eco_remaining;
+        self.validator_bonds.insert(
+            validator_id,
+            ValidatorBondRecord {
+                validator_id,
+                burn_commitment,
+                self_bond_motes: 0,
+                ecosystem_grant_bond_motes: grant_motes,
+                vested_ecosystem_motes: 0,
+                ecosystem_live_epochs: 0,
+                delegated_motes: 0,
+                delegations: Vec::new(),
+                slashed: false,
+                unbonding_unlock_epoch: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Delegates liquid motes from `delegator_id` to `validator_id`, enforcing `delegated <= self_bond * MAX_DELEGATION_MULTIPLE`.
+    pub fn delegate_to_validator(
+        &mut self,
+        delegator_id: [u8; 32],
+        validator_id: [u8; 32],
+        amount_motes: u64,
+    ) -> Result<(), LedgerError> {
+        if !is_valid_non_identity_point(&delegator_id) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        if amount_motes == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        let bond = self
+            .validator_bonds
+            .get(&validator_id)
+            .ok_or(LedgerError::UnknownValidatorBond)?;
+        if bond.slashed {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        if bond.unbonding_unlock_epoch.is_some() {
+            return Err(LedgerError::ValidatorUnbonding);
+        }
+        let max_delegation = bond.max_delegation_motes()?;
+        let new_delegated = bond
+            .delegated_motes
+            .checked_add(amount_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        if new_delegated > max_delegation {
+            return Err(LedgerError::DelegationCapExceeded);
+        }
+
+        let mut delegator_acct = self
+            .transparent_accounts
+            .get(&delegator_id)
+            .copied()
+            .unwrap_or_default();
+        delegator_acct.balance_motes = delegator_acct
+            .balance_motes
+            .checked_sub(amount_motes)
+            .ok_or(LedgerError::InsufficientTransparentBalance)?;
+
+        let mut updated_bond = bond.clone();
+        updated_bond.add_delegation(delegator_id, amount_motes)?;
+
+        self.transparent_accounts
+            .insert(delegator_id, delegator_acct);
+        self.validator_bonds.insert(validator_id, updated_bond);
+        Ok(())
+    }
+
+    /// Initiates validator unbonding at `epoch`, locking bond withdrawal until `epoch + UNBONDING_EPOCHS`.
+    pub fn request_validator_unbond(
+        &mut self,
+        validator_id: [u8; 32],
+        epoch: u64,
+    ) -> Result<u64, LedgerError> {
+        let bond = self
+            .validator_bonds
+            .get_mut(&validator_id)
+            .ok_or(LedgerError::UnknownValidatorBond)?;
+        if bond.slashed {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        if bond.unbonding_unlock_epoch.is_some() {
+            return Err(LedgerError::ValidatorUnbonding);
+        }
+        let unlock_epoch = epoch
+            .checked_add(UNBONDING_EPOCHS)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        bond.unbonding_unlock_epoch = Some(unlock_epoch);
+        Ok(unlock_epoch)
+    }
+
+    /// Finalizes validator unbonding once `current_epoch >= unlock_epoch` and the validator has not been slashed.
+    pub fn finalize_validator_unbond(
+        &mut self,
+        validator_id: [u8; 32],
+        current_epoch: u64,
+    ) -> Result<ValidatorUnbondOutcome, LedgerError> {
+        let bond = self
+            .validator_bonds
+            .get(&validator_id)
+            .ok_or(LedgerError::UnknownValidatorBond)?;
+        if bond.slashed {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        let Some(unlock_epoch) = bond.unbonding_unlock_epoch else {
+            return Err(LedgerError::ValidatorNotUnbonding);
+        };
+        if current_epoch < unlock_epoch {
+            return Err(LedgerError::UnbondingPeriodNotElapsed {
+                unlock_epoch,
+                current_epoch,
+            });
+        }
+
+        let validator_credit = bond
+            .self_bond_motes
+            .checked_add(bond.vested_ecosystem_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let unvested_eco = bond
+            .ecosystem_grant_bond_motes
+            .checked_sub(bond.vested_ecosystem_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let next_eco_remaining = self
+            .ecosystem_infra_remaining_motes
+            .checked_add(unvested_eco)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let next_eco_released = self
+            .ecosystem_infra_vested_released_motes
+            .checked_add(bond.vested_ecosystem_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+
+        let mut deltas: BTreeMap<[u8; 32], TransparentAccount> = BTreeMap::new();
+        let val_entry = deltas.entry(validator_id).or_insert_with(|| {
+            self.transparent_accounts
+                .get(&validator_id)
+                .copied()
+                .unwrap_or_default()
+        });
+        val_entry.balance_motes = val_entry
+            .balance_motes
+            .checked_add(validator_credit)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+
+        for (delegator_id, amount) in &bond.delegations {
+            let del_entry = deltas.entry(*delegator_id).or_insert_with(|| {
+                self.transparent_accounts
+                    .get(delegator_id)
+                    .copied()
+                    .unwrap_or_default()
+            });
+            del_entry.balance_motes = del_entry
+                .balance_motes
+                .checked_add(*amount)
+                .ok_or(LedgerError::ArithmeticOverflow)?;
+        }
+
+        let outcome = ValidatorUnbondOutcome {
+            validator_id,
+            self_bond_returned_motes: bond.self_bond_motes,
+            vested_ecosystem_released_motes: bond.vested_ecosystem_motes,
+            unvested_ecosystem_returned_motes: unvested_eco,
+            delegated_returned_motes: bond.delegated_motes,
+        };
+
+        self.validator_bonds.remove(&validator_id);
+        for (pk, acct) in deltas {
+            self.transparent_accounts.insert(pk, acct);
+        }
+        self.ecosystem_infra_remaining_motes = next_eco_remaining;
+        self.ecosystem_infra_vested_released_motes = next_eco_released;
+        Ok(outcome)
+    }
+
+    /// Registers an epoch `ConfidentialStake` snapshot backed by an active, unslashed `ValidatorBondRecord`.
+    pub fn register_validator_epoch_stake(
+        &mut self,
+        epoch: u64,
+        epoch_rounds: u64,
+        validator_id: &[u8; 32],
+        epoch_slope_root: [u8; 32],
+    ) -> Result<(), LedgerError> {
+        let bond = self
+            .validator_bonds
+            .get(validator_id)
+            .ok_or(LedgerError::UnknownValidatorBond)?;
+        if bond.slashed {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        if bond.unbonding_unlock_epoch.is_some() {
+            return Err(LedgerError::ValidatorUnbonding);
+        }
+        if bond.total_self_bond_motes()? < MIN_VALIDATOR_SELF_BOND_MOTES {
+            return Err(LedgerError::InsufficientValidatorSelfBond);
+        }
+        let total_bond = bond.total_bond_motes()?;
+        let burn_commitment = bond.burn_commitment;
+        self.register_stake(
+            epoch,
+            epoch_rounds,
+            burn_commitment,
+            epoch_slope_root,
+            total_bond,
+        )
+    }
+
+    /// Slashes a bonded validator directly (`90%` burn / `10%` whistleblower bounty) across
+    /// operator self-bond, ecosystem grant bond, and delegated stake.
+    pub fn slash_validator_bond(&mut self, validator_id: &[u8; 32]) -> Result<u64, LedgerError> {
+        let bond = self
+            .validator_bonds
+            .get(validator_id)
+            .ok_or(LedgerError::UnknownValidatorBond)?;
+        if bond.slashed {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        let slash_amount = bond.total_bond_motes()?;
+        let burn_commitment = bond.burn_commitment;
+        let bounty = ((u128::from(slash_amount) * u128::from(SLASH_BOUNTY_BPS))
+            / u128::from(BPS_DENOMINATOR)) as u64;
+        let burned = slash_amount.saturating_sub(bounty);
+
+        let next_slashed = self
+            .total_slashed_motes
+            .checked_add(slash_amount)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let next_burned = self
+            .slash_burned_motes
+            .checked_add(burned)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let next_bounty = self
+            .slash_bounty_motes
+            .checked_add(bounty)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+
+        self.total_slashed_motes = next_slashed;
+        self.slash_burned_motes = next_burned;
+        self.slash_bounty_motes = next_bounty;
+        if let Some(b) = self.validator_bonds.get_mut(validator_id) {
+            b.slashed = true;
+        }
+        for stake in &mut self.stakes {
+            if stake.burn_commitment == burn_commitment {
+                stake.slashed = true;
+            }
+        }
+        Ok(slash_amount)
+    }
+
+    /// Activates the emergency quantum guardrail freezing all Ristretto shielded pool spends and capping recovery.
+    pub fn freeze_shielded_pool(&mut self, epoch: u64) -> Result<(), LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
+        if self.pool_freeze.total_committed_recovery_motes > self.shielded_pool_motes {
+            return Err(LedgerError::ShieldedPoolUnderflow);
+        }
+        self.pool_freeze.frozen = true;
+        self.pool_freeze.frozen_epoch = Some(epoch);
+        self.pool_freeze.frozen_pool_cap_motes = self.shielded_pool_motes;
+        Ok(())
+    }
+
+    /// Pre-freeze registration of a PQ recovery commitment capped at the current `shielded_pool_motes`.
+    pub fn register_pq_recovery_commitment(
+        &mut self,
+        commitment: [u8; 32],
+        amount_motes: u64,
+    ) -> Result<(), LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
+        if commitment == [0u8; 32] {
+            return Err(LedgerError::InvalidRecoveryCommitment);
+        }
+        if amount_motes == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        if self
+            .pool_freeze
+            .spent_recovery_commitments
+            .contains(&commitment)
+        {
+            return Err(LedgerError::RecoveryCommitmentAlreadyClaimed);
+        }
+        if self.pool_freeze.commitment_amount(&commitment).is_some() {
+            return Err(LedgerError::DuplicateRecoveryCommitment);
+        }
+        let next_total = self
+            .pool_freeze
+            .total_committed_recovery_motes
+            .checked_add(amount_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        if next_total > self.shielded_pool_motes {
+            return Err(LedgerError::ShieldedPoolUnderflow);
+        }
+        self.pool_freeze.insert_commitment(commitment, amount_motes)
+    }
+
+    /// Post-freeze single-claim recovery of a pre-registered PQ note commitment into a `TransparentAccount`.
+    pub fn recover_frozen_shielded_note(
+        &mut self,
+        pq_seed: &[u8; 32],
+        to_pubkey: [u8; 32],
+        amount_motes: u64,
+    ) -> Result<(), LedgerError> {
+        if !self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolNotFrozen);
+        }
+        if amount_motes == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        if !is_valid_non_identity_point(&to_pubkey) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        let commitment = compute_pq_recovery_commitment(pq_seed, &to_pubkey, amount_motes);
+        if self
+            .pool_freeze
+            .spent_recovery_commitments
+            .contains(&commitment)
+        {
+            return Err(LedgerError::RecoveryCommitmentAlreadyClaimed);
+        }
+        let Some(registered_amount) = self.pool_freeze.commitment_amount(&commitment) else {
+            return Err(LedgerError::UnknownRecoveryCommitment);
+        };
+        if registered_amount != amount_motes {
+            return Err(LedgerError::UnknownRecoveryCommitment);
+        }
+
+        let new_shielded_pool = self
+            .shielded_pool_motes
+            .checked_sub(amount_motes)
+            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        let new_frozen_cap = self
+            .pool_freeze
+            .frozen_pool_cap_motes
+            .checked_sub(amount_motes)
+            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+
+        let mut acct = self
+            .transparent_accounts
+            .get(&to_pubkey)
+            .copied()
+            .unwrap_or_default();
+        acct.balance_motes = acct
+            .balance_motes
+            .checked_add(amount_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+
+        self.shielded_pool_motes = new_shielded_pool;
+        self.pool_freeze.frozen_pool_cap_motes = new_frozen_cap;
+        self.pool_freeze
+            .spent_recovery_commitments
+            .insert(commitment);
+        self.transparent_accounts.insert(to_pubkey, acct);
         Ok(())
     }
 
@@ -445,7 +1010,11 @@ impl LedgerState {
         let active_stakes: Vec<&ConfidentialStake> = self
             .stakes
             .iter()
-            .filter(|s| s.epoch == epoch && !s.slashed)
+            .filter(|s| {
+                s.epoch == epoch
+                    && !s.slashed
+                    && !self.is_burn_commitment_slashed(&s.burn_commitment)
+            })
             .collect();
 
         let mut total_active_stake = 0u128;
@@ -540,6 +1109,20 @@ impl LedgerState {
                 .ok_or(LedgerError::ArithmeticOverflow)?;
             self.validator_rewards_motes
                 .insert(payout.burn_commitment, next_bal);
+            if let Some(bond) = self.validator_bonds.values_mut().find(|b| {
+                b.burn_commitment == payout.burn_commitment
+                    && !b.slashed
+                    && b.unbonding_unlock_epoch.is_none()
+                    && b.ecosystem_grant_bond_motes > 0
+            }) {
+                if bond.ecosystem_live_epochs < ECOSYSTEM_GRANT_VESTING_EPOCHS {
+                    bond.ecosystem_live_epochs += 1;
+                    bond.vested_ecosystem_motes = ((u128::from(bond.ecosystem_grant_bond_motes)
+                        * u128::from(bond.ecosystem_live_epochs))
+                        / u128::from(ECOSYSTEM_GRANT_VESTING_EPOCHS))
+                        as u64;
+                }
+            }
         }
 
         self.settled_reward_epochs.insert(epoch);
@@ -563,6 +1146,7 @@ impl LedgerState {
     /// `LedgerState` without mutating any state or cloning the ledger.
     pub fn check_verified_tx_admissible(&self, vtx: &VerifiedCryptoTx) -> Result<(), LedgerError> {
         let tx = vtx.tx();
+        tx.validate_suite()?;
         self.validate_tx_fee(tx)?;
         match tx {
             VeyTx::Shielded {
@@ -572,15 +1156,22 @@ impl LedgerState {
                 fee_motes,
                 ..
             } => {
+                if self.pool_freeze.frozen {
+                    return Err(LedgerError::ShieldedPoolFrozen);
+                }
                 if inputs.is_empty() {
                     return Err(LedgerError::EmptyInputs);
                 }
                 if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
                     return Err(LedgerError::TxBatchTooLarge);
                 }
-                self.shielded_pool_motes
+                let new_shielded_pool = self
+                    .shielded_pool_motes
                     .checked_sub(*fee_motes)
                     .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                if new_shielded_pool < self.pool_freeze.total_committed_recovery_motes {
+                    return Err(LedgerError::ShieldedPoolUnderflow);
+                }
                 self.next_fee_totals(*fee_motes)?;
                 self.check_spends_stateful(*anchor_root, inputs)?;
                 self.check_outputs_unique(outputs)?;
@@ -595,6 +1186,9 @@ impl LedgerState {
                 fee_motes,
                 ..
             } => {
+                if self.pool_freeze.frozen {
+                    return Err(LedgerError::ShieldedPoolFrozen);
+                }
                 if *transparent_in_motes > 0 && *transparent_out_motes > 0 {
                     return Err(LedgerError::MixedPassthroughForbidden);
                 }
@@ -621,13 +1215,17 @@ impl LedgerState {
                     .checked_sub(*transparent_in_motes)
                     .and_then(|v| v.checked_add(*transparent_out_motes))
                     .ok_or(LedgerError::ArithmeticOverflow)?;
-                self.shielded_pool_motes
+                let new_shielded_pool = self
+                    .shielded_pool_motes
                     .checked_add(*transparent_in_motes)
                     .ok_or(LedgerError::ArithmeticOverflow)?
                     .checked_sub(*transparent_out_motes)
                     .ok_or(LedgerError::ShieldedPoolUnderflow)?
                     .checked_sub(*fee_motes)
                     .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                if new_shielded_pool < self.pool_freeze.total_committed_recovery_motes {
+                    return Err(LedgerError::ShieldedPoolUnderflow);
+                }
                 self.next_fee_totals(*fee_motes)?;
                 Ok(())
             }
@@ -729,6 +1327,9 @@ impl LedgerState {
                 fee_motes,
                 ..
             } => {
+                if self.pool_freeze.frozen {
+                    return Err(LedgerError::ShieldedPoolFrozen);
+                }
                 if outputs.is_empty() {
                     return Err(LedgerError::EmptyInputs);
                 }
@@ -818,6 +1419,7 @@ impl LedgerState {
     }
 
     fn apply_tx_inner(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        tx.validate_suite()?;
         match tx {
             VeyTx::Shielded { .. } => self.apply_shielded(tx, verify_crypto),
             VeyTx::Mixed { .. } => self.apply_mixed(tx, verify_crypto),
@@ -830,6 +1432,9 @@ impl LedgerState {
     }
 
     fn apply_shielded(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
         let VeyTx::Shielded {
             anchor_root,
             inputs,
@@ -850,6 +1455,9 @@ impl LedgerState {
             .shielded_pool_motes
             .checked_sub(*fee_motes)
             .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        if new_shielded_pool < self.pool_freeze.total_committed_recovery_motes {
+            return Err(LedgerError::ShieldedPoolUnderflow);
+        }
         let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
 
         if verify_crypto {
@@ -885,6 +1493,9 @@ impl LedgerState {
     }
 
     fn apply_mixed(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
         let VeyTx::Mixed {
             anchor_root,
             transparent_in_motes,
@@ -945,6 +1556,9 @@ impl LedgerState {
             .ok_or(LedgerError::ShieldedPoolUnderflow)?
             .checked_sub(*fee_motes)
             .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        if new_shielded_pool < self.pool_freeze.total_committed_recovery_motes {
+            return Err(LedgerError::ShieldedPoolUnderflow);
+        }
         let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
 
         if let Some(binding) = binding {
@@ -1040,6 +1654,9 @@ impl LedgerState {
         outputs: &[ShieldedOutput],
         fee_motes: u64,
     ) -> Result<(u64, u64, u64, [u8; 32]), LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
         if inputs.is_empty() {
             return Err(LedgerError::EmptyInputs);
         }
@@ -1052,6 +1669,9 @@ impl LedgerState {
             .shielded_pool_motes
             .checked_sub(fee_motes)
             .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        if new_shielded_pool < self.pool_freeze.total_committed_recovery_motes {
+            return Err(LedgerError::ShieldedPoolUnderflow);
+        }
         let (new_burned_fees, new_tips) = self.next_fee_totals(fee_motes)?;
         self.check_outputs_unique(outputs)?;
 
@@ -1082,6 +1702,9 @@ impl LedgerState {
         ),
         LedgerError,
     > {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
         if inputs.is_empty() || transparent_outputs.is_empty() {
             return Err(LedgerError::EmptyInputs);
         }
@@ -1101,6 +1724,9 @@ impl LedgerState {
             .shielded_pool_motes
             .checked_sub(total_pool_debit)
             .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        if new_shielded_pool < self.pool_freeze.total_committed_recovery_motes {
+            return Err(LedgerError::ShieldedPoolUnderflow);
+        }
 
         let mut deltas = BTreeMap::new();
         self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
@@ -1163,7 +1789,7 @@ impl LedgerState {
         Ok(())
     }
 
-    fn validate_slash_stateful(&self, tx: &VeyTx) -> Result<(usize, u64, u64, u64), LedgerError> {
+    fn validate_slash_stateful(&self, tx: &VeyTx) -> Result<SlashValidation, LedgerError> {
         let VeyTx::Slash {
             burn_commitment,
             digest_a,
@@ -1183,6 +1809,18 @@ impl LedgerState {
         if stake.slashed {
             return Err(LedgerError::StakeAlreadySlashed);
         }
+        let bond_match = self
+            .validator_bonds
+            .iter()
+            .find(|(_, b)| b.burn_commitment == *burn_commitment);
+        let slash_amount = if let Some((_, bond)) = bond_match {
+            if bond.slashed {
+                return Err(LedgerError::StakeAlreadySlashed);
+            }
+            bond.total_bond_motes()?
+        } else {
+            stake.staked_motes
+        };
         let _extracted = extract_burn_secret(
             *burn_commitment,
             stake.epoch_slope_root,
@@ -1193,12 +1831,12 @@ impl LedgerState {
             sig_b,
         )
         .ok_or(LedgerError::InvalidSlashProof)?;
-        let bounty = ((u128::from(stake.staked_motes) * u128::from(SLASH_BOUNTY_BPS))
+        let bounty = ((u128::from(slash_amount) * u128::from(SLASH_BOUNTY_BPS))
             / u128::from(BPS_DENOMINATOR)) as u64;
-        let burned = stake.staked_motes.saturating_sub(bounty);
+        let burned = slash_amount.saturating_sub(bounty);
         let next_slashed = self
             .total_slashed_motes
-            .checked_add(stake.staked_motes)
+            .checked_add(slash_amount)
             .ok_or(LedgerError::ArithmeticOverflow)?;
         let next_burned = self
             .slash_burned_motes
@@ -1208,16 +1846,26 @@ impl LedgerState {
             .slash_bounty_motes
             .checked_add(bounty)
             .ok_or(LedgerError::ArithmeticOverflow)?;
-        Ok((stake_idx, next_slashed, next_burned, next_bounty))
+        Ok(SlashValidation {
+            stake_idx,
+            validator_id: bond_match.map(|(id, _)| *id),
+            next_slashed,
+            next_burned,
+            next_bounty,
+        })
     }
 
     fn apply_slash(&mut self, tx: &VeyTx) -> Result<(), LedgerError> {
-        let (stake_idx, next_slashed, next_burned, next_bounty) =
-            self.validate_slash_stateful(tx)?;
-        self.total_slashed_motes = next_slashed;
-        self.slash_burned_motes = next_burned;
-        self.slash_bounty_motes = next_bounty;
-        self.stakes[stake_idx].slashed = true;
+        let validation = self.validate_slash_stateful(tx)?;
+        self.total_slashed_motes = validation.next_slashed;
+        self.slash_burned_motes = validation.next_burned;
+        self.slash_bounty_motes = validation.next_bounty;
+        self.stakes[validation.stake_idx].slashed = true;
+        if let Some(validator_id) = validation.validator_id {
+            if let Some(bond) = self.validator_bonds.get_mut(&validator_id) {
+                bond.slashed = true;
+            }
+        }
         Ok(())
     }
 
@@ -1353,6 +2001,9 @@ impl LedgerState {
     }
 
     fn apply_shield(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        if self.pool_freeze.frozen {
+            return Err(LedgerError::ShieldedPoolFrozen);
+        }
         let VeyTx::Shield {
             anchor_root,
             from_pubkey,
@@ -1626,6 +2277,9 @@ fn rebuild_transparent_accounts(
 fn validate_snapshot_pools(
     snap: &LedgerSnapshot,
     transparent_acct_total: u128,
+    active_user_bonded_motes: u128,
+    active_eco_bonded_motes: u128,
+    slashed_bond_motes: u128,
 ) -> Result<(), LedgerError> {
     if snap.validator_rewards_pool_motes < snap.total_minted_rewards_motes {
         return Err(LedgerError::CorruptSnapshot(
@@ -1637,12 +2291,241 @@ fn validate_snapshot_pools(
         + u128::from(snap.shielded_pool_motes)
         + u128::from(snap.burned_fees_motes)
         + u128::from(snap.validator_tips_motes)
-        + u128::from(snap.validator_rewards_pool_motes);
+        + u128::from(snap.validator_rewards_pool_motes)
+        + active_user_bonded_motes
+        + active_eco_bonded_motes
+        + slashed_bond_motes
+        + u128::from(snap.ecosystem_infra_remaining_motes);
+    let min_vylt = u128::from(snap.genesis.ops_gas_float_motes);
+    if tracked_vylt < min_vylt {
+        return Err(LedgerError::CorruptSnapshot(
+            "tracked native pools below genesis ops_gas_float_motes",
+        ));
+    }
+    let non_restitution_genesis = snap
+        .genesis
+        .total_motes
+        .checked_sub(snap.genesis.victim_vault_motes)
+        .ok_or(LedgerError::CorruptSnapshot(
+            "genesis victim_vault_motes exceeds total_motes",
+        ))?;
     let max_vylt =
-        u128::from(snap.genesis.total_motes) + u128::from(snap.total_minted_rewards_motes);
+        u128::from(non_restitution_genesis) + u128::from(snap.total_minted_rewards_motes);
     if tracked_vylt > max_vylt {
         return Err(LedgerError::CorruptSnapshot(
-            "tracked native pools exceed total_motes plus minted rewards",
+            "tracked native pools exceed non-restitution genesis plus minted rewards",
+        ));
+    }
+    Ok(())
+}
+
+type RebuiltValidatorBonds = (
+    BTreeMap<[u8; 32], ValidatorBondRecord>,
+    u128,
+    u128,
+    u128,
+    u128,
+    HashSet<[u8; 32]>,
+    BTreeMap<[u8; 32], bool>,
+);
+
+struct SlashValidation {
+    stake_idx: usize,
+    validator_id: Option<[u8; 32]>,
+    next_slashed: u64,
+    next_burned: u64,
+    next_bounty: u64,
+}
+
+fn validate_snapshot_bonds(
+    bonds: &[ValidatorBondRecord],
+) -> Result<RebuiltValidatorBonds, LedgerError> {
+    let mut map = BTreeMap::new();
+    let mut burn_map = BTreeMap::new();
+    let mut slashed_burns = HashSet::new();
+    let mut active_user_bonded = 0u128;
+    let mut active_eco_bonded = 0u128;
+    let mut slashed_eco_bonded = 0u128;
+    let mut slashed_total = 0u128;
+
+    for bond in bonds {
+        if !is_valid_non_identity_point(&bond.validator_id)
+            || !is_valid_non_identity_point(&bond.burn_commitment)
+        {
+            return Err(LedgerError::CorruptSnapshot(
+                "validator bond has invalid or identity key",
+            ));
+        }
+        if map.insert(bond.validator_id, bond.clone()).is_some() {
+            return Err(LedgerError::CorruptSnapshot(
+                "duplicate validator_id in validator_bonds",
+            ));
+        }
+        if burn_map
+            .insert(bond.burn_commitment, bond.slashed)
+            .is_some()
+        {
+            return Err(LedgerError::CorruptSnapshot(
+                "duplicate burn_commitment in validator_bonds",
+            ));
+        }
+        let self_total = bond
+            .total_self_bond_motes()
+            .map_err(|_| LedgerError::CorruptSnapshot("validator self-bond overflow"))?;
+        if self_total < MIN_VALIDATOR_SELF_BOND_MOTES {
+            return Err(LedgerError::CorruptSnapshot(
+                "validator bond self-bond below minimum",
+            ));
+        }
+        let max_del = bond
+            .max_delegation_motes()
+            .map_err(|_| LedgerError::CorruptSnapshot("validator max delegation overflow"))?;
+        if bond.delegated_motes > max_del {
+            return Err(LedgerError::CorruptSnapshot(
+                "validator delegated_motes exceeds delegation cap",
+            ));
+        }
+        if bond.vested_ecosystem_motes > bond.ecosystem_grant_bond_motes {
+            return Err(LedgerError::CorruptSnapshot(
+                "vested_ecosystem_motes exceeds ecosystem_grant_bond_motes",
+            ));
+        }
+        if bond.ecosystem_live_epochs > ECOSYSTEM_GRANT_VESTING_EPOCHS {
+            return Err(LedgerError::CorruptSnapshot(
+                "ecosystem_live_epochs exceeds vesting window",
+            ));
+        }
+        let mut del_sum = 0u64;
+        let mut prev_del: Option<[u8; 32]> = None;
+        for (delegator_id, amt) in &bond.delegations {
+            if !is_valid_non_identity_point(delegator_id) || *amt == 0 {
+                return Err(LedgerError::CorruptSnapshot(
+                    "invalid delegator address or zero delegation in bond",
+                ));
+            }
+            if let Some(p) = prev_del {
+                if *delegator_id <= p {
+                    return Err(LedgerError::CorruptSnapshot(
+                        "validator delegations must be strictly sorted and unique",
+                    ));
+                }
+            }
+            prev_del = Some(*delegator_id);
+            del_sum = del_sum
+                .checked_add(*amt)
+                .ok_or(LedgerError::CorruptSnapshot("delegation sum overflow"))?;
+        }
+        if del_sum != bond.delegated_motes {
+            return Err(LedgerError::CorruptSnapshot(
+                "delegated_motes mismatch against delegations entries",
+            ));
+        }
+        let bond_total = bond
+            .total_bond_motes()
+            .map_err(|_| LedgerError::CorruptSnapshot("validator total bond overflow"))?;
+        if bond.slashed {
+            slashed_burns.insert(bond.burn_commitment);
+            slashed_eco_bonded += u128::from(bond.ecosystem_grant_bond_motes);
+            slashed_total += u128::from(bond_total);
+        } else {
+            active_user_bonded +=
+                u128::from(bond.self_bond_motes) + u128::from(bond.delegated_motes);
+            active_eco_bonded += u128::from(bond.ecosystem_grant_bond_motes);
+        }
+    }
+
+    Ok((
+        map,
+        active_user_bonded,
+        active_eco_bonded,
+        slashed_eco_bonded,
+        slashed_total,
+        slashed_burns,
+        burn_map,
+    ))
+}
+
+fn validate_snapshot_pool_freeze(
+    pf: &PoolFreezeState,
+    shielded_pool_motes: u64,
+    total_supply_motes: u64,
+) -> Result<(), LedgerError> {
+    let mut sum = 0u64;
+    let mut prev: Option<[u8; 32]> = None;
+    let mut keys = HashSet::with_capacity(pf.recovery_commitments.len());
+    for (cm, amt) in &pf.recovery_commitments {
+        if *cm == [0u8; 32] || *amt == 0 {
+            return Err(LedgerError::CorruptSnapshot(
+                "invalid zero PQ recovery commitment or amount",
+            ));
+        }
+        if let Some(p) = prev {
+            if *cm <= p {
+                return Err(LedgerError::CorruptSnapshot(
+                    "PQ recovery commitments must be strictly sorted and unique",
+                ));
+            }
+        }
+        prev = Some(*cm);
+        keys.insert(*cm);
+        sum = sum.checked_add(*amt).ok_or(LedgerError::CorruptSnapshot(
+            "PQ recovery commitment sum overflow",
+        ))?;
+    }
+    if sum != pf.total_committed_recovery_motes {
+        return Err(LedgerError::CorruptSnapshot(
+            "total_committed_recovery_motes mismatch against recovery_commitments",
+        ));
+    }
+    if pf.total_committed_recovery_motes > total_supply_motes {
+        return Err(LedgerError::CorruptSnapshot(
+            "total_committed_recovery_motes exceeds genesis supply",
+        ));
+    }
+    let mut spent_sum = 0u64;
+    for spent in &pf.spent_recovery_commitments {
+        if *spent == [0u8; 32] || !keys.contains(spent) {
+            return Err(LedgerError::CorruptSnapshot(
+                "spent PQ recovery commitment missing from registered commitments",
+            ));
+        }
+        let amt = pf
+            .commitment_amount(spent)
+            .ok_or(LedgerError::CorruptSnapshot(
+                "spent PQ recovery commitment missing from registered commitments",
+            ))?;
+        spent_sum = spent_sum
+            .checked_add(amt)
+            .ok_or(LedgerError::CorruptSnapshot(
+                "spent PQ recovery commitment sum overflow",
+            ))?;
+    }
+    let unspent_committed = pf
+        .total_committed_recovery_motes
+        .checked_sub(spent_sum)
+        .ok_or(LedgerError::CorruptSnapshot(
+            "spent PQ recovery commitments exceed total committed",
+        ))?;
+    if pf.frozen {
+        if pf.frozen_epoch.is_none() {
+            return Err(LedgerError::CorruptSnapshot(
+                "frozen pool missing frozen_epoch",
+            ));
+        }
+        if unspent_committed > pf.frozen_pool_cap_motes
+            || pf.frozen_pool_cap_motes > shielded_pool_motes
+        {
+            return Err(LedgerError::CorruptSnapshot(
+                "frozen pool cap or unspent recovery commitments exceed shielded_pool_motes",
+            ));
+        }
+    } else if pf.frozen_epoch.is_some()
+        || pf.frozen_pool_cap_motes != 0
+        || !pf.spent_recovery_commitments.is_empty()
+        || pf.total_committed_recovery_motes > shielded_pool_motes
+    {
+        return Err(LedgerError::CorruptSnapshot(
+            "unfrozen pool has invalid freeze state or commitments exceeding shielded_pool_motes",
         ));
     }
     Ok(())
@@ -1780,9 +2663,12 @@ fn validate_snapshot_stakes(
     total_slashed_motes: u64,
     slash_burned_motes: u64,
     slash_bounty_motes: u64,
+    bond_burns: &BTreeMap<[u8; 32], bool>,
+    slashed_bond_burns: &HashSet<[u8; 32]>,
+    slashed_bond_motes: u128,
 ) -> Result<(), LedgerError> {
     let mut seen_stakes = HashSet::new();
-    let mut slashed_sum = 0u64;
+    let mut slashed_sum = slashed_bond_motes;
     for stake in stakes {
         if stake.epoch_rounds == 0 || stake.staked_motes == 0 {
             return Err(LedgerError::CorruptSnapshot(
@@ -1800,12 +2686,20 @@ fn validate_snapshot_stakes(
             ));
         }
         if stake.slashed {
-            slashed_sum = slashed_sum
-                .checked_add(stake.staked_motes)
-                .ok_or(LedgerError::CorruptSnapshot("slashed stake sum overflow"))?;
+            if let Some(&bond_slashed) = bond_burns.get(&stake.burn_commitment) {
+                if !bond_slashed {
+                    return Err(LedgerError::CorruptSnapshot(
+                        "slashed stake conflicts with unslashed validator bond",
+                    ));
+                }
+            } else if !slashed_bond_burns.contains(&stake.burn_commitment) {
+                slashed_sum = slashed_sum
+                    .checked_add(u128::from(stake.staked_motes))
+                    .ok_or(LedgerError::CorruptSnapshot("slashed stake sum overflow"))?;
+            }
         }
     }
-    if slashed_sum != total_slashed_motes {
+    if slashed_sum != u128::from(total_slashed_motes) {
         return Err(LedgerError::CorruptSnapshot(
             "total_slashed_motes mismatch against slashed stakes",
         ));

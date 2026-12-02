@@ -1,5 +1,6 @@
 //! Binary entrypoint for the Veylith devnet/testnet validator node & JSON-RPC server.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -9,14 +10,22 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use veylith_crypto::onion::OnionKeypair;
-use veylith_crypto::{decode_hex32, encode_hex, is_valid_non_identity_point};
-use veylith_net::{DandelionConfig, P2pNode, P2pTransport};
+use veylith_crypto::{
+    decode_hex32, encode_hex, format_transparent_address, is_valid_non_identity_point,
+    parse_transparent_address, DeterministicRng, TrapdoorValidatorKey,
+};
+use veylith_net::{
+    load_peer_book_filtered, resolve_dns_seeds, DandelionConfig, P2pNode, P2pTransport,
+    MAX_PERSISTED_PEERS,
+};
 use veylith_node::http::{HttpServerOptions, TlsServerConfig};
 use veylith_node::{
-    load_or_generate_onion_key, load_or_generate_validator_keys, random_os_seed,
-    run_http_server_with_options, spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode,
+    load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_validator_keys,
+    parse_faucet_secret_hex, random_os_seed, run_http_server_with_options, spawn_p2p_sync_loop,
+    NodeConfig, NodeEngine, NodeMode,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StorageBackend {
@@ -29,12 +38,15 @@ struct NodeCliConfig {
     p2p_bind: Option<String>,
     p2p_transport: P2pTransport,
     peers: Vec<SocketAddr>,
+    dns_seeds: Vec<String>,
     bridge_peers: Vec<(SocketAddr, [u8; 32])>,
     quic_peers: Vec<(SocketAddr, [u8; 32])>,
     seed: u64,
     explicit_seed: bool,
     mode: NodeMode,
     enable_faucet: bool,
+    faucet_secret: Option<Zeroizing<String>>,
+    faucet_pubkey: Option<[u8; 32]>,
     faucet_cooldown_secs: u64,
     data_dir: Option<PathBuf>,
     storage: StorageBackend,
@@ -60,6 +72,7 @@ fn print_usage() {
          \t--p2p-bind <host:port>          Optional live Dandelion++ P2P socket listen address\n\
          \t--p2p-transport <tcp|quic|obfs> P2P transport (default: tcp; obfs hides wire traffic)\n\
          \t--peer <host:port>              Remote P2P peer address (repeatable)\n\
+         \t--dns-seed <host:port>          DNS seed host:port to resolve into P2P peers (repeatable)\n\
          \t--bridge-peer <addr>:<hex_pk>   Authenticated ObfsBridge peer endpoint & static 32B hex pubkey (repeatable)\n\
          \t--quic-peer <addr>:<hex_id>     Pinned QUIC peer address & 32B hex mTLS identity fingerprint (repeatable)\n\
          \t--validator-slot <index>        Committee validator index owned by this node (repeatable; multi-operator)\n\
@@ -69,6 +82,8 @@ fn print_usage() {
          \t--tls-self-signed               Generate ephemeral self-signed HTTPS/WSS cert (written to data dir if set)\n\
          \t--allowed-host <host>           Additional Host header allowed (CDN/fronting; repeatable)\n\
          \t--enable-faucet                 Enable rate-limited POST /api/faucet in testnet mode\n\
+         \t--faucet-secret <hex|@path>     Explicit 32B hex testnet faucet secret (or @file)\n\
+         \t--faucet-pubkey <VYLTP|hex>     Explicit testnet OpsGasFloat pubkey override (verify-only)\n\
          \t--faucet-cooldown <secs>        Per-IP cooldown between faucet claims (default: 60)\n\
          \t--seed <u64>                    Deterministic genesis seed (default: 20261125)\n\
          \t--data-dir <path>               Optional persistent storage directory (BLAKE3-verified)\n\
@@ -77,18 +92,55 @@ fn print_usage() {
     );
 }
 
+fn read_faucet_secret_arg(raw: String) -> Result<Zeroizing<String>, String> {
+    let raw = Zeroizing::new(raw);
+    if let Some(path) = raw.strip_prefix('@') {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("failed reading faucet secret file '{path}' metadata: {e}"))?;
+        if meta.len() > 4096 {
+            return Err(format!("faucet secret file '{path}' exceeds maximum size"));
+        }
+        let content = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("failed reading faucet secret file '{path}': {e}"))?,
+        );
+        return Ok(Zeroizing::new(content.trim().to_string()));
+    }
+    Ok(Zeroizing::new(raw.trim().to_string()))
+}
+
+fn parse_faucet_pubkey_arg(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    let pk = if let Ok(addr_pk) = parse_transparent_address(trimmed) {
+        addr_pk
+    } else {
+        decode_hex32(trimmed).ok_or_else(|| {
+            format!("invalid --faucet-pubkey '{trimmed}': expected VYLTP... or 64-char hex")
+        })?
+    };
+    if !is_valid_non_identity_point(&pk) {
+        return Err(String::from(
+            "invalid --faucet-pubkey: non-canonical or identity point",
+        ));
+    }
+    Ok(pk)
+}
+
 fn parse_args() -> Result<NodeCliConfig, String> {
     let mut cfg = NodeCliConfig {
         bind: String::from("127.0.0.1:8787"),
         p2p_bind: None,
         p2p_transport: P2pTransport::Tcp,
         peers: Vec::new(),
+        dns_seeds: Vec::new(),
         bridge_peers: Vec::new(),
         quic_peers: Vec::new(),
         seed: 20261125,
         explicit_seed: false,
         mode: NodeMode::Demo,
         enable_faucet: false,
+        faucet_secret: None,
+        faucet_pubkey: None,
         faucet_cooldown_secs: 60,
         data_dir: None,
         storage: StorageBackend::Redb,
@@ -237,6 +289,30 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --faucet-cooldown '{raw}': expected u64"))?;
             }
+            "--dns-seed" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--dns-seed requires <host:port>"))?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+                    return Err(format!("invalid --dns-seed '{raw}': expected <host:port>"));
+                }
+                cfg.dns_seeds.push(trimmed.to_string());
+            }
+            "--faucet-secret" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--faucet-secret requires <hex|@path>"))?;
+                let secret = read_faucet_secret_arg(raw)?;
+                let _ = parse_faucet_secret_hex(&secret)?;
+                cfg.faucet_secret = Some(secret);
+            }
+            "--faucet-pubkey" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--faucet-pubkey requires <VYLTP...|hex>"))?;
+                cfg.faucet_pubkey = Some(parse_faucet_pubkey_arg(&raw)?);
+            }
             "--seed" => {
                 let raw = args
                     .next()
@@ -286,6 +362,16 @@ fn parse_args() -> Result<NodeCliConfig, String> {
     }
     if !cfg.quic_peers.is_empty() && cfg.p2p_transport != P2pTransport::Quic {
         return Err(String::from("--quic-peer requires --p2p-transport quic"));
+    }
+    if cfg.mode == NodeMode::Demo && (cfg.faucet_secret.is_some() || cfg.faucet_pubkey.is_some()) {
+        return Err(String::from(
+            "--faucet-secret and --faucet-pubkey require --mode testnet",
+        ));
+    }
+    if cfg.enable_faucet && cfg.faucet_pubkey.is_some() && cfg.faucet_secret.is_none() {
+        return Err(String::from(
+            "--enable-faucet with --faucet-pubkey requires --faucet-secret",
+        ));
     }
     if cfg.mode == NodeMode::Demo {
         cfg.enable_faucet = true;
@@ -397,17 +483,50 @@ fn main() -> ExitCode {
             cfg.seed,
         )
     };
-    let mut engine_res = if cfg.mode == NodeMode::Testnet && !cfg.explicit_seed {
-        match load_or_generate_validator_keys(cfg.data_dir.as_deref()) {
-            Ok(validators) => NodeEngine::new_with_store(node_cfg, store, validators),
-            Err(e) => Err(e),
-        }
-    } else {
-        if cfg.mode == NodeMode::Testnet && cfg.explicit_seed {
+    let mut testnet_faucet_pk: Option<[u8; 32]> = None;
+    let mut engine_res = if cfg.mode == NodeMode::Testnet {
+        let validators = if !cfg.explicit_seed {
+            load_or_generate_validator_keys(cfg.data_dir.as_deref())
+        } else {
             eprintln!(
                 "warning: --seed in testnet mode uses deterministic validator & onion secrets; omit --seed for CSPRNG keys"
             );
+            let mut rng = DeterministicRng::from_seed(cfg.seed);
+            Ok((0..4)
+                .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+                .collect())
+        };
+        let faucet_pair: Result<(Option<_>, Option<[u8; 32]>), String> =
+            if let Some(secret_raw) = cfg.faucet_secret.as_ref() {
+                parse_faucet_secret_hex(secret_raw).and_then(|fk| {
+                    let pk = fk.public_key();
+                    if let Some(expected_pk) = cfg.faucet_pubkey {
+                        if pk != expected_pk {
+                            return Err(String::from(
+                                "--faucet-pubkey does not match --faucet-secret",
+                            ));
+                        }
+                    }
+                    Ok((Some(fk), Some(pk)))
+                })
+            } else if let Some(pk) = cfg.faucet_pubkey {
+                Ok((None, Some(pk)))
+            } else if cfg.enable_faucet {
+                load_or_generate_faucet_key(cfg.data_dir.as_deref()).map(|fk| {
+                    let pk = fk.public_key();
+                    (Some(fk), Some(pk))
+                })
+            } else {
+                Ok((None, None))
+            };
+        match (validators, faucet_pair) {
+            (Ok(v), Ok((fk, fpk))) => {
+                testnet_faucet_pk = fpk;
+                NodeEngine::new_with_store_and_faucet(node_cfg, store, v, fk, fpk)
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
         }
+    } else {
         NodeEngine::new_with_store_default(node_cfg, store)
     };
     if let Ok(ref mut node_engine) = engine_res {
@@ -423,14 +542,41 @@ fn main() -> ExitCode {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut _sync_handle = None;
+    let peer_book_path = cfg.data_dir.as_ref().map(|d| d.join("peers.json"));
     if let Some(p2p_bind) = &cfg.p2p_bind {
+        let mut initial_peers = cfg.peers.clone();
+        let allow_loopback = p2p_bind
+            .parse::<SocketAddr>()
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(false)
+            || cfg.peers.iter().any(|p| p.ip().is_loopback());
+        if !cfg.dns_seeds.is_empty() {
+            initial_peers.extend(resolve_dns_seeds(&cfg.dns_seeds, MAX_PERSISTED_PEERS));
+        }
+        if let Some(ref book_path) = peer_book_path {
+            match load_peer_book_filtered(book_path, None, allow_loopback) {
+                Ok(persisted) => initial_peers.extend(persisted),
+                Err(err) => {
+                    eprintln!(
+                        "warning: failed loading persisted peers from '{}': {err}",
+                        book_path.display()
+                    );
+                }
+            }
+        }
+        let mut seen_peers = HashSet::new();
+        initial_peers.retain(|addr| seen_peers.insert(*addr));
+        if initial_peers.len() > MAX_PERSISTED_PEERS {
+            initial_peers.truncate(MAX_PERSISTED_PEERS);
+        }
+        let initial_peer_count = initial_peers.len();
         match P2pNode::spawn_with_onion_key(
             p2p_bind,
             cfg.p2p_transport,
             p2p_seed,
             1,
             DandelionConfig::default(),
-            cfg.peers.clone(),
+            initial_peers,
             onion_key,
         ) {
             Ok(p2p) => {
@@ -448,6 +594,7 @@ fn main() -> ExitCode {
                 let quic_peer_id_hex = p2p.local_quic_peer_id().map(|id| encode_hex(&id));
                 if let Ok(mut guard) = engine.write() {
                     guard.attach_p2p(Arc::new(p2p));
+                    guard.set_peer_book_path(peer_book_path.clone());
                 }
                 _sync_handle = Some(spawn_p2p_sync_loop(
                     Arc::clone(&engine),
@@ -460,9 +607,7 @@ fn main() -> ExitCode {
                 };
                 println!(
                     "P2P Gossip    : {} ({}, {} peer(s))",
-                    p2p_addr,
-                    t_label,
-                    cfg.peers.len()
+                    p2p_addr, t_label, initial_peer_count
                 );
                 if let Some(quic_id) = quic_peer_id_hex {
                     println!("QUIC Peer ID  : {quic_id}");
@@ -482,7 +627,10 @@ fn main() -> ExitCode {
     };
     let scheme = if tls_cfg.is_some() { "https" } else { "http" };
     let ws_scheme = if tls_cfg.is_some() { "wss" } else { "ws" };
-    println!("Veylith node booted [mode={mode_label}, seed={}]", cfg.seed);
+    println!("Veylith node booted [mode={mode_label}]");
+    if let Some(pk) = testnet_faucet_pk {
+        println!("Faucet Float  : {}", format_transparent_address(&pk));
+    }
     if let Some(dir) = &cfg.data_dir {
         let backend_label = match cfg.storage {
             StorageBackend::Redb => "redb-acid",

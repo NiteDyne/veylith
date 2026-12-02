@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{encode_hex, hash32};
@@ -49,6 +49,7 @@ pub struct FileLedgerStore {
     dir: PathBuf,
     wal_checkpoint_interval: usize,
     wal_txs_since_checkpoint: Arc<AtomicUsize>,
+    signed_rounds_lock: Arc<Mutex<()>>,
 }
 
 impl FileLedgerStore {
@@ -63,6 +64,7 @@ impl FileLedgerStore {
             dir: dir.into(),
             wal_checkpoint_interval: interval.max(1),
             wal_txs_since_checkpoint: Arc::new(AtomicUsize::new(0)),
+            signed_rounds_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -414,6 +416,10 @@ impl LedgerStore for FileLedgerStore {
         author: [u8; 32],
         header_digest: [u8; 32],
     ) -> Result<(), StorageError> {
+        let _guard = self
+            .signed_rounds_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("signed rounds lock poisoned")))?;
         let mut records = self.load_signed_round_records()?;
         if let Some(existing) = records
             .iter()
@@ -450,6 +456,10 @@ impl LedgerStore for FileLedgerStore {
     }
 
     fn load_signed_rounds(&self, epoch: u64) -> Result<Vec<crate::SignedRoundEntry>, StorageError> {
+        let _guard = self
+            .signed_rounds_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("signed rounds lock poisoned")))?;
         let records = self.load_signed_round_records()?;
         Ok(records
             .into_iter()

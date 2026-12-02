@@ -251,7 +251,8 @@ pub(crate) fn read_exact_with_deadline(
             )));
         }
         let remaining = deadline.saturating_duration_since(now);
-        let slice_timeout = remaining.min(Duration::from_millis(150));
+        // Clamp to >= 1ms so sub-millisecond remainders never round to 0 (infinite socket timeout).
+        let slice_timeout = remaining.clamp(Duration::from_millis(1), Duration::from_millis(150));
         let _ = stream.set_read_timeout(Some(slice_timeout));
         match stream.read(&mut buf[done..]) {
             Ok(0) => return Err(NetError::Io(String::from("peer closed connection"))),
@@ -403,6 +404,7 @@ impl EncryptedPeerStream {
 
     /// Accepts an inbound `TcpStream` and completes the responder side of the Ristretto255 ECDH handshake.
     pub fn accept(mut stream: TcpStream) -> Result<Self, NetError> {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
         let mut client_pub = [0u8; 32];
         read_exact_with_deadline(&mut stream, &mut client_pub, deadline)?;
@@ -440,7 +442,7 @@ impl EncryptedPeerStream {
 
     /// Encrypts and writes a binary `WireMessage` frame `[u32::be len][ciphertext][32B MAC]`.
     pub fn write_msg(&mut self, msg: &WireMessage) -> Result<(), NetError> {
-        let mut buf = encode_wire_message(msg)?;
+        let mut buf = Zeroizing::new(encode_wire_message(msg)?);
         if buf.is_empty() {
             return Err(NetError::EmptyFrame);
         }
@@ -501,7 +503,7 @@ impl EncryptedPeerStream {
                 max: MAX_P2P_FRAME_BYTES,
             });
         }
-        let mut buf = vec![0u8; frame_len];
+        let mut buf = Zeroizing::new(vec![0u8; frame_len]);
         read_exact_with_deadline(&mut self.stream, &mut buf, deadline)?;
         let mut mac = [0u8; WIRE_MAC_LEN];
         read_exact_with_deadline(&mut self.stream, &mut mac, deadline)?;

@@ -19,7 +19,7 @@ use veylith_wallet::{
     build_unshield_tx, create_disclosure, parse_vylt_motes, scan_outputs,
     verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote, WalletStore,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Single decrypted payment row displayed in the native desktop wallet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +199,9 @@ impl WalletController {
 
     /// Locks the keystore, dropping decrypted key material and cached notes from memory.
     pub fn lock(&mut self) {
-        self.store = None;
+        if let Some(mut store) = self.store.take() {
+            store.zeroize();
+        }
         self.passphrase = None;
         self.clear_sync_cache();
     }
@@ -696,6 +698,15 @@ mod tests {
             .expect("verify disclosure");
         assert!(ver.verified);
         assert_eq!(ver.amount_motes, 12_345_000_000);
+        let bob_stealth = ctrl
+            .accounts()
+            .into_iter()
+            .find(|(n, _)| n == "bob")
+            .map(|(_, a)| a)
+            .expect("bob account present");
+        assert_eq!(ver.recipient_address, bob_stealth);
+        assert_eq!(ver.recipient_view_pk.len(), 64);
+        assert_eq!(ver.recipient_spend_pk.len(), 64);
 
         // Dual-lane exchange workflow: alice unshields 30 VYLT -> bob public -> bob shields 10 VYLT -> bob private.
         let alice_stealth = ctrl

@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 
 use veylith_crypto::hash32;
 use veylith_ledger::VeyTx;
+use zeroize::Zeroize;
 
 const MAX_EMBARGO_ENTRIES: usize = 4_096;
 
@@ -40,6 +41,12 @@ pub struct DandelionRouter {
     node_secret: [u8; 32],
     config: DandelionConfig,
     embargo_deadlines: BTreeMap<[u8; 32], (u64, VeyTx)>,
+}
+
+impl Drop for DandelionRouter {
+    fn drop(&mut self) {
+        self.node_secret.zeroize();
+    }
 }
 
 impl DandelionRouter {
@@ -139,7 +146,7 @@ impl DandelionRouter {
             .or_insert((deadline, tx));
     }
 
-    /// Cancels an active stem embargo once the transaction has fluffed cleanly.
+    /// Cancels an active stem embargo once the transaction has fluffed.
     pub fn clear_embargo(&mut self, tx_digest: &[u8; 32]) {
         self.embargo_deadlines.remove(tx_digest);
     }

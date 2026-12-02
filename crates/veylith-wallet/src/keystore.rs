@@ -11,7 +11,7 @@ use veylith_crypto::{
     decode_hex32, encode_hex, format_stealth_address_for_network, parse_transparent_address,
     AddressNetwork, StealthAddress, StealthKeypair, TransparentKeypair,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::scanner::parse_stealth_address;
 
@@ -27,20 +27,16 @@ const MAX_BALLOON_MEM_BLOCKS: u32 = 4_194_304;
 const MAX_BALLOON_TIME_ROUNDS: u32 = 32;
 
 /// Serializable wallet keypair record stored locally in JSON (secret fields zeroized on drop).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct WalletEntry {
+    #[zeroize(skip)]
     pub name: String,
     pub view_sk_hex: String,
     pub spend_sk_hex: String,
+    #[zeroize(skip)]
     pub view_pk_hex: String,
+    #[zeroize(skip)]
     pub spend_pk_hex: String,
-}
-
-impl Drop for WalletEntry {
-    fn drop(&mut self) {
-        self.view_sk_hex.zeroize();
-        self.spend_sk_hex.zeroize();
-    }
 }
 
 impl WalletEntry {
@@ -110,8 +106,8 @@ impl WalletEntry {
     }
 }
 
-/// On-disk JSON collection of named stealth wallets.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// On-disk JSON collection of named stealth wallets (zeroized on drop).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct WalletStore {
     pub wallets: Vec<WalletEntry>,
 }
@@ -133,7 +129,7 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.bak", path.display()))
 }
 
-fn read_bounded_string(path: &Path, label: &str) -> Result<String, String> {
+fn read_bounded_string(path: &Path, label: &str) -> Result<Zeroizing<String>, String> {
     let meta =
         fs::metadata(path).map_err(|e| format!("failed inspecting {label} metadata: {e}"))?;
     if meta.len() > MAX_KEYSTORE_FILE_BYTES {
@@ -141,10 +137,12 @@ fn read_bounded_string(path: &Path, label: &str) -> Result<String, String> {
             "{label} exceeds maximum size of {MAX_KEYSTORE_FILE_BYTES} bytes"
         ));
     }
-    fs::read_to_string(path).map_err(|e| format!("failed reading {label}: {e}"))
+    fs::read_to_string(path)
+        .map(Zeroizing::new)
+        .map_err(|e| format!("failed reading {label}: {e}"))
 }
 
-fn read_string_with_backup(path: &Path) -> Result<Option<(String, bool)>, String> {
+fn read_string_with_backup(path: &Path) -> Result<Option<(Zeroizing<String>, bool)>, String> {
     let bak = backup_path(path);
     if path.exists() {
         let raw = read_bounded_string(path, "wallet file")?;
@@ -400,8 +398,10 @@ impl WalletStore {
 
     /// Writes `WalletStore` crash-safely via `.tmp` + `sync_all()` + atomic replace.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("failed serializing wallet store: {e}"))?;
+        let json = Zeroizing::new(
+            serde_json::to_string_pretty(self)
+                .map_err(|e| format!("failed serializing wallet store: {e}"))?,
+        );
         write_atomic_with_backup(path, json.as_bytes())
     }
 

@@ -1,15 +1,15 @@
 //! Genesis allocation, restitution vesting vault, staking emissions, and EIP-1559 fee market state.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{hash32, MerkleAccumulator, MerkleProof};
 
 use crate::{
     LedgerError, BPS_DENOMINATOR, CLAIM_WINDOW_DAYS, DEFAULT_MIN_BASE_FEE_MOTES,
-    DEFAULT_TARGET_BATCH_TXS, EPOCHS_PER_YEAR, MAX_BASE_FEE_MOTES, MOTES_PER_VYLT,
-    RESTITUTION_IMMEDIATE_BPS, RESTITUTION_VESTING_DAYS, TAIL_EMISSION_VYLT, YEAR_1_EMISSION_VYLT,
-    YEAR_2_EMISSION_VYLT, YEAR_3_EMISSION_VYLT, YEAR_4_EMISSION_VYLT,
+    DEFAULT_TARGET_BATCH_TXS, EPOCHS_PER_YEAR, MAX_BASE_FEE_MOTES, MAX_DELEGATION_MULTIPLE,
+    MOTES_PER_VYLT, RESTITUTION_IMMEDIATE_BPS, RESTITUTION_VESTING_DAYS, TAIL_EMISSION_VYLT,
+    YEAR_1_EMISSION_VYLT, YEAR_2_EMISSION_VYLT, YEAR_3_EMISSION_VYLT, YEAR_4_EMISSION_VYLT,
 };
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -328,6 +328,157 @@ impl FeeMarketState {
                 "fee market base_fee_motes outside protocol bounds",
             ));
         }
+        Ok(())
+    }
+}
+
+/// Computes the canonical PQ recovery commitment `BLAKE3("veylith.pq0.recovery.v1", pq_seed || to_pubkey || amount_motes.to_le_bytes())`.
+pub fn compute_pq_recovery_commitment(
+    pq_seed: &[u8; 32],
+    to_pubkey: &[u8; 32],
+    amount_motes: u64,
+) -> [u8; 32] {
+    hash32(
+        b"veylith.pq0.recovery.v1",
+        &[pq_seed, to_pubkey, &amount_motes.to_le_bytes()],
+    )
+}
+
+/// Dynamic VeilStake validator bond record tracking operator self-bond, ecosystem grant vesting,
+/// capped delegations, slashing status, and unbonding delay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorBondRecord {
+    pub validator_id: [u8; 32],
+    pub burn_commitment: [u8; 32],
+    pub self_bond_motes: u64,
+    #[serde(default)]
+    pub ecosystem_grant_bond_motes: u64,
+    #[serde(default)]
+    pub vested_ecosystem_motes: u64,
+    #[serde(default)]
+    pub ecosystem_live_epochs: u64,
+    #[serde(default)]
+    pub delegated_motes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<([u8; 32], u64)>,
+    #[serde(default)]
+    pub slashed: bool,
+    #[serde(default)]
+    pub unbonding_unlock_epoch: Option<u64>,
+}
+
+impl ValidatorBondRecord {
+    /// Returns combined operator and ecosystem self-bond backing delegation limits and eligibility.
+    pub fn total_self_bond_motes(&self) -> Result<u64, LedgerError> {
+        self.self_bond_motes
+            .checked_add(self.ecosystem_grant_bond_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)
+    }
+
+    /// Returns total slashable stake (`self_bond + ecosystem_grant_bond + delegated`).
+    pub fn total_bond_motes(&self) -> Result<u64, LedgerError> {
+        self.total_self_bond_motes()?
+            .checked_add(self.delegated_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)
+    }
+
+    /// Returns maximum delegated motes permitted (`total_self_bond * MAX_DELEGATION_MULTIPLE`).
+    pub fn max_delegation_motes(&self) -> Result<u64, LedgerError> {
+        self.total_self_bond_motes()?
+            .checked_mul(MAX_DELEGATION_MULTIPLE)
+            .ok_or(LedgerError::ArithmeticOverflow)
+    }
+
+    /// Returns unvested non-transferable ecosystem grant motes remaining locked.
+    pub fn unvested_ecosystem_motes(&self) -> u64 {
+        self.ecosystem_grant_bond_motes
+            .saturating_sub(self.vested_ecosystem_motes)
+    }
+
+    pub(crate) fn add_delegation(
+        &mut self,
+        delegator_id: [u8; 32],
+        amount_motes: u64,
+    ) -> Result<(), LedgerError> {
+        let next_total = self
+            .delegated_motes
+            .checked_add(amount_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        match self
+            .delegations
+            .binary_search_by_key(&delegator_id, |(k, _)| *k)
+        {
+            Ok(idx) => {
+                self.delegations[idx].1 = self.delegations[idx]
+                    .1
+                    .checked_add(amount_motes)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+            }
+            Err(idx) => {
+                self.delegations.insert(idx, (delegator_id, amount_motes));
+            }
+        }
+        self.delegated_motes = next_total;
+        Ok(())
+    }
+}
+
+/// Deterministic accounting summary returned upon clean completion of validator unbonding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorUnbondOutcome {
+    pub validator_id: [u8; 32],
+    pub self_bond_returned_motes: u64,
+    pub vested_ecosystem_released_motes: u64,
+    pub unvested_ecosystem_returned_motes: u64,
+    pub delegated_returned_motes: u64,
+}
+
+/// Emergency quantum guardrail state freezing Ristretto shielded spends and gating PQ seed-preimage recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolFreezeState {
+    #[serde(default)]
+    pub frozen: bool,
+    #[serde(default)]
+    pub frozen_epoch: Option<u64>,
+    #[serde(default)]
+    pub frozen_pool_cap_motes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_commitments: Vec<([u8; 32], u64)>,
+    #[serde(default)]
+    pub total_committed_recovery_motes: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub spent_recovery_commitments: BTreeSet<[u8; 32]>,
+}
+
+impl PoolFreezeState {
+    /// Looks up a registered PQ recovery commitment amount in `O(log N)`.
+    pub fn commitment_amount(&self, commitment: &[u8; 32]) -> Option<u64> {
+        self.recovery_commitments
+            .binary_search_by_key(commitment, |(k, _)| *k)
+            .ok()
+            .map(|idx| self.recovery_commitments[idx].1)
+    }
+
+    pub(crate) fn insert_commitment(
+        &mut self,
+        commitment: [u8; 32],
+        amount_motes: u64,
+    ) -> Result<(), LedgerError> {
+        let next_total = self
+            .total_committed_recovery_motes
+            .checked_add(amount_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        match self
+            .recovery_commitments
+            .binary_search_by_key(&commitment, |(k, _)| *k)
+        {
+            Ok(_) => return Err(LedgerError::DuplicateRecoveryCommitment),
+            Err(idx) => {
+                self.recovery_commitments
+                    .insert(idx, (commitment, amount_motes));
+            }
+        }
+        self.total_committed_recovery_motes = next_total;
         Ok(())
     }
 }

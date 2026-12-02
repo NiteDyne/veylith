@@ -15,6 +15,7 @@ pub mod address;
 pub mod bulletproof;
 pub mod onion;
 pub mod poseidon2;
+pub mod pq_kem;
 pub mod triptych;
 pub mod vrf;
 
@@ -30,6 +31,7 @@ pub use address::*;
 pub use bulletproof::RangeProof64;
 pub use commitment::*;
 pub use merkle::*;
+pub use pq_kem::*;
 pub use stealth::*;
 pub use transparent::*;
 pub use trapdoor::*;
@@ -193,6 +195,11 @@ impl DomainHasher {
         let mut out = [0u8; 32];
         out.copy_from_slice(&wide[..32]);
         out
+    }
+
+    /// Finalizes XOF output directly into `out` (zero intermediate stack buffer).
+    pub fn finalize_into(self, out: &mut [u8]) {
+        self.hasher.finalize_xof().fill(out);
     }
 
     /// Finalizes into a uniformly reduced Ristretto255 scalar.

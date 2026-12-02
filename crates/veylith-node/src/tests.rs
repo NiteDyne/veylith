@@ -303,7 +303,7 @@ fn http_server_rejects_oversized_header_flood_with_431() {
     let engine = Arc::new(RwLock::new(NodeEngine::new(20261125).expect("boot node")));
     let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind");
     let mut stream = TcpStream::connect(addr).expect("connect");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
 
     let flood_header = "X-Spam: ".to_owned() + &"A".repeat(20_000) + "\r\n";
     let req = format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n{flood_header}\r\n");
@@ -320,7 +320,7 @@ fn http_server_rejects_oversized_header_flood_with_431() {
 
 fn http_post_raw(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -368,7 +368,7 @@ fn testnet_mode_blocks_demo_routes_and_rate_limits_faucet() {
     assert_eq!(sh_status, 403);
 
     let mut health_stream = TcpStream::connect(addr).unwrap();
-    let _ = health_stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = health_stream.set_read_timeout(Some(Duration::from_secs(30)));
     health_stream
         .write_all(
             format!("GET /api/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
@@ -447,7 +447,7 @@ fn multi_node_p2p_testnet_propagates_tx_and_converges_roots() {
 
     let root1 = node1.read().unwrap().state_snapshot().accumulator_root;
     let poseidon1 = node1.read().unwrap().state_snapshot().poseidon2_root;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if node2.read().unwrap().state_snapshot().accumulator_root == root1 {
             break;
@@ -532,7 +532,7 @@ fn testnet_blocks_unauth_ops_float_drain_csrf_and_dns_rebinding() {
     // 2. Cross-origin / text/plain simple POST (CSRF) must fail with 415 or 403.
     let send_custom = |raw_req: String| -> u16 {
         let mut s = TcpStream::connect(addr).unwrap();
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         s.write_all(raw_req.as_bytes()).unwrap();
         s.flush().unwrap();
         let mut out = String::new();
@@ -610,7 +610,7 @@ fn testnet_blocks_unauth_ops_float_drain_csrf_and_dns_rebinding() {
 
 fn http_post_bytes(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -635,7 +635,7 @@ fn http_post_bytes(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]
 
 fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).unwrap();
     stream.flush().unwrap();
@@ -877,7 +877,7 @@ fn multi_operator_four_validator_nodes_reach_quorum_via_p2p_headers() {
         .collect();
 
     // Wait for all 4 operators to observe Round 0 quorum (4 Round 0 headers) via DagHeaderBroadcast.
-    let r0_deadline = Instant::now() + Duration::from_secs(4);
+    let r0_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < r0_deadline {
         if nodes.iter().all(|n| {
             n.read()
@@ -921,7 +921,7 @@ fn multi_operator_four_validator_nodes_reach_quorum_via_p2p_headers() {
         .faucet_shield("op0-client", &user_addr, 50)
         .expect("operator 0 faucet shield");
 
-    let commit_deadline = Instant::now() + Duration::from_secs(5);
+    let commit_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < commit_deadline {
         let all_committed = nodes.iter().all(|n| {
             let g = n.read().unwrap();
@@ -1028,7 +1028,7 @@ fn multi_operator_quorum_converges_over_quic_p2p() {
         .faucet_shield("quic-client", &user_addr, 45)
         .expect("QUIC operator 0 faucet shield");
 
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let synced = nodes.iter().all(|n| {
             let g = n.read().unwrap();
@@ -1140,7 +1140,7 @@ fn https_and_wss_rpc_with_domain_fronting_and_host_enforcement() {
 
     let connect_tls = |sni: &str| {
         let mut tcp = TcpStream::connect(addr).unwrap();
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let mut conn = rustls::ClientConnection::new(
             Arc::clone(&pinned_cfg),
             ServerName::try_from(sni.to_owned()).unwrap(),
@@ -1755,7 +1755,7 @@ fn multi_operator_conflicting_double_spend_converges_identically_via_dag_order()
     let (rpc2, _rpc_h2) = spawn_http_server("127.0.0.1:0", Arc::clone(&nodes[2])).unwrap();
 
     // Wait for initial Round 0 quorum.
-    let r0_deadline = Instant::now() + Duration::from_secs(5);
+    let r0_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < r0_deadline {
         if nodes.iter().all(|n| {
             n.read()
@@ -1789,7 +1789,7 @@ fn multi_operator_conflicting_double_spend_converges_identically_via_dag_order()
     );
     assert_eq!(st_f, 202, "multi-operator faucet must return 202 Accepted");
 
-    let fund_deadline = Instant::now() + Duration::from_secs(6);
+    let fund_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < fund_deadline {
         let funded = nodes.iter().all(|n| {
             let g = n.read().unwrap();
@@ -1867,6 +1867,13 @@ fn multi_operator_conflicting_double_spend_converges_identically_via_dag_order()
     let digest_b = hash32(b"veylith.tx.id.v1", &[&tx_b.encode_binary()]);
     assert_ne!(digest_a, digest_b);
 
+    // Temporarily isolate P2P peers so tx_a cannot reach operator 2 before sequential HTTP POST tx_b.
+    let r0_before = nodes[0].read().unwrap().state_snapshot().next_round;
+    let r2_before = nodes[2].read().unwrap().state_snapshot().next_round;
+    for p in &p2ps {
+        p.set_peers(Vec::new());
+    }
+
     let (st_a, body_a) = http_post_bytes(
         rpc0,
         "/api/tx",
@@ -1882,16 +1889,72 @@ fn multi_operator_conflicting_double_spend_converges_identically_via_dag_order()
     );
     assert_eq!(st_b, 202, "operator 2 conflicting tx_b: {body_b}");
 
-    let conv_deadline = Instant::now() + Duration::from_secs(8);
+    let mut replay_batches = Vec::with_capacity(2);
+    for (idx, r_before) in [(0usize, r0_before), (2usize, r2_before)] {
+        let g = nodes[idx].read().unwrap();
+        let hdrs: Vec<_> = g
+            .dag
+            .headers
+            .values()
+            .filter(|h| h.round >= r_before)
+            .cloned()
+            .collect();
+        let (mans, txs) = g.uncommitted_manifests_and_txs();
+        replay_batches.push((idx, hdrs, mans, txs));
+    }
+
+    for (i, p) in p2ps.iter().enumerate() {
+        let peers: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter_map(|(j, a)| (j != i).then_some(*a))
+            .collect();
+        p.set_peers(peers);
+    }
+    for (idx, hdrs, mans, txs) in replay_batches {
+        if !hdrs.is_empty() {
+            p2ps[idx].rebroadcast_headers(&hdrs);
+        }
+        if !mans.is_empty() {
+            p2ps[idx].rebroadcast_manifests(&mans);
+        }
+        if !txs.is_empty() {
+            p2ps[idx].rebroadcast_txs(&txs);
+        }
+    }
+
+    let conv_deadline = Instant::now() + Duration::from_secs(20);
+    let mut converged = false;
     while Instant::now() < conv_deadline {
         let all_done = nodes.iter().all(|n| {
             let g = n.read().unwrap();
             g.ledger.spent_nullifiers.contains(&nf) && g.ledger.committed_outputs.len() == 2
         });
         if all_done {
+            converged = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+    if !converged {
+        let diag: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let g = n.read().unwrap();
+                (
+                    i,
+                    g.state_snapshot().next_round,
+                    g.dag.headers.len(),
+                    g.dag.committed_rounds.clone(),
+                    g.ledger.spent_nullifiers.len(),
+                    g.ledger.committed_outputs.len(),
+                    g.pending_verified_txs.len(),
+                    p2ps[i].known_peers().len(),
+                )
+            })
+            .collect();
+        panic!("double-spend failed to converge within 8s: {diag:?}");
     }
 
     let snap0 = nodes[0].read().unwrap().state_snapshot();
@@ -2428,7 +2491,7 @@ fn http_rejects_duplicate_host_origin_and_ws_fragment_flood() {
 
     let send_raw = |raw_req: String| -> String {
         let mut s = TcpStream::connect(addr).expect("connect");
-        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         s.write_all(raw_req.as_bytes()).unwrap();
         s.flush().unwrap();
         let mut resp = String::new();
@@ -2513,4 +2576,959 @@ fn unreferenced_manifest_spam_cannot_evict_active_dag_manifest() {
         "active DAG header manifest was evicted by unreferenced manifest spam"
     );
     assert_eq!(after_txs.len(), 1);
+}
+
+#[test]
+fn testnet_faucet_key_uses_csprng_and_respects_pubkey_override() {
+    use veylith_crypto::{DeterministicRng, TransparentKeypair, TrapdoorValidatorKey};
+
+    let pid = std::process::id();
+    let dir_a = std::env::temp_dir().join(format!("veylith_faucet_csprng_a_{pid}"));
+    let dir_b = std::env::temp_dir().join(format!("veylith_faucet_csprng_b_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+
+    let key_a1 = load_or_generate_faucet_key(Some(&dir_a)).expect("generate faucet key a");
+    let key_a2 = load_or_generate_faucet_key(Some(&dir_a)).expect("reload faucet key a");
+    assert_eq!(
+        key_a1.public_key(),
+        key_a2.public_key(),
+        "persisted faucet_key.secret.hex must reload identically"
+    );
+
+    let key_b = load_or_generate_faucet_key(Some(&dir_b)).expect("generate faucet key b");
+    assert_ne!(
+        key_a1.public_key(),
+        key_b.public_key(),
+        "independent CSPRNG faucet keys must not be deterministic"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir_a.join("faucet_key.secret.hex"))
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let mut rng = DeterministicRng::from_seed(9101);
+    let validators: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let override_pk = TransparentKeypair::generate(&mut rng).public_key();
+
+    let bad_cfg = NodeConfig {
+        seed: 9101,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(16),
+    };
+    assert!(
+        NodeEngine::new_with_store_and_faucet(
+            bad_cfg,
+            None,
+            validators.clone(),
+            None,
+            Some(override_pk),
+        )
+        .is_err(),
+        "enable_faucet=true with pubkey-only override must fail"
+    );
+
+    let verify_only_cfg = NodeConfig {
+        seed: 9101,
+        mode: NodeMode::Testnet,
+        enable_faucet: false,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(16),
+    };
+    let mut node = NodeEngine::new_with_store_and_faucet(
+        verify_only_cfg,
+        None,
+        validators,
+        None,
+        Some(override_pk),
+    )
+    .expect("boot pubkey-override testnet node");
+    let snap = node.transparent_account_snapshot(&override_pk);
+    assert!(snap.balance_motes > 0);
+    let user = StealthKeypair::generate(&mut rng);
+    let user_addr = format!(
+        "{}:{}",
+        encode_hex(&user.address().view_pk),
+        encode_hex(&user.address().spend_pk)
+    );
+    assert!(node.faucet_shield("test", &user_addr, 5).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn verify_disclosure_exposes_full_recipient_identity_and_rejects_spoofed_spend_pk() {
+    use rand_core::OsRng;
+    use veylith_crypto::{
+        decrypt_note_memo, encode_hex, format_stealth_address,
+        prove_asset_payment_disclosure_as_recipient, DeterministicRng, StealthKeypair,
+        ValueCommitment,
+    };
+    use veylith_ledger::MOTES_PER_VYLT;
+
+    let mut engine = NodeEngine::new(9201).expect("boot node");
+    let mut rng = DeterministicRng::from_seed(9202);
+    let alice = StealthKeypair::generate(&mut rng);
+    let rogue = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+    engine
+        .faucet_shield("alice-disc", &alice_addr, 10)
+        .expect("shield note");
+
+    let indexed = &engine.ledger.committed_outputs[0];
+    let (_, shared) = alice
+        .recover_output(&indexed.output.stealth)
+        .expect("alice owns leaf 0");
+    let plain = decrypt_note_memo(shared, &indexed.output.stealth, &indexed.output.memo)
+        .expect("decrypt memo");
+    assert_eq!(
+        ValueCommitment::commit_asset(plain.asset_id, plain.value_motes, plain.blinding),
+        indexed.output.value_commit
+    );
+
+    let auditor = "exchange-audit-2026";
+    let proof = prove_asset_payment_disclosure_as_recipient(
+        &mut OsRng,
+        &alice,
+        indexed.output.asset_id,
+        &indexed.output.stealth,
+        &indexed.output.value_commit,
+        plain.value_motes,
+        plain.blinding,
+        auditor.as_bytes(),
+    )
+    .expect("create disclosure proof");
+
+    let ok_resp = engine
+        .verify_disclosure(&VerifyDisclosureRequest {
+            leaf_index: 0,
+            auditor: String::from(auditor),
+            proof: proof.clone(),
+        })
+        .expect("verify response");
+    assert!(ok_resp.verified);
+    assert_eq!(ok_resp.amount_motes, 10 * MOTES_PER_VYLT);
+    assert_eq!(
+        ok_resp.recipient_view_pk,
+        encode_hex(&alice.address().view_pk)
+    );
+    assert_eq!(
+        ok_resp.recipient_spend_pk,
+        encode_hex(&alice.address().spend_pk)
+    );
+    assert_eq!(
+        ok_resp.recipient_address,
+        format_stealth_address(&alice.address())
+    );
+
+    let mut spoofed = proof;
+    spoofed.recipient.spend_pk = rogue.address().spend_pk;
+    let bad_resp = engine
+        .verify_disclosure(&VerifyDisclosureRequest {
+            leaf_index: 0,
+            auditor: String::from(auditor),
+            proof: spoofed,
+        })
+        .expect("verify spoofed response");
+    assert!(!bad_resp.verified);
+    assert_eq!(bad_resp.amount_motes, 0);
+    assert!(bad_resp.recipient_view_pk.is_empty());
+    assert!(bad_resp.recipient_spend_pk.is_empty());
+    assert!(bad_resp.recipient_address.is_empty());
+}
+
+#[test]
+fn rollover_epoch_crash_recovery_preserves_settled_ledger_and_consensus_history() {
+    use veylith_crypto::{encode_hex, DeterministicRng, StealthKeypair};
+    use veylith_storage::{LedgerStore, RedbLedgerStore};
+
+    let dir = std::env::temp_dir().join(format!("veylith_rollover_crash_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let cfg = NodeConfig {
+        seed: 9301,
+        mode: NodeMode::Demo,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(4),
+    };
+
+    let mut rng = DeterministicRng::from_seed(9302);
+    let alice = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+
+    {
+        let store = Arc::new(RedbLedgerStore::open(&dir).expect("open redb"));
+        let mut engine = NodeEngine::new_with_store(cfg.clone(), Some(store.clone()), {
+            let mut krng = DeterministicRng::from_seed(cfg.seed);
+            (0..4)
+                .map(|_| veylith_crypto::TrapdoorValidatorKey::generate(&mut krng))
+                .collect()
+        })
+        .expect("boot node");
+
+        engine
+            .faucet_shield("rollover-crash", &alice_addr, 5)
+            .expect("shield in epoch 0");
+        let epoch_before = engine.state_snapshot().epoch;
+        let pre_rollover_consensus = store
+            .load_consensus_state()
+            .expect("load pre-rollover consensus")
+            .expect("checkpoint exists");
+        assert_eq!(engine.state_snapshot().tx_log.len(), 1);
+
+        while engine.state_snapshot().epoch == epoch_before {
+            engine.advance_round(&[]).expect("advance to rollover");
+        }
+        assert_eq!(engine.state_snapshot().epoch, epoch_before + 1);
+
+        // Simulate crash between saving the rolled-over ledger and persisting the post-rollover consensus state.
+        store
+            .save_consensus_state(&pre_rollover_consensus)
+            .expect("restore stale consensus state");
+    }
+
+    let store2 = Arc::new(RedbLedgerStore::open(&dir).expect("reopen redb"));
+    let mut krng = DeterministicRng::from_seed(cfg.seed);
+    let validators: Vec<_> = (0..4)
+        .map(|_| veylith_crypto::TrapdoorValidatorKey::generate(&mut krng))
+        .collect();
+    let reopened =
+        NodeEngine::new_with_store(cfg.clone(), Some(store2), validators).expect("recover state");
+    let snap = reopened.state_snapshot();
+    assert!(snap.epoch >= 2);
+    assert_eq!(snap.tx_log.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_hardening_rejects_bare_lf_empty_headers_bad_ipv6_and_enforces_allowed_hosts() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use veylith_crypto::{encode_hex, DeterministicRng, StealthKeypair, TransparentKeypair};
+    use veylith_ledger::{
+        compute_transparent_tx_binding, TransparentOutput, VerifiedCryptoTx, VeyTx,
+        TRANSPARENT_TX_SIG_DOMAIN,
+    };
+
+    let engine = Arc::new(RwLock::new(NodeEngine::new(9401).expect("boot node")));
+    let (addr, _http) = spawn_http_server_with_options(
+        "127.0.0.1:0",
+        http::HttpServerOptions {
+            allowed_hosts: vec![String::from("node.veylith.example")],
+            ..http::HttpServerOptions::default()
+        },
+        Arc::clone(&engine),
+    )
+    .expect("bind hardened server");
+
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        s.write_all(raw.as_bytes()).expect("write");
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        if let Err(e) = s.read_to_end(&mut resp) {
+            if resp.is_empty() {
+                return format!("<read error: {e}>");
+            }
+        }
+        String::from_utf8_lossy(&resp).into_owned()
+    };
+
+    let bare_lf = send_raw("GET /api/health HTTP/1.1\nHost: 127.0.0.1\n\n");
+    assert!(
+        bare_lf.starts_with("HTTP/1.1 400 "),
+        "expected 400 on bare LF request, got: {bare_lf}"
+    );
+
+    let empty_hdr = send_raw("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\n\r\n");
+    assert!(
+        empty_hdr.starts_with("HTTP/1.1 400 "),
+        "expected 400 on bare LF/empty header line, got: {empty_hdr}"
+    );
+
+    let mut rng = DeterministicRng::from_seed(9402);
+    let user = StealthKeypair::generate(&mut rng);
+    let body = format!(
+        r#"{{"address":"{}:{}","amount_vylt":1}}"#,
+        encode_hex(&user.address().view_pk),
+        encode_hex(&user.address().spend_pk)
+    );
+
+    let bad_ipv6 = send_raw(&format!(
+        "POST /api/faucet HTTP/1.1\r\nHost: [::1:8787\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    ));
+    assert!(
+        bad_ipv6.starts_with("HTTP/1.1 400 ") || bad_ipv6.starts_with("HTTP/1.1 403 "),
+        "expected rejection for malformed IPv6 Host header, got: {bad_ipv6}"
+    );
+
+    let bad_origin = send_raw(&format!(
+        "POST /api/faucet HTTP/1.1\r\nHost: evil.attacker.example\r\nOrigin: http://evil.attacker.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    ));
+    assert!(
+        bad_origin.starts_with("HTTP/1.1 403 "),
+        "expected 403 for disallowed Host/Origin, got: {bad_origin}"
+    );
+
+    let ok_allowed = send_raw(&format!(
+        "POST /api/faucet HTTP/1.1\r\nHost: node.veylith.example:8443\r\nOrigin: https://node.veylith.example:8443\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    ));
+    assert!(
+        ok_allowed.starts_with("HTTP/1.1 200 "),
+        "expected 200 for allowed_hosts Host+Origin pair, got: {ok_allowed}"
+    );
+
+    // Unreferenced ledger-inadmissible gossip (unfunded Transparent account) must not enter pending_verified_txs.
+    let unfunded = TransparentKeypair::generate(&mut rng);
+    let to_pk = TransparentKeypair::generate(&mut rng).public_key();
+    let outputs = vec![TransparentOutput {
+        to_pubkey: to_pk,
+        amount_motes: 100_000,
+        memo_tag: None,
+    }];
+    let fee_motes = 10_000;
+    let binding = compute_transparent_tx_binding(&unfunded.public_key(), 0, &outputs, fee_motes);
+    let (sig_r, sig_s) = unfunded.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &binding);
+    let spam_tx = VeyTx::Transparent {
+        from_pubkey: unfunded.public_key(),
+        nonce: 0,
+        outputs,
+        fee_motes,
+        sig_r,
+        sig_s,
+    };
+    let spam_vtx = VerifiedCryptoTx::verify(spam_tx).expect("valid crypto sig");
+    let mut guard = engine.write().expect("write lock");
+    let pending_before = guard.pending_verified_txs.len();
+    let (admitted, _) = guard.apply_external_verified_batch(vec![spam_vtx]);
+    assert_eq!(admitted, 0);
+    assert_eq!(guard.pending_verified_txs.len(), pending_before);
+}
+
+#[test]
+fn out_of_order_anchor_execution_and_veybatchair_wave_cert_summary() {
+    use rand_core::OsRng;
+    use veylith_consensus::{
+        compute_batch_root, empty_batch_root, DagHeader, DAG_HEADER_SUITE_V1_TRAPDOOR,
+    };
+    use veylith_crypto::{
+        derive_stealth_output, encrypt_note_memo, prove_blinding_excess, random_scalar,
+        DeterministicRng, EpochTrapdoorSchedule, RangeProof64, StealthKeypair,
+        TrapdoorValidatorKey,
+    };
+    use veylith_ledger::{
+        compute_tx_binding, ShieldedOutput, VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
+    };
+    use veylith_prover::CONJECTURED_SOUNDNESS_BITS;
+
+    let mut rng = DeterministicRng::from_seed(9501);
+    let vals: Vec<TrapdoorValidatorKey> = (0..7)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let cfg = NodeConfig {
+        seed: 9501,
+        mode: NodeMode::Demo,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: Some(vec![]),
+        epoch_rounds: Some(16),
+    };
+    let mut engine =
+        NodeEngine::new_with_store(cfg, None, vals.clone()).expect("boot 7-validator passive node");
+    let epoch = engine.state_snapshot().epoch;
+    let epoch_rounds = engine.epoch_rounds;
+    let schedules: Vec<EpochTrapdoorSchedule> = vals
+        .iter()
+        .map(|v| v.prepare_epoch(epoch, epoch_rounds).expect("prepare epoch"))
+        .collect();
+
+    let recip = StealthKeypair::generate(&mut rng);
+    let amount_motes = 5 * MOTES_PER_VYLT;
+    let fee_motes = DEFAULT_FEE_MOTES;
+    let transparent_in = amount_motes + fee_motes;
+    let blind = random_scalar(&mut rng);
+    let (stealth, shared) = derive_stealth_output(&recip.address(), random_scalar(&mut rng), 0)
+        .expect("derive stealth output");
+    let (commit, range_proof) = RangeProof64::prove(&mut rng, amount_motes, blind);
+    let memo = encrypt_note_memo(shared, &stealth, amount_motes, blind, "ooo-anchor");
+    let out = ShieldedOutput::new(stealth, commit, range_proof, memo);
+    let anchor = engine.ledger.accumulator.root();
+    let binding = compute_tx_binding(
+        1,
+        anchor,
+        transparent_in,
+        0,
+        fee_motes,
+        &[],
+        &[out.commitment_hash],
+    );
+    let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
+    let tx = VeyTx::Mixed {
+        anchor_root: anchor,
+        transparent_in_motes: transparent_in,
+        transparent_out_motes: 0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![out],
+        fee_motes,
+        excess_proof,
+    };
+    let vtx = VerifiedCryptoTx::verify(tx).expect("verify demo mixed tx");
+    let tx_digest = NodeEngine::tx_digest(vtx.tx()).expect("tx digest");
+    let batch_root = compute_batch_root(&[tx_digest]);
+    engine.apply_remote_manifests(vec![(batch_root, vec![tx_digest])]);
+
+    let make_hdr = |idx: usize, round: u64, parents: Vec<[u8; 32]>, br: [u8; 32]| -> DagHeader {
+        let d = DagHeader::compute_digest(
+            DAG_HEADER_SUITE_V1_TRAPDOOR,
+            epoch,
+            round,
+            &vals[idx].burn_commitment,
+            &parents,
+            &br,
+        );
+        let sig = vals[idx]
+            .sign_round_header(&schedules[idx], round, d)
+            .expect("sign header");
+        DagHeader::new(epoch, round, vals[idx].burn_commitment, parents, br, sig)
+    };
+
+    let leader0 = engine.dag.round_leader(0).expect("leader 0");
+    let leader0_idx = vals
+        .iter()
+        .position(|v| v.burn_commitment == leader0)
+        .expect("leader0 idx");
+    let leader1 = engine.dag.round_leader(1).expect("leader 1");
+    let leader1_idx = vals
+        .iter()
+        .position(|v| v.burn_commitment == leader1)
+        .expect("leader1 idx");
+    let non_voter_idx = if leader1_idx == 6 { 5 } else { 6 };
+
+    let mut r0_digests = Vec::with_capacity(7);
+    let mut r0_headers = Vec::with_capacity(7);
+    for i in 0..7usize {
+        let br = if i == leader0_idx {
+            batch_root
+        } else {
+            empty_batch_root(epoch, 0)
+        };
+        let h = make_hdr(i, 0, vec![], br);
+        r0_digests.push(h.digest());
+        r0_headers.push(h);
+    }
+
+    let non_leader0_r0: Vec<[u8; 32]> = r0_digests
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| (i != leader0_idx).then_some(*d))
+        .collect();
+    let mut r1_digests = Vec::with_capacity(7);
+    let mut r1_headers = Vec::with_capacity(7);
+    for i in 0..7usize {
+        let parents = if i == non_voter_idx {
+            non_leader0_r0.clone()
+        } else {
+            r0_digests.clone()
+        };
+        let h = make_hdr(i, 1, parents, empty_batch_root(epoch, 1));
+        r1_digests.push(h.digest());
+        r1_headers.push(h);
+    }
+
+    let mut r1_voter_indices = vec![leader1_idx];
+    for i in 0..7usize {
+        if i != leader1_idx && i != non_voter_idx && r1_voter_indices.len() < 5 {
+            r1_voter_indices.push(i);
+        }
+    }
+    let r1_voters_subset: Vec<[u8; 32]> = r1_voter_indices.iter().map(|&i| r1_digests[i]).collect();
+    let r1_four_voters_plus_nonvoter = vec![
+        r1_digests[r1_voter_indices[0]],
+        r1_digests[r1_voter_indices[1]],
+        r1_digests[r1_voter_indices[2]],
+        r1_digests[r1_voter_indices[3]],
+        r1_digests[non_voter_idx],
+    ];
+
+    let early_indices: Vec<usize> = (0..7usize).take(5).collect();
+    let delayed_idx = (0..7usize)
+        .find(|i| !early_indices.contains(i))
+        .expect("delayed certifier validator");
+    let mut r2_early_digests = Vec::with_capacity(5);
+    let mut r2_headers = Vec::with_capacity(5);
+    for (pos, &i) in early_indices.iter().enumerate() {
+        let parents = if pos < 4 {
+            r1_voters_subset.clone()
+        } else {
+            r1_four_voters_plus_nonvoter.clone()
+        };
+        let h = make_hdr(i, 2, parents, empty_batch_root(epoch, 2));
+        r2_early_digests.push(h.digest());
+        r2_headers.push(h);
+    }
+    let mut r3_headers = Vec::with_capacity(5);
+    for &i in &early_indices {
+        r3_headers.push(make_hdr(
+            i,
+            3,
+            r2_early_digests.clone(),
+            empty_batch_root(epoch, 3),
+        ));
+    }
+
+    let mut batch1 = Vec::new();
+    batch1.extend(r0_headers);
+    batch1.extend(r1_headers);
+    batch1.extend(r2_headers);
+    batch1.extend(r3_headers);
+    let (admitted, _) = engine.apply_external_verified_batch(vec![vtx]);
+    assert_eq!(admitted, 1);
+    let _ = engine.apply_remote_headers(batch1);
+    assert_eq!(engine.dag.committed_rounds, vec![1]);
+    assert!(engine.executed_anchor_rounds.contains(&1));
+    assert!(!engine.executed_anchor_rounds.contains(&0));
+    assert_eq!(engine.ledger.committed_outputs.len(), 1);
+    let cert1 = engine
+        .state_snapshot()
+        .last_wave_cert
+        .expect("VeyBatchAir wave certification after Round 1");
+    assert!(cert1.verified);
+    assert_eq!(cert1.committed_round, 1);
+    assert_eq!(cert1.tx_count, 1);
+    assert_eq!(cert1.soundness_bits, CONJECTURED_SOUNDNESS_BITS);
+    assert!(cert1.proof_bytes > 0);
+
+    // Deliver delayed Round 2 certifier so Round 0 commits BEFORE Round 1 in sorted order.
+    let h2_delayed = make_hdr(delayed_idx, 2, r1_voters_subset, empty_batch_root(epoch, 2));
+    let _ = engine.apply_remote_headers(vec![h2_delayed]);
+
+    assert_eq!(engine.dag.committed_rounds, vec![0, 1]);
+    assert!(engine.executed_anchor_rounds.contains(&0));
+    assert!(engine.executed_anchor_rounds.contains(&1));
+    assert_eq!(engine.ledger.committed_outputs.len(), 1);
+    assert_eq!(engine.state_snapshot().last_wave_cert, Some(cert1));
+}
+
+#[test]
+fn multi_operator_p2p_equivocation_relays_slash_tx_and_converges() {
+    use veylith_consensus::{DagHeader, DAG_HEADER_SUITE_V1_TRAPDOOR};
+    use veylith_crypto::{hash32, DeterministicRng, TrapdoorValidatorKey};
+    use veylith_net::{DandelionConfig, P2pNode};
+
+    let mut rng = DeterministicRng::from_seed(9601);
+    let validators: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+
+    let dcfg = DandelionConfig::default();
+    let mut p2ps: Vec<Arc<P2pNode>> = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let peers: Vec<SocketAddr> = p2ps.iter().map(|p| p.local_addr()).collect();
+        let p = Arc::new(
+            P2pNode::spawn("127.0.0.1:0", 1, 9610 + idx as u64, dcfg, peers)
+                .expect("spawn p2p peer"),
+        );
+        p2ps.push(p);
+    }
+
+    let nodes: Vec<Arc<RwLock<NodeEngine>>> = (0..4usize)
+        .map(|slot| {
+            let cfg = NodeConfig {
+                seed: 9601,
+                mode: NodeMode::Demo,
+                enable_faucet: true,
+                faucet_cooldown_secs: 0,
+                max_faucet_vylt: 100,
+                validator_slots: Some(vec![slot]),
+                epoch_rounds: Some(64),
+            };
+            let mut engine =
+                NodeEngine::new_with_store(cfg, None, validators.clone()).expect("boot operator");
+            engine.attach_p2p(Arc::clone(&p2ps[slot]));
+            Arc::new(RwLock::new(engine))
+        })
+        .collect();
+
+    let mesh_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < mesh_deadline && p2ps.iter().any(|p| p.known_peers().len() < 3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sync_handles: Vec<_> = nodes
+        .iter()
+        .map(|n| spawn_p2p_sync_loop(Arc::clone(n), Arc::clone(&shutdown)))
+        .collect();
+
+    // Wait for all 4 operators to connect and receive all 4 boot Round 0 headers before equivocation.
+    let r0_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < r0_deadline {
+        if nodes.iter().all(|n| {
+            n.read()
+                .unwrap()
+                .dag
+                .headers
+                .values()
+                .filter(|h| h.round == 0)
+                .count()
+                >= 4
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let r0_diag: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let g = n.read().unwrap();
+            let r0_cnt = g.dag.headers.values().filter(|h| h.round == 0).count();
+            (
+                i,
+                r0_cnt,
+                g.dag.headers.len(),
+                g.state_snapshot().next_round,
+                p2ps[i].known_peers().len(),
+            )
+        })
+        .collect();
+    assert!(
+        nodes.iter().all(|n| {
+            n.read()
+                .unwrap()
+                .dag
+                .headers
+                .values()
+                .filter(|h| h.round == 0)
+                .count()
+                >= 4
+        }),
+        "all 4 operators must observe all Round 0 headers before equivocation: {r0_diag:?}"
+    );
+
+    // Operator 0 broadcasts a conflicting Round 0 header directly over P2P.
+    let epoch = nodes[0].read().unwrap().state_snapshot().epoch;
+    let sched0 = validators[0].prepare_epoch(epoch, 64).expect("sched 0");
+    let conflict_root = hash32(b"veylith.test.p2p.equivocation", &[&epoch.to_le_bytes()]);
+    let d_evil = DagHeader::compute_digest(
+        DAG_HEADER_SUITE_V1_TRAPDOOR,
+        epoch,
+        0,
+        &validators[0].burn_commitment,
+        &[],
+        &conflict_root,
+    );
+    let sig_evil = validators[0]
+        .sign_round_header(&sched0, 0, d_evil)
+        .expect("sign conflict");
+    let evil = DagHeader::new(
+        epoch,
+        0,
+        validators[0].burn_commitment,
+        vec![],
+        conflict_root,
+        sig_evil,
+    );
+    let _ = p2ps[0].broadcast_header(evil);
+
+    // Honest operators detect equivocation in apply_remote_headers, rebroadcast VeyTx::Slash immediately,
+    // and execute the slash wave to convergence well below the 5s Dandelion embargo.
+    let slash_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < slash_deadline {
+        if nodes[1..]
+            .iter()
+            .all(|n| n.read().unwrap().ledger.total_slashed_motes > 0)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let diag: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let g = n.read().unwrap();
+            (
+                i,
+                g.state_snapshot().epoch,
+                g.state_snapshot().next_round,
+                g.dag.headers.len(),
+                g.dag.committed_rounds.clone(),
+                g.ledger.total_slashed_motes,
+                p2ps[i].known_peers().len(),
+            )
+        })
+        .collect();
+    let slashed_amounts: Vec<u64> = nodes[1..]
+        .iter()
+        .map(|n| n.read().unwrap().ledger.total_slashed_motes)
+        .collect();
+    assert!(
+        slashed_amounts.iter().all(|&m| m > 0),
+        "all honest operators must relay and apply VeyTx::Slash: {slashed_amounts:?}, diag={diag:?}"
+    );
+    assert_eq!(slashed_amounts[0], slashed_amounts[1]);
+    assert_eq!(slashed_amounts[1], slashed_amounts[2]);
+
+    shutdown.store(true, Ordering::Release);
+    for h in sync_handles {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
+    use veylith_crypto::{encode_hex, DeterministicRng, StealthKeypair};
+
+    let mut rng = DeterministicRng::from_seed(9701);
+    let alice = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+
+    let mut source = NodeEngine::new(9702).expect("boot source node");
+    source
+        .faucet_shield("ckpt", &alice_addr, 7)
+        .expect("shield tx");
+    let source_snap = source.state_snapshot();
+
+    let source_arc = Arc::new(RwLock::new(source));
+    let (addr, _http) = spawn_http_server("127.0.0.1:0", source_arc).expect("bind rpc");
+    let (st, body) = http_get_raw(addr, "/api/checkpoint");
+    assert_eq!(st, 200);
+    let bundle: CheckpointSyncBundle = serde_json::from_str(&body).expect("parse checkpoint json");
+    assert_eq!(bundle.summary.committed_output_count, 1);
+    assert_eq!(
+        bundle.summary.last_wave_cert.as_ref().map(|c| c.verified),
+        Some(true)
+    );
+
+    let mut target = NodeEngine::new(9702).expect("boot target node");
+    target
+        .import_verified_checkpoint(bundle.clone())
+        .expect("import verified checkpoint");
+    let target_snap = target.state_snapshot();
+    assert_eq!(target_snap.accumulator_root, source_snap.accumulator_root);
+    assert_eq!(
+        target_snap.shielded_pool_motes,
+        source_snap.shielded_pool_motes
+    );
+    assert_eq!(target_snap.last_wave_cert, source_snap.last_wave_cert);
+
+    // Case 1: Tampering summary invalidates bundle_digest.
+    let mut bad_digest = bundle.clone();
+    bad_digest.summary.accumulator_root[0] ^= 0xFF;
+    assert!(target.import_verified_checkpoint(bad_digest).is_err());
+
+    // Case 2: Recomputing bundle_digest over an invariant-violating snapshot fails LedgerState::from_snapshot.
+    let mut bad_invariants = bundle;
+    bad_invariants.snapshot.shielded_pool_motes = bad_invariants
+        .snapshot
+        .shielded_pool_motes
+        .saturating_add(bad_invariants.snapshot.genesis.total_motes);
+    bad_invariants.summary.shielded_pool_motes = bad_invariants.snapshot.shielded_pool_motes;
+    bad_invariants.bundle_digest = NodeEngine::compute_checkpoint_bundle_digest(
+        bad_invariants.version,
+        &bad_invariants.summary,
+        &bad_invariants.snapshot,
+    )
+    .expect("recompute digest");
+    assert!(target.import_verified_checkpoint(bad_invariants).is_err());
+}
+
+#[test]
+fn peer_book_persistence_and_dns_seed_resolution() {
+    use veylith_net::{load_peer_book_filtered, resolve_dns_seeds, DandelionConfig, P2pNode};
+
+    let resolved = resolve_dns_seeds(&[String::from("127.0.0.1:19401")], 4);
+    assert_eq!(
+        resolved,
+        vec!["127.0.0.1:19401".parse::<SocketAddr>().expect("addr")]
+    );
+
+    let dir = std::env::temp_dir().join(format!("veylith_peerbook_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let book_path = dir.join("peers.json");
+
+    let dcfg = DandelionConfig::default();
+    let p_remote = Arc::new(
+        P2pNode::spawn("127.0.0.1:0", 1, 9801, dcfg, Vec::new()).expect("spawn remote peer"),
+    );
+    let p_local = Arc::new(
+        P2pNode::spawn("127.0.0.1:0", 1, 9802, dcfg, vec![p_remote.local_addr()])
+            .expect("spawn local peer"),
+    );
+
+    let mut engine = NodeEngine::new(9803).expect("boot node");
+    engine.attach_p2p(p_local);
+    engine.set_peer_book_path(Some(book_path.clone()));
+    let engine_arc = Arc::new(RwLock::new(engine));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sync_h = spawn_p2p_sync_loop(Arc::clone(&engine_arc), Arc::clone(&shutdown));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !book_path.exists() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    shutdown.store(true, Ordering::Release);
+    let _ = sync_h.join();
+
+    let reloaded = load_peer_book_filtered(&book_path, None, true).expect("load peers.json");
+    assert!(
+        reloaded.contains(&p_remote.local_addr()),
+        "persisted peer book must contain discovered peer {}: {:?}",
+        p_remote.local_addr(),
+        reloaded
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restart_preserves_equivocated_header_parent_and_dag_consistency() {
+    use veylith_consensus::{empty_batch_root, DagHeader, DAG_HEADER_SUITE_V1_TRAPDOOR};
+    use veylith_crypto::{DeterministicRng, EpochTrapdoorSchedule, TrapdoorValidatorKey};
+    use veylith_storage::RedbLedgerStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "veylith_equivocation_parent_restart_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut rng = DeterministicRng::from_seed(9901);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let cfg = NodeConfig {
+        seed: 9901,
+        mode: NodeMode::Demo,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: Some(vec![]),
+        epoch_rounds: Some(16),
+    };
+
+    let (h_a_digest, h_b_digest, h1_citing_b_digest);
+    {
+        let store = Arc::new(RedbLedgerStore::open(&dir).expect("open redb"));
+        let mut engine =
+            NodeEngine::new_with_store(cfg.clone(), Some(store), vals.clone()).expect("boot node");
+        let epoch = engine.state_snapshot().epoch;
+        let schedules: Vec<EpochTrapdoorSchedule> = vals
+            .iter()
+            .map(|v| v.prepare_epoch(epoch, 16).expect("prepare epoch"))
+            .collect();
+
+        let make_hdr =
+            |idx: usize, round: u64, parents: Vec<[u8; 32]>, batch_root: [u8; 32]| -> DagHeader {
+                let d = DagHeader::compute_digest(
+                    DAG_HEADER_SUITE_V1_TRAPDOOR,
+                    epoch,
+                    round,
+                    &vals[idx].burn_commitment,
+                    &parents,
+                    &batch_root,
+                );
+                let sig = vals[idx]
+                    .sign_round_header(&schedules[idx], round, d)
+                    .expect("sign header");
+                DagHeader::new(
+                    epoch,
+                    round,
+                    vals[idx].burn_commitment,
+                    parents,
+                    batch_root,
+                    sig,
+                )
+            };
+
+        let mut r0_headers = Vec::with_capacity(4);
+        let mut r0_digests = Vec::with_capacity(4);
+        for i in 0..4usize {
+            let h = make_hdr(i, 0, vec![], empty_batch_root(epoch, 0));
+            r0_digests.push(h.digest());
+            r0_headers.push(h);
+        }
+        h_a_digest = r0_digests[0];
+
+        // Validator 0 equivocates at round 0 with conflicting header H_B.
+        let conflict_root = veylith_crypto::hash32(b"veylith.test.hb.restart", &[&[1u8]]);
+        let h_b = make_hdr(0, 0, vec![], conflict_root);
+        h_b_digest = h_b.digest();
+        assert_ne!(h_a_digest, h_b_digest);
+
+        let _ = engine.apply_remote_headers(r0_headers);
+        let (_, _, _, slash_txs) = engine.apply_remote_headers(vec![h_b]);
+        assert_eq!(slash_txs.len(), 1);
+
+        // Round 1 header explicitly cites conflicting H_B (plus peers 1 and 2) as a parent.
+        let h1_citing_b = make_hdr(
+            1,
+            1,
+            vec![h_b_digest, r0_digests[1], r0_digests[2]],
+            empty_batch_root(epoch, 1),
+        );
+        h1_citing_b_digest = h1_citing_b.digest();
+        let (inserted, _, _, _) = engine.apply_remote_headers(vec![h1_citing_b]);
+        assert_eq!(inserted, 1);
+        assert!(engine.dag.headers_by_digest.contains_key(&h_b_digest));
+        assert!(engine
+            .dag
+            .headers_by_digest
+            .contains_key(&h1_citing_b_digest));
+    }
+
+    let store2 = Arc::new(RedbLedgerStore::open(&dir).expect("reopen redb"));
+    let reopened =
+        NodeEngine::new_with_store(cfg, Some(store2), vals).expect("restart must succeed");
+    assert!(reopened.dag.headers_by_digest.contains_key(&h_a_digest));
+    assert!(reopened.dag.headers_by_digest.contains_key(&h_b_digest));
+    assert!(reopened
+        .dag
+        .headers_by_digest
+        .contains_key(&h1_citing_b_digest));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

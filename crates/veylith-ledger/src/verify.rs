@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use veylith_crypto::{
-    is_valid_non_identity_point, verify_mixed_pedersen_balance, verify_spend_auth,
-    verify_transparent_sig, AssetId, ExcessSchnorrProof, MerkleAccumulator, RangeProof64,
-    ValueCommitment,
+    extract_burn_secret, is_valid_non_identity_point, slope_commitment_leaf,
+    verify_mixed_pedersen_balance, verify_spend_auth, verify_transparent_sig, AssetId,
+    ExcessSchnorrProof, MerkleAccumulator, RangeProof64, ValueCommitment,
 };
 
 use crate::{
@@ -298,11 +298,12 @@ fn verify_tx_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
 }
 
 fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
+    tx.validate_suite()?;
     match tx {
         VeyTx::Shielded { .. } => verify_shielded_stateless(tx, verify_ranges),
         VeyTx::Mixed { .. } => verify_mixed_stateless(tx, verify_ranges),
         VeyTx::RingShielded { .. } => verify_ring_shielded_stateless(tx, verify_ranges),
-        VeyTx::Slash { .. } => Ok(()),
+        VeyTx::Slash { .. } => verify_slash_stateless(tx),
         VeyTx::Transparent { .. } => verify_transparent_stateless(tx),
         VeyTx::Unshield { .. } => verify_unshield_stateless(tx, verify_ranges),
         VeyTx::Shield { .. } => verify_shield_stateless(tx, verify_ranges),
@@ -451,6 +452,54 @@ fn verify_ring_shielded_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(),
         excess_proof,
         verify_ranges,
     )
+}
+
+fn verify_slash_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::Slash {
+        burn_commitment,
+        digest_a,
+        sig_a,
+        digest_b,
+        sig_b,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidSlashProof);
+    };
+    if !is_valid_non_identity_point(burn_commitment)
+        || !is_valid_non_identity_point(&sig_a.slope_commitment)
+        || sig_a.epoch != sig_b.epoch
+        || sig_a.round != sig_b.round
+        || sig_a.slope_commitment != sig_b.slope_commitment
+        || digest_a == digest_b
+        || sig_a.challenge == sig_b.challenge
+    {
+        return Err(LedgerError::InvalidSlashProof);
+    }
+    let depth = sig_a.slope_proof.siblings.len();
+    if depth >= 63 || sig_b.slope_proof.siblings.len() != depth {
+        return Err(LedgerError::InvalidSlashProof);
+    }
+    let leaf_a = slope_commitment_leaf(sig_a.epoch, sig_a.round, &sig_a.slope_commitment);
+    let leaf_b = slope_commitment_leaf(sig_b.epoch, sig_b.round, &sig_b.slope_commitment);
+    let root_a = MerkleAccumulator::reconstruct_root(leaf_a, &sig_a.slope_proof)
+        .ok_or(LedgerError::InvalidSlashProof)?;
+    let root_b = MerkleAccumulator::reconstruct_root(leaf_b, &sig_b.slope_proof)
+        .ok_or(LedgerError::InvalidSlashProof)?;
+    if root_a != root_b {
+        return Err(LedgerError::InvalidSlashProof);
+    }
+    let epoch_rounds_bound = 1u64 << depth;
+    let _extracted = extract_burn_secret(
+        *burn_commitment,
+        root_a,
+        epoch_rounds_bound,
+        *digest_a,
+        sig_a,
+        *digest_b,
+        sig_b,
+    )
+    .ok_or(LedgerError::InvalidSlashProof)?;
+    Ok(())
 }
 
 fn verify_transparent_stateless(tx: &VeyTx) -> Result<(), LedgerError> {

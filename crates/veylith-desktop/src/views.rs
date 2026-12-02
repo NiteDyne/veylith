@@ -961,7 +961,12 @@ impl VeylithApp {
                                     .map_err(|_| String::from("Wallet is busy, please try again."))
                                     .and_then(|c| {
                                         let v = c.verify_disclosure(leaf, &auditor, &proof)?;
-                                        Ok((v.verified, v.leaf_index, v.amount_motes))
+                                        Ok((
+                                            v.verified,
+                                            v.leaf_index,
+                                            v.amount_motes,
+                                            v.recipient_address,
+                                        ))
                                     });
                                 WorkerEvent::ProofVerified(res)
                             });

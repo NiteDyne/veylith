@@ -8,8 +8,8 @@
 //!   rolling digests (`acc1`, `acc2`) over up to `MAX_BATCH_ROWS` transitions.
 //! - `fcmp`: in-circuit depth-32 Poseidon2-12 Full-Chain Membership Proof AIR (`VeyFcmpAir`).
 //!
-//! Both circuits instantiate `TwoAdicFriPcs` over Goldilocks (`log_blowup = 2`, `num_queries = 50`,
-//! `query_proof_of_work_bits = 16`, `116`-bit conjectured FRI security).
+//! Both circuits instantiate `TwoAdicFriPcs` over Goldilocks (`log_blowup = 2`, `num_queries = 56`,
+//! `query_proof_of_work_bits = 16`, `128`-bit conjectured FRI security).
 
 use std::fmt;
 
@@ -46,11 +46,11 @@ pub const MAX_OUT_MOTES: u64 = 1u64 << OUT_VALUE_BITS;
 pub const MAX_FEE_MOTES: u64 = 1u64 << FEE_VALUE_BITS;
 /// FRI blowup factor (`log_blowup = 2` -> `4x` LDE domain).
 pub const FRI_LOG_BLOWUP: usize = 2;
-/// FRI query count (`num_queries = 50`).
-pub const FRI_NUM_QUERIES: usize = 50;
+/// FRI query count (`num_queries = 56`).
+pub const FRI_NUM_QUERIES: usize = 56;
 /// FRI query PoW grinding bits (`query_proof_of_work_bits = 16`).
 pub const FRI_QUERY_POW_BITS: usize = 16;
-/// Conjectured FRI soundness: `log_blowup * num_queries + query_pow_bits = 2 * 50 + 16 = 116` bits.
+/// Conjectured FRI soundness: `log_blowup * num_queries + query_pow_bits = 2 * 56 + 16 = 128` bits.
 pub const CONJECTURED_SOUNDNESS_BITS: usize = FRI_LOG_BLOWUP * FRI_NUM_QUERIES + FRI_QUERY_POW_BITS;
 
 const COL_IS_ACTIVE: usize = 0;
@@ -910,8 +910,9 @@ mod tests {
     }
 
     #[test]
-    fn conjectured_soundness_meets_100_bit_target() {
-        const { assert!(CONJECTURED_SOUNDNESS_BITS >= 100) };
+    fn conjectured_soundness_meets_128_bit_target() {
+        const { assert!(CONJECTURED_SOUNDNESS_BITS >= 128) };
+        const { assert!(CONJECTURED_SOUNDNESS_BITS == 128) };
         const { assert!(<Goldilocks as p3_field::TwoAdicField>::TWO_ADICITY >= 16) };
         let perm = default_goldilocks_poseidon2_12();
         let hash = SpongeHash::new(perm.clone());
@@ -928,7 +929,8 @@ mod tests {
             query_proof_of_work_bits: FRI_QUERY_POW_BITS,
             mmcs: challenge_mmcs,
         };
-        assert_eq!(fri_params.conjectured_soundness_bits(), 116);
+        assert_eq!(fri_params.conjectured_soundness_bits(), 128);
+        assert!(fri_params.conjectured_soundness_bits() >= 128);
     }
 
     #[test]

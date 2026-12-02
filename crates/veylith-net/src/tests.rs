@@ -389,14 +389,14 @@ fn three_node_pex_discovery_and_header_broadcast() {
     let val = TrapdoorValidatorKey::generate(&mut rng);
     let sched = val.prepare_epoch(1, 16).unwrap();
     let placeholder = val.sign_round_header(&sched, 0, [0u8; 32]).unwrap();
-    let mut hdr = DagHeader {
-        epoch: 1,
-        round: 0,
-        author_burn_commitment: val.burn_commitment,
-        parents: Vec::new(),
-        tx_batch_root: [0x55; 32],
-        round_sig: placeholder,
-    };
+    let mut hdr = DagHeader::new(
+        1,
+        0,
+        val.burn_commitment,
+        Vec::new(),
+        [0x55; 32],
+        placeholder,
+    );
     let d = hdr.digest();
     hdr.round_sig = val.sign_round_header(&sched, 0, d).unwrap();
     node_a.broadcast_header(hdr.clone()).unwrap();
@@ -420,17 +420,25 @@ fn preverify_header_rejects_forged_sig_and_peer_table_bans_external_ip_across_po
     let key = TrapdoorValidatorKey::generate(&mut rng);
     let sched = key.prepare_epoch(1, 8).unwrap();
     let placeholder = key.sign_round_header(&sched, 0, [0u8; 32]).unwrap();
-    let mut hdr = DagHeader {
-        epoch: 1,
-        round: 0,
-        author_burn_commitment: key.burn_commitment,
-        parents: Vec::new(),
-        tx_batch_root: [9u8; 32],
-        round_sig: placeholder,
-    };
+    let mut hdr = DagHeader::new(
+        1,
+        0,
+        key.burn_commitment,
+        Vec::new(),
+        [9u8; 32],
+        placeholder,
+    );
     let digest = hdr.digest();
     hdr.round_sig = key.sign_round_header(&sched, 0, digest).unwrap();
     assert_eq!(PreVerifyGate::preverify_header(&hdr).unwrap(), digest);
+
+    let mut bad_suite = hdr.clone();
+    bad_suite.crypto_suite = 0x42;
+    assert!(!is_supported_dag_header_suite(bad_suite.crypto_suite));
+    assert!(matches!(
+        PreVerifyGate::preverify_header(&bad_suite),
+        Err(NetError::InvalidHeader(_))
+    ));
 
     let mut forged = hdr;
     forged.round_sig.response[0] ^= 0x55;
@@ -503,14 +511,14 @@ fn quic_mesh_dandelion_pex_and_header_broadcast() {
     let val = TrapdoorValidatorKey::generate(&mut rng);
     let sched = val.prepare_epoch(1, 16).unwrap();
     let placeholder = val.sign_round_header(&sched, 0, [0u8; 32]).unwrap();
-    let mut hdr = DagHeader {
-        epoch: 1,
-        round: 0,
-        author_burn_commitment: val.burn_commitment,
-        parents: Vec::new(),
-        tx_batch_root: [0x33; 32],
-        round_sig: placeholder,
-    };
+    let mut hdr = DagHeader::new(
+        1,
+        0,
+        val.burn_commitment,
+        Vec::new(),
+        [0x33; 32],
+        placeholder,
+    );
     let d = hdr.digest();
     hdr.round_sig = val.sign_round_header(&sched, 0, d).unwrap();
     node_a.broadcast_header(hdr.clone()).unwrap();
@@ -990,14 +998,14 @@ fn p2p_cursor_eviction_reports_gap_and_resyncs_next_cursor() {
     let key = TrapdoorValidatorKey::generate(&mut rng);
     let sched = key.prepare_epoch(1, 64).unwrap();
     let placeholder = key.sign_round_header(&sched, 0, [0u8; 32]).unwrap();
-    let mut hdr = DagHeader {
-        epoch: 1,
-        round: 0,
-        author_burn_commitment: key.burn_commitment,
-        parents: Vec::new(),
-        tx_batch_root: [0x11; 32],
-        round_sig: placeholder,
-    };
+    let mut hdr = DagHeader::new(
+        1,
+        0,
+        key.burn_commitment,
+        Vec::new(),
+        [0x11; 32],
+        placeholder,
+    );
     let d = hdr.digest();
     hdr.round_sig = key.sign_round_header(&sched, 0, d).unwrap();
     let sample_tx = sample_shielded_tx(779);
@@ -1157,12 +1165,10 @@ fn quic_mtls_authenticates_pinned_peers_and_blocks_mitm_impersonation() {
     assert_eq!(err, Err(NetError::InvalidHandshake));
     assert!(node_a.peer_score(&addr_b) < 0);
 
-    // Non-loopback inbound IP pin applies across ephemeral source ports, and TOFU fails closed at cap.
-    let pinned = Mutex::new(HashMap::from([(
-        "203.0.113.10:9000".parse().unwrap(),
-        [0xAA; 32],
-    )]));
-    let tofu = Mutex::new(HashMap::new());
+    // Non-loopback inbound IP pin applies across ephemeral source ports, and TOFU uses bounded LRU eviction without evicting pinned peers.
+    let pinned_addr: SocketAddr = "203.0.113.10:9000".parse().unwrap();
+    let pinned = Mutex::new(HashMap::from([(pinned_addr, [0xAA; 32])]));
+    let tofu = Mutex::new(quic::TofuCache::default());
     let eph_addr: SocketAddr = "203.0.113.10:41234".parse().unwrap();
     assert_eq!(
         quic::check_peer_identity_against_pins(eph_addr, [0xAA; 32], &pinned, &tofu, false),
@@ -1178,12 +1184,501 @@ fn quic_mtls_authenticates_pinned_peers_and_blocks_mitm_impersonation() {
             quic::check_peer_identity_against_pins(addr, [0x11; 32], &pinned, &tofu, true).is_ok()
         );
     }
+    let first_tofu = SocketAddr::from(([198, 51, 100, 0], 10000));
+    let second_tofu = SocketAddr::from(([198, 51, 100, 0], 10001));
+    // Re-touch oldest TOFU peer so LRU promotes it and evicts the next-oldest peer on overflow.
+    assert_eq!(
+        quic::check_peer_identity_against_pins(first_tofu, [0x11; 32], &pinned, &tofu, true),
+        Ok([0x11; 32])
+    );
     let overflow_addr: SocketAddr = "198.51.100.99:19999".parse().unwrap();
     assert_eq!(
-        quic::check_peer_identity_against_pins(overflow_addr, [0x11; 32], &pinned, &tofu, true),
+        quic::check_peer_identity_against_pins(overflow_addr, [0x22; 32], &pinned, &tofu, true),
+        Ok([0x22; 32])
+    );
+    // Key mismatch on active TOFU entry still fails closed.
+    assert_eq!(
+        quic::check_peer_identity_against_pins(overflow_addr, [0x33; 32], &pinned, &tofu, true),
+        Err(NetError::InvalidHandshake)
+    );
+    {
+        let cache = tofu.lock().unwrap();
+        assert_eq!(cache.len(), 512);
+        assert!(cache.contains_key(&first_tofu));
+        assert!(!cache.contains_key(&second_tofu));
+        assert!(cache.contains_key(&overflow_addr));
+    }
+    // Explicitly pinned peer stays sticky despite TOFU churn.
+    assert_eq!(
+        quic::check_peer_identity_against_pins(pinned_addr, [0xAA; 32], &pinned, &tofu, true),
+        Ok([0xAA; 32])
+    );
+    assert_eq!(
+        quic::check_peer_identity_against_pins(pinned_addr, [0xCC; 32], &pinned, &tofu, true),
         Err(NetError::InvalidHandshake)
     );
 
     node_a.shutdown();
     node_b.shutdown();
+}
+
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "veylith_net_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn peer_book_atomic_save_load_roundtrip_and_overwrite() {
+    let dir = TempDirGuard::new("peer_book_roundtrip");
+    let book_path = dir.path.join("nested").join("peers.json");
+
+    // Non-existent peer book returns empty list without error.
+    assert_eq!(
+        load_peer_book(&book_path).unwrap(),
+        Vec::<SocketAddr>::new()
+    );
+
+    let peers_v1: Vec<SocketAddr> = vec![
+        "127.0.0.1:9001".parse().unwrap(),
+        "203.0.113.10:9002".parse().unwrap(),
+        "[2001:db8::1]:9003".parse().unwrap(),
+    ];
+    save_peer_book(&book_path, &peers_v1).unwrap();
+    assert_eq!(load_peer_book(&book_path).unwrap(), peers_v1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&book_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Overwrite existing peer book atomically and ensure no leftover temp files remain.
+    let peers_v2: Vec<SocketAddr> = vec!["198.51.100.42:9100".parse().unwrap()];
+    save_peer_book(&book_path, &peers_v2).unwrap();
+    assert_eq!(load_peer_book(&book_path).unwrap(), peers_v2);
+
+    let entries: Vec<_> = std::fs::read_dir(book_path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file_name(), "peers.json");
+}
+
+#[test]
+fn peer_book_rejects_corrupt_wrong_version_and_oversized_files() {
+    let dir = TempDirGuard::new("peer_book_reject");
+
+    let corrupt_path = dir.path.join("corrupt.json");
+    std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+    assert!(matches!(
+        load_peer_book(&corrupt_path),
+        Err(NetError::Serialization(_))
+    ));
+
+    let bad_ver_path = dir.path.join("bad_ver.json");
+    std::fs::write(
+        &bad_ver_path,
+        br#"{"version":99,"peers":["127.0.0.1:9000"]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        load_peer_book(&bad_ver_path),
+        Err(NetError::Serialization(_))
+    ));
+
+    let extra_field_path = dir.path.join("extra_field.json");
+    std::fs::write(
+        &extra_field_path,
+        br#"{"version":1,"peers":[],"extra":123}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        load_peer_book(&extra_field_path),
+        Err(NetError::Serialization(_))
+    ));
+
+    let oversized_path = dir.path.join("oversized.json");
+    let oversized_len = usize::try_from(MAX_PEER_BOOK_FILE_BYTES).unwrap() + 128;
+    std::fs::write(&oversized_path, vec![b' '; oversized_len]).unwrap();
+    assert!(matches!(
+        load_peer_book(&oversized_path),
+        Err(NetError::Serialization(_))
+    ));
+}
+
+#[test]
+fn peer_book_filters_unspecified_duplicates_banned_loopback_and_enforces_cap() {
+    let dir = TempDirGuard::new("peer_book_filter");
+    let book_path = dir.path.join("peers.json");
+
+    let mut noisy: Vec<SocketAddr> = vec![
+        "0.0.0.0:9000".parse().unwrap(),
+        "[::]:9000".parse().unwrap(),
+        "[::ffff:0.0.0.0]:9000".parse().unwrap(),
+        "255.255.255.255:9000".parse().unwrap(),
+        "224.0.0.1:9000".parse().unwrap(),
+        "203.0.113.1:0".parse().unwrap(),
+        "127.0.0.1:9001".parse().unwrap(),
+        "127.0.0.1:9001".parse().unwrap(),
+    ];
+    for idx in 0..(MAX_PERSISTED_PEERS + 50) {
+        let a = ((idx / 250) + 1) as u8;
+        let b = (idx % 250) as u8;
+        noisy.push(SocketAddr::from(([198, 51, a, b], 9500)));
+    }
+
+    save_peer_book(&book_path, &noisy).unwrap();
+    let loaded = load_peer_book(&book_path).unwrap();
+    assert_eq!(loaded.len(), MAX_PERSISTED_PEERS);
+    assert_eq!(loaded[0], "127.0.0.1:9001".parse::<SocketAddr>().unwrap());
+    assert!(loaded.iter().all(is_valid_peer_addr));
+    let unique: std::collections::HashSet<SocketAddr> = loaded.iter().copied().collect();
+    assert_eq!(unique.len(), loaded.len());
+
+    // Defense-in-depth: hand-edited peer book with invalid/duplicate/>512 entries is filtered on load.
+    let raw_path = dir.path.join("hand_edited.json");
+    let raw_json = serde_json::json!({
+        "version": 1,
+        "peers": noisy,
+    });
+    std::fs::write(&raw_path, serde_json::to_vec(&raw_json).unwrap()).unwrap();
+    let loaded_raw = load_peer_book(&raw_path).unwrap();
+    assert_eq!(loaded_raw.len(), MAX_PERSISTED_PEERS);
+    assert!(loaded_raw.iter().all(is_valid_peer_addr));
+
+    // Banned and loopback filtering helpers.
+    let mut table = PeerTable::default();
+    let banned_peer: SocketAddr = "203.0.113.99:9000".parse().unwrap();
+    let loopback_peer: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+    let mapped_loopback: SocketAddr = "[::ffff:127.0.0.1]:9002".parse().unwrap();
+    let clean_peer: SocketAddr = "198.51.100.77:9000".parse().unwrap();
+    table.adjust(banned_peer, BAN_SCORE_THRESHOLD);
+
+    let input = vec![
+        banned_peer,
+        loopback_peer,
+        mapped_loopback,
+        clean_peer,
+        clean_peer,
+    ];
+    let filtered = filter_peer_addrs(&input, Some(&table), false, 16);
+    assert_eq!(filtered, vec![clean_peer]);
+
+    let filtered_path = dir.path.join("filtered.json");
+    let saved_count = save_peer_book_filtered(&filtered_path, &input, Some(&table), false).unwrap();
+    assert_eq!(saved_count, 1);
+    assert_eq!(load_peer_book(&filtered_path).unwrap(), vec![clean_peer]);
+    assert_eq!(
+        load_peer_book_filtered(&filtered_path, Some(&table), false).unwrap(),
+        vec![clean_peer]
+    );
+}
+
+#[test]
+fn resolve_dns_seeds_bounds_deduplicates_and_drops_invalid_seeds() {
+    let seeds = vec![
+        String::new(),
+        String::from("   "),
+        String::from("not-a-valid-seed"),
+        String::from("999.999.999.999:9000"),
+        String::from("nonexistent.invalid:9000"),
+        String::from("0.0.0.0:9000"),
+        String::from("[::]:9000"),
+        String::from("[::ffff:0.0.0.0]:9000"),
+        String::from("127.0.0.1:0"),
+        String::from("127.0.0.1:9101"),
+        String::from("127.0.0.1:9101"),
+        String::from("[::1]:9102"),
+        String::from("localhost:9103"),
+        String::from("203.0.113.5:9104"),
+    ];
+
+    assert!(resolve_dns_seeds(&seeds, 0).is_empty());
+
+    let resolved_all = resolve_dns_seeds(&seeds, 16);
+    assert!(resolved_all.contains(&"127.0.0.1:9101".parse().unwrap()));
+    assert!(resolved_all.contains(&"[::1]:9102".parse().unwrap()));
+    assert!(resolved_all.contains(&"203.0.113.5:9104".parse().unwrap()));
+    assert!(resolved_all.iter().all(is_valid_peer_addr));
+
+    let unique: std::collections::HashSet<SocketAddr> = resolved_all.iter().copied().collect();
+    assert_eq!(unique.len(), resolved_all.len());
+
+    let capped = resolve_dns_seeds(&seeds, 2);
+    assert_eq!(capped.len(), 2);
+    assert_eq!(
+        capped,
+        vec![
+            "127.0.0.1:9101".parse().unwrap(),
+            "[::1]:9102".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn preverify_tx_verifies_slash_signatures_and_rejects_forgeries() {
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(1414);
+    let key = TrapdoorValidatorKey::generate(&mut rng);
+    let sched = key.prepare_epoch(1, 16).unwrap();
+
+    let digest_a = [0x11; 32];
+    let digest_b = [0x22; 32];
+    let sig_a = key.sign_round_header(&sched, 0, digest_a).unwrap();
+    let sig_b = key.sign_round_header(&sched, 0, digest_b).unwrap();
+
+    let valid_slash = VeyTx::Slash {
+        burn_commitment: key.burn_commitment,
+        digest_a,
+        sig_a: Box::new(sig_a.clone()),
+        digest_b,
+        sig_b: Box::new(sig_b.clone()),
+    };
+    assert!(PreVerifyGate::preverify_tx(&valid_slash).is_ok());
+
+    let mut forged_sig = sig_b.clone();
+    forged_sig.response[0] ^= 0x01;
+    let forged_slash = VeyTx::Slash {
+        burn_commitment: key.burn_commitment,
+        digest_a,
+        sig_a: Box::new(sig_a.clone()),
+        digest_b,
+        sig_b: Box::new(forged_sig),
+    };
+    assert!(PreVerifyGate::preverify_tx(&forged_slash).is_err());
+
+    let same_challenge_slash = VeyTx::Slash {
+        burn_commitment: key.burn_commitment,
+        digest_a,
+        sig_a: Box::new(sig_a.clone()),
+        digest_b,
+        sig_b: Box::new(sig_a),
+    };
+    assert!(PreVerifyGate::preverify_tx(&same_challenge_slash).is_err());
+}
+
+#[test]
+fn ipv4_mapped_and_broadcast_addresses_are_filtered_in_peer_table_and_pex() {
+    let mut table = PeerTable::default();
+    let v4_peer: SocketAddr = "203.0.113.10:9000".parse().unwrap();
+    let mapped_v4_peer: SocketAddr = "[::ffff:203.0.113.10]:9001".parse().unwrap();
+    table.adjust(v4_peer, BAN_SCORE_THRESHOLD);
+    assert!(table.is_banned(&mapped_v4_peer));
+
+    let mapped_loopback: SocketAddr = "[::ffff:127.0.0.1]:9002".parse().unwrap();
+    let mapped_loopback_other_port: SocketAddr = "[::ffff:127.0.0.1]:9003".parse().unwrap();
+    table.adjust(mapped_loopback, BAN_SCORE_THRESHOLD);
+    assert!(table.is_banned(&mapped_loopback));
+    assert!(!table.is_banned(&mapped_loopback_other_port));
+
+    let node = P2pNode::spawn("127.0.0.1:0", 2026, 1, DandelionConfig::default(), vec![]).unwrap();
+    let mut g = node.inner.lock().unwrap();
+    g.local_addr = "0.0.0.0:9000".parse().unwrap();
+    assert!(g.build_pex_payload().is_empty());
+
+    g.local_addr = "203.0.113.5:9000".parse().unwrap();
+    let added = g.add_discovered_peers(vec![
+        "255.255.255.255:9000".parse().unwrap(),
+        "[::ffff:0.0.0.0]:9000".parse().unwrap(),
+        "[::ffff:127.0.0.1]:9000".parse().unwrap(),
+        "198.51.100.10:9000".parse().unwrap(),
+    ]);
+    assert_eq!(added, 1);
+    assert_eq!(g.peers, vec!["198.51.100.10:9000".parse().unwrap()]);
+    drop(g);
+    drop(node);
+}
+
+#[test]
+fn pex_blocks_private_metadata_ips_and_cannot_authorize_onion_relay() {
+    use veylith_crypto::onion::{build_onion_packet, OnionHop};
+
+    let mut relay = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::ObfsBridge,
+        2027,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let trap_addr = trap.local_addr().unwrap();
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let stop_trap = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&trap_hits);
+    let stop_clone = Arc::clone(&stop_trap);
+    let trap_thread = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::Acquire) {
+            match trap.accept() {
+                Ok(_) => {
+                    hits_clone.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Inject internal/private/metadata targets via PEX and also inject trap_addr while local is loopback.
+    let mut cli = ObfsBridgeStream::connect(&relay.local_addr(), &relay.onion_pubkey()).unwrap();
+    let cli_addr = cli.local_addr().unwrap();
+    let pex_payload: Vec<SocketAddr> = vec![
+        "10.0.0.1:8080".parse().unwrap(),
+        "172.16.5.4:8080".parse().unwrap(),
+        "192.168.1.1:6379".parse().unwrap(),
+        "169.254.169.254:80".parse().unwrap(),
+        "100.64.0.1:9000".parse().unwrap(),
+        "[fc00::1]:9000".parse().unwrap(),
+        "[fe80::1]:9000".parse().unwrap(),
+        "[::ffff:169.254.169.254]:80".parse().unwrap(),
+        "[::ffff:10.0.0.1]:8080".parse().unwrap(),
+        trap_addr,
+        "198.51.100.77:9000".parse().unwrap(),
+    ];
+    cli.write_msg(&WireMessage::PeerExchange(pex_payload))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && !relay
+            .known_peers()
+            .contains(&"198.51.100.77:9000".parse().unwrap())
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let known = relay.known_peers();
+    assert!(known.contains(&"198.51.100.77:9000".parse().unwrap()));
+    assert!(known.contains(&trap_addr));
+    for blocked in [
+        "10.0.0.1:8080",
+        "172.16.5.4:8080",
+        "192.168.1.1:6379",
+        "169.254.169.254:80",
+        "100.64.0.1:9000",
+        "[fc00::1]:9000",
+        "[fe80::1]:9000",
+        "[::ffff:169.254.169.254]:80",
+        "[::ffff:10.0.0.1]:8080",
+    ] {
+        assert!(!known.contains(&blocked.parse().unwrap()));
+    }
+
+    // Even when trap_addr was ingested via PEX, is_known_relay_peer and OnionRelay MUST reject it.
+    assert!(!relay.is_known_relay_peer(&trap_addr));
+    assert!(!relay.is_known_relay_peer(&"198.51.100.77:9000".parse().unwrap()));
+
+    let fake_exit = OnionKeypair::from_seed(2028);
+    let pkt = build_onion_packet(
+        &mut DeterministicRng::from_seed(2029),
+        &[
+            OnionHop {
+                node_pubkey: relay.onion_pubkey(),
+                next_addr: Some(trap_addr.to_string()),
+            },
+            OnionHop {
+                node_pubkey: fake_exit.public(),
+                next_addr: None,
+            },
+        ],
+        b"ssrf-pex-bypass-attempt",
+    )
+    .unwrap();
+    cli.write_msg(&WireMessage::OnionRelay(Box::new(pkt)))
+        .unwrap();
+    drop(cli);
+
+    let pen_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < pen_deadline && relay.peer_score(&cli_addr) == 0 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(relay.peer_score(&cli_addr) <= PENALTY_INVALID_PAYLOAD);
+    assert_eq!(trap_hits.load(Ordering::Acquire), 0);
+
+    // Explicitly registering the peer via set_peers authorizes relay lookup.
+    relay.set_peers(vec![trap_addr]);
+    assert!(relay.is_known_relay_peer(&trap_addr));
+
+    stop_trap.store(true, Ordering::Release);
+    let _ = trap_thread.join();
+    relay.shutdown();
+}
+
+#[test]
+fn handle_peer_stream_closes_silent_idle_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let inner = Arc::new(Mutex::new(NodeInner {
+        epoch: 1,
+        local_addr: addr,
+        start: Instant::now(),
+        configured_peers: HashSet::new(),
+        peers: Vec::new(),
+        bridge_keys: Arc::new(Mutex::new(HashMap::new())),
+        router: DandelionRouter::new(1, DandelionConfig::default()),
+        gate: PreVerifyGate::default(),
+        peer_table: PeerTable::default(),
+        onion_key: OnionKeypair::from_seed(1),
+        onion_tag_order: VecDeque::new(),
+        onion_tags: HashSet::new(),
+        received_tx_base: 0,
+        received_txs: VecDeque::new(),
+        stem_hops_seen: 0,
+        fluff_order: VecDeque::new(),
+        fluffed_digests: HashSet::new(),
+        received_header_base: 0,
+        received_headers: VecDeque::new(),
+        received_manifest_base: 0,
+        received_manifests: VecDeque::new(),
+    }));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv_inner = Arc::clone(&inner);
+    let srv_shutdown = Arc::clone(&shutdown);
+    let srv_handle = std::thread::spawn(move || {
+        let (sock, peer_addr) = listener.accept().unwrap();
+        handle_peer_stream_with_idle_limit(
+            sock,
+            peer_addr,
+            srv_inner,
+            srv_shutdown,
+            None,
+            ObfsReplayFilter::default(),
+            OutboundSender::Tcp,
+            Duration::from_millis(250),
+            3,
+        );
+    });
+
+    // Keep client stream open without sending frames; server handler must exit on idle cap.
+    let _silent_client = EncryptedPeerStream::connect(&addr).unwrap();
+    let start = Instant::now();
+    srv_handle.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

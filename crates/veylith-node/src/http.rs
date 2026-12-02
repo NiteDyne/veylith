@@ -209,9 +209,17 @@ pub mod ws {
                 None
             };
 
-            let mut chunk = vec![0u8; payload_len];
+            const WS_READ_STEP: usize = 64 * 1024;
+            let mut chunk = Vec::with_capacity(payload_len.min(WS_READ_STEP));
             if payload_len > 0 {
-                read_exact_or_err(reader, &mut chunk)?;
+                let mut step_buf = vec![0u8; payload_len.min(WS_READ_STEP)];
+                let mut remaining = payload_len;
+                while remaining > 0 {
+                    let want = remaining.min(step_buf.len());
+                    read_exact_or_err(reader, &mut step_buf[..want])?;
+                    chunk.extend_from_slice(&step_buf[..want]);
+                    remaining -= want;
+                }
             }
             if let Some(m) = mask_key {
                 for (i, b) in chunk.iter_mut().enumerate() {
@@ -562,10 +570,35 @@ impl HttpRequest {
 fn host_without_port(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(after) = trimmed.strip_prefix('[') {
-        after.split(']').next().unwrap_or("")
-    } else {
-        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+        let Some((inside, rest)) = after.split_once(']') else {
+            return "";
+        };
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return "";
+            };
+            if port_str.parse::<u16>().is_err() {
+                return "";
+            }
+        }
+        if inside.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inside;
+        }
+        return "";
     }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return trimmed;
+    }
+    if trimmed.matches(':').count() > 1 {
+        return "";
+    }
+    if let Some((h, port_str)) = trimmed.split_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return "";
+        }
+        return h;
+    }
+    trimmed
 }
 
 fn extract_origin_host_port(origin: &str) -> Option<&str> {
@@ -574,7 +607,10 @@ fn extract_origin_host_port(origin: &str) -> Option<&str> {
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))?;
     let authority = after_scheme.split('/').next().unwrap_or("");
-    if authority.is_empty() {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         None
     } else {
         Some(authority)
@@ -620,6 +656,12 @@ fn check_origin_and_fetch_site(
             if !origin_auth.eq_ignore_ascii_case(host.trim()) {
                 return Err(("403 Forbidden", "cross-origin request rejected"));
             }
+            if !allowed_hosts.is_empty()
+                && !is_loopback_host_header(host)
+                && !is_allowed_host_header(host, allowed_hosts)
+            {
+                return Err(("403 Forbidden", "origin host not allowed"));
+            }
         } else if !is_loopback_host_header(origin_auth)
             && !is_allowed_host_header(origin_auth, allowed_hosts)
         {
@@ -631,6 +673,14 @@ fn check_origin_and_fetch_site(
 
 /// Enforces CSRF mitigation (requires `application/json` on `POST`, or `application/octet-stream` on tx ingress routes, blocks cross-site `Origin`/`Sec-Fetch-Site`).
 pub fn validate_post_security(req: &HttpRequest) -> Result<(), (&'static str, &'static str)> {
+    validate_post_security_with_hosts(req, &[])
+}
+
+/// Enforces CSRF mitigation with an explicit `allowed_hosts` list for `Origin` verification.
+pub fn validate_post_security_with_hosts(
+    req: &HttpRequest,
+    allowed_hosts: &[String],
+) -> Result<(), (&'static str, &'static str)> {
     if !req.method.eq_ignore_ascii_case("POST") {
         return Ok(());
     }
@@ -651,7 +701,7 @@ pub fn validate_post_security(req: &HttpRequest) -> Result<(), (&'static str, &'
             "POST requests require Content-Type: application/json",
         ));
     }
-    check_origin_and_fetch_site(req, &[])
+    check_origin_and_fetch_site(req, allowed_hosts)
 }
 
 /// Validates cross-origin and protocol upgrade headers on `/api/ws` handshake requests.
@@ -769,25 +819,28 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             split_info = Some((pos, 4));
-        } else if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-            split_info = Some((pos, 2));
         }
     }
 
     let (head_end, sep_len) = split_info.ok_or(HttpHeadError::HeadersTooLarge)?;
     let head_str = std::str::from_utf8(&buf[..head_end])
         .map_err(|_| HttpHeadError::Malformed("non-UTF8 HTTP headers"))?;
-    let mut lines = head_str.lines();
+    let mut lines = head_str.split("\r\n");
     let request_line = lines
         .next()
         .ok_or(HttpHeadError::Malformed("missing HTTP request line"))?;
-    let mut parts = request_line.split_whitespace();
+    if request_line.is_empty() || request_line.contains(['\r', '\n']) {
+        return Err(HttpHeadError::Malformed("malformed HTTP request line"));
+    }
+    let mut parts = request_line.split(' ');
     let method = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or(HttpHeadError::Malformed("missing HTTP method"))?
         .to_owned();
     let target = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or(HttpHeadError::Malformed("missing HTTP target"))?
         .to_owned();
     let version = parts
@@ -806,9 +859,12 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
     let mut seen_origin = false;
     let mut headers = Vec::new();
     for line in lines {
+        if line.contains(['\r', '\n']) {
+            return Err(HttpHeadError::Malformed("bare CR/LF in HTTP header"));
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return Err(HttpHeadError::Malformed("empty HTTP header line"));
         }
         if headers.len() >= MAX_HEADERS {
             return Err(HttpHeadError::HeadersTooLarge);
@@ -1063,9 +1119,9 @@ where
             if body.len() > head.content_length {
                 body.truncate(head.content_length);
             } else if body.len() < head.content_length {
-                let mut done = body.len();
-                body.resize(head.content_length, 0);
-                while done < head.content_length {
+                const BODY_READ_STEP: usize = 64 * 1024;
+                let mut scratch = vec![0u8; (head.content_length - body.len()).min(BODY_READ_STEP)];
+                while body.len() < head.content_length {
                     let now = Instant::now();
                     if now >= deadline {
                         let _ = json_err(
@@ -1076,9 +1132,22 @@ where
                         return;
                     }
                     let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
-                    match stream.read(&mut body[done..]) {
+                    let remaining = head.content_length - body.len();
+                    let to_read = remaining.min(scratch.len());
+                    match stream.read(&mut scratch[..to_read]) {
                         Ok(0) | Err(_) => return,
-                        Ok(n) => done += n,
+                        Ok(n) => {
+                            let next_len = body.len().saturating_add(n);
+                            if body.capacity() < next_len {
+                                let grow_to = body
+                                    .len()
+                                    .saturating_add(BODY_READ_STEP)
+                                    .max(next_len)
+                                    .min(head.content_length);
+                                body.reserve(grow_to - body.len());
+                            }
+                            body.extend_from_slice(&scratch[..n]);
+                        }
                     }
                 }
             }

@@ -8,7 +8,7 @@ use curve25519_dalek::{
 };
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::{
     decompress_non_identity, hash32, hash_to_scalar, hash_wide, random_scalar,
@@ -96,21 +96,41 @@ pub struct PaymentDisclosureProof {
     pub value_s_scalar: [u8; 32],
 }
 
+/// Verified claims extracted from a valid `PaymentDisclosureProof`.
+///
+/// Verifiers must inspect or bind the full `recipient` (`view_pk` and `spend_pk`) rather than
+/// `view_pk` alone so sender-generated proofs cannot spoof `view_pk` with a rogue `spend_pk`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedPaymentDisclosure {
+    pub role: DisclosureRole,
+    pub asset_id: AssetId,
+    pub recipient: StealthAddress,
+    pub amount_motes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prove_disclosure_value_opening(
     rng: &mut impl CryptoRngCore,
     asset_id: AssetId,
+    recipient: &StealthAddress,
+    stealth: &OneTimeOutput,
     value_commit: &ValueCommitment,
     amount_motes: u64,
     blinding: Scalar,
     shared_point: &[u8; 32],
     auditor_context: &[u8],
 ) -> ([u8; 32], [u8; 32]) {
-    let mut k_v = random_scalar(rng);
+    let k_v = Zeroizing::new(random_scalar(rng));
     let r_v = RistrettoPoint::mul_base(&k_v).compress().to_bytes();
     let c_v = hash_to_scalar(
-        b"veylith.disclosure.val.v2",
+        b"veylith.disclosure.val.v3",
         &[
             &asset_id.0,
+            &recipient.view_pk,
+            &recipient.spend_pk,
+            &stealth.tx_pubkey,
+            &stealth.output_pubkey,
+            &stealth.output_index.to_le_bytes(),
             &value_commit.0,
             &amount_motes.to_le_bytes(),
             &r_v,
@@ -118,8 +138,7 @@ fn prove_disclosure_value_opening(
             auditor_context,
         ],
     );
-    let s_v = k_v + c_v * blinding;
-    k_v.zeroize();
+    let s_v = *k_v + c_v * blinding;
     (r_v, s_v.to_bytes())
 }
 
@@ -145,14 +164,16 @@ pub fn prove_asset_payment_disclosure_as_recipient(
     let r_pt = decompress_non_identity(&stealth.tx_pubkey)?;
     let shared_point = (recipient_keys.view_sk * r_pt).compress().to_bytes();
 
-    let k = random_scalar(rng);
+    let k = Zeroizing::new(random_scalar(rng));
     let r1 = RistrettoPoint::mul_base(&k).compress().to_bytes();
-    let r2 = (k * r_pt).compress().to_bytes();
+    let r2 = (*k * r_pt).compress().to_bytes();
     let c = hash_to_scalar(
-        b"veylith.disclosure.dleq.recipient.v1",
+        b"veylith.disclosure.dleq.recipient.v2",
         &[
             &recipient.view_pk,
+            &recipient.spend_pk,
             &stealth.tx_pubkey,
+            &stealth.output_pubkey,
             &shared_point,
             &r1,
             &r2,
@@ -160,10 +181,12 @@ pub fn prove_asset_payment_disclosure_as_recipient(
             auditor_context,
         ],
     );
-    let s = k + c * recipient_keys.view_sk;
+    let s = *k + c * recipient_keys.view_sk;
     let (value_r_point, value_s_scalar) = prove_disclosure_value_opening(
         rng,
         asset_id,
+        &recipient,
+        stealth,
         value_commit,
         amount_motes,
         blinding,
@@ -230,14 +253,16 @@ pub fn prove_asset_payment_disclosure_as_sender(
     let _ = decompress_non_identity(&recipient.spend_pk)?;
     let shared_point = (tx_secret * v_pt).compress().to_bytes();
 
-    let k = random_scalar(rng);
+    let k = Zeroizing::new(random_scalar(rng));
     let r1 = RistrettoPoint::mul_base(&k).compress().to_bytes();
-    let r2 = (k * v_pt).compress().to_bytes();
+    let r2 = (*k * v_pt).compress().to_bytes();
     let c = hash_to_scalar(
-        b"veylith.disclosure.dleq.sender.v1",
+        b"veylith.disclosure.dleq.sender.v2",
         &[
             &stealth.tx_pubkey,
+            &stealth.output_pubkey,
             &recipient.view_pk,
+            &recipient.spend_pk,
             &shared_point,
             &r1,
             &r2,
@@ -245,10 +270,12 @@ pub fn prove_asset_payment_disclosure_as_sender(
             auditor_context,
         ],
     );
-    let s = k + c * tx_secret;
+    let s = *k + c * tx_secret;
     let (value_r_point, value_s_scalar) = prove_disclosure_value_opening(
         rng,
         asset_id,
+        recipient,
+        stealth,
         value_commit,
         amount_motes,
         blinding,
@@ -294,43 +321,24 @@ pub fn prove_payment_disclosure_as_sender(
     )
 }
 
-/// Verifies a scoped payment disclosure proof against public on-chain `(stealth, value_commit)`.
-pub fn verify_payment_disclosure(
+/// Verifies a scoped payment disclosure proof against public on-chain `(stealth, value_commit)`
+/// and returns the verified claims including the full `recipient` (`view_pk` and `spend_pk`).
+pub fn verify_payment_disclosure_details(
     stealth: &OneTimeOutput,
     value_commit: &ValueCommitment,
     auditor_context: &[u8],
     proof: &PaymentDisclosureProof,
-) -> bool {
-    let Some(r_pt) = decompress_non_identity(&stealth.tx_pubkey) else {
-        return false;
-    };
-    let Some(_out_pt) = decompress_non_identity(&stealth.output_pubkey) else {
-        return false;
-    };
-    let Some(v_pt) = decompress_non_identity(&proof.recipient.view_pk) else {
-        return false;
-    };
-    let Some(s_pt) = decompress_non_identity(&proof.recipient.spend_pk) else {
-        return false;
-    };
-    let Some(d_pt) = decompress_non_identity(&proof.shared_point) else {
-        return false;
-    };
-    let Some(c_pt) = value_commit.to_point() else {
-        return false;
-    };
-    let Some(rv_pt) = CompressedRistretto(proof.value_r_point).decompress() else {
-        return false;
-    };
-    let Some(c_dleq) = Scalar::from_canonical_bytes(proof.dleq_challenge).into_option() else {
-        return false;
-    };
-    let Some(s_dleq) = Scalar::from_canonical_bytes(proof.dleq_response).into_option() else {
-        return false;
-    };
-    let Some(s_v) = Scalar::from_canonical_bytes(proof.value_s_scalar).into_option() else {
-        return false;
-    };
+) -> Option<VerifiedPaymentDisclosure> {
+    let r_pt = decompress_non_identity(&stealth.tx_pubkey)?;
+    let _out_pt = decompress_non_identity(&stealth.output_pubkey)?;
+    let v_pt = decompress_non_identity(&proof.recipient.view_pk)?;
+    let s_pt = decompress_non_identity(&proof.recipient.spend_pk)?;
+    let d_pt = decompress_non_identity(&proof.shared_point)?;
+    let c_pt = value_commit.to_point()?;
+    let rv_pt = CompressedRistretto(proof.value_r_point).decompress()?;
+    let c_dleq = Scalar::from_canonical_bytes(proof.dleq_challenge).into_option()?;
+    let s_dleq = Scalar::from_canonical_bytes(proof.dleq_response).into_option()?;
+    let s_v = Scalar::from_canonical_bytes(proof.value_s_scalar).into_option()?;
 
     let expected_c = match proof.role {
         DisclosureRole::Recipient => {
@@ -340,10 +348,12 @@ pub fn verify_payment_disclosure(
                     .to_bytes();
             let r2 = (s_dleq * r_pt - c_dleq * d_pt).compress().to_bytes();
             hash_to_scalar(
-                b"veylith.disclosure.dleq.recipient.v1",
+                b"veylith.disclosure.dleq.recipient.v2",
                 &[
                     &proof.recipient.view_pk,
+                    &proof.recipient.spend_pk,
                     &stealth.tx_pubkey,
+                    &stealth.output_pubkey,
                     &proof.shared_point,
                     &r1,
                     &r2,
@@ -359,10 +369,12 @@ pub fn verify_payment_disclosure(
                     .to_bytes();
             let r2 = (s_dleq * v_pt - c_dleq * d_pt).compress().to_bytes();
             hash_to_scalar(
-                b"veylith.disclosure.dleq.sender.v1",
+                b"veylith.disclosure.dleq.sender.v2",
                 &[
                     &stealth.tx_pubkey,
+                    &stealth.output_pubkey,
                     &proof.recipient.view_pk,
+                    &proof.recipient.spend_pk,
                     &proof.shared_point,
                     &r1,
                     &r2,
@@ -373,7 +385,7 @@ pub fn verify_payment_disclosure(
         }
     };
     if expected_c != c_dleq {
-        return false;
+        return None;
     }
 
     let shared_c = hash_to_scalar(
@@ -384,13 +396,18 @@ pub fn verify_payment_disclosure(
         .compress()
         .to_bytes();
     if expected_output_pk != stealth.output_pubkey {
-        return false;
+        return None;
     }
 
     let c_v = hash_to_scalar(
-        b"veylith.disclosure.val.v2",
+        b"veylith.disclosure.val.v3",
         &[
             &proof.asset_id.0,
+            &proof.recipient.view_pk,
+            &proof.recipient.spend_pk,
+            &stealth.tx_pubkey,
+            &stealth.output_pubkey,
+            &stealth.output_index.to_le_bytes(),
             &value_commit.0,
             &proof.amount_motes.to_le_bytes(),
             &proof.value_r_point,
@@ -400,7 +417,50 @@ pub fn verify_payment_disclosure(
     );
     let h_asset = generator_for_asset(proof.asset_id);
     let excess_val_pt = c_pt - Scalar::from(proof.amount_motes) * h_asset;
-    RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c_v), &excess_val_pt, &s_v) == rv_pt
+    if RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c_v), &excess_val_pt, &s_v) != rv_pt {
+        return None;
+    }
+
+    Some(VerifiedPaymentDisclosure {
+        role: proof.role,
+        asset_id: proof.asset_id,
+        recipient: proof.recipient,
+        amount_motes: proof.amount_motes,
+    })
+}
+
+/// Verifies a scoped payment disclosure proof and enforces that the disclosed full recipient
+/// (`view_pk` and `spend_pk`) matches `expected_recipient`.
+///
+/// Prevents rogue-`spend_pk` spoofing where a sender pairs a victim's `view_pk` with a
+/// fabricated `spend_pk = output_pubkey - c * G`.
+pub fn verify_payment_disclosure_for_recipient(
+    stealth: &OneTimeOutput,
+    value_commit: &ValueCommitment,
+    expected_recipient: &StealthAddress,
+    auditor_context: &[u8],
+    proof: &PaymentDisclosureProof,
+) -> Option<VerifiedPaymentDisclosure> {
+    let verified =
+        verify_payment_disclosure_details(stealth, value_commit, auditor_context, proof)?;
+    if verified.recipient == *expected_recipient {
+        Some(verified)
+    } else {
+        None
+    }
+}
+
+/// Verifies a scoped payment disclosure proof against public on-chain `(stealth, value_commit)`.
+///
+/// Callers asserting payment to a specific recipient must check the full `(view_pk, spend_pk)`
+/// pair via `verify_payment_disclosure_for_recipient` or `verify_payment_disclosure_details`.
+pub fn verify_payment_disclosure(
+    stealth: &OneTimeOutput,
+    value_commit: &ValueCommitment,
+    auditor_context: &[u8],
+    proof: &PaymentDisclosureProof,
+) -> bool {
+    verify_payment_disclosure_details(stealth, value_commit, auditor_context, proof).is_some()
 }
 
 static KEY_IMAGE_GENERATOR: OnceLock<RistrettoPoint> = OnceLock::new();

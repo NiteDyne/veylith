@@ -1,6 +1,6 @@
 //! Multiplexed TLS 1.3 QUIC P2P transport backed by `quinn` + `rustls` (`ring`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -15,6 +15,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use veylith_crypto::hash32;
 use zeroize::Zeroizing;
 
+use crate::discovery::{canonical_ip, is_loopback_ip};
 use crate::{
     decode_wire_message, dispatch_inbound_wire_message, encode_wire_message, penalize_peer,
     NetError, NodeInner, OutboundSender, P2pConnGuard, WireMessage, MAX_KNOWN_PEERS, MAX_P2P_CONNS,
@@ -192,6 +193,7 @@ fn build_quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig, [u8
     }
     transport_cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     transport_cfg.max_concurrent_uni_streams(64u32.into());
+    transport_cfg.max_concurrent_bidi_streams(0u32.into());
     let shared_transport = Arc::new(transport_cfg);
     server_cfg.transport_config(Arc::clone(&shared_transport));
 
@@ -232,11 +234,67 @@ fn build_quic_client_config_with_cert(
     Ok(client_cfg)
 }
 
+#[derive(Default)]
+pub(crate) struct TofuCache {
+    order: VecDeque<SocketAddr>,
+    entries: HashMap<SocketAddr, [u8; 32]>,
+}
+
+impl TofuCache {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, addr: &SocketAddr) -> bool {
+        self.entries.contains_key(addr)
+    }
+
+    pub(crate) fn remove(&mut self, addr: &SocketAddr) {
+        if self.entries.remove(addr).is_some() {
+            if let Some(pos) = self.order.iter().position(|a| a == addr) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn verify_or_insert(
+        &mut self,
+        addr: SocketAddr,
+        actual_id: [u8; 32],
+    ) -> Result<[u8; 32], NetError> {
+        if let Some(prev) = self.entries.get(&addr).copied() {
+            if actual_id != prev {
+                return Err(NetError::InvalidHandshake);
+            }
+            if self.order.back() != Some(&addr) {
+                if let Some(pos) = self.order.iter().position(|a| *a == addr) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(addr);
+            }
+            return Ok(actual_id);
+        }
+
+        while self.entries.len() >= MAX_TOFU_PEERS {
+            let Some(evicted) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(addr);
+        self.entries.insert(addr, actual_id);
+        Ok(actual_id)
+    }
+}
+
 pub(crate) fn check_peer_identity_against_pins(
     peer_addr: SocketAddr,
     actual_id: [u8; 32],
     pinned: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
-    tofu: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    tofu: &Mutex<TofuCache>,
     enforce_tofu: bool,
 ) -> Result<[u8; 32], NetError> {
     {
@@ -250,11 +308,12 @@ pub(crate) fn check_peer_identity_against_pins(
             return Ok(actual_id);
         }
         // Inbound connections originate from ephemeral ports; enforce non-loopback IP pins across ports.
-        if !enforce_tofu && !peer_addr.ip().is_loopback() {
+        if !enforce_tofu && !is_loopback_ip(&peer_addr.ip()) {
+            let target_ip = canonical_ip(peer_addr.ip());
             let mut has_ip_pin = false;
             let mut matched_ip_pin = false;
             for (pinned_addr, pinned_id) in map.iter() {
-                if pinned_addr.ip() == peer_addr.ip() {
+                if canonical_ip(pinned_addr.ip()) == target_ip {
                     has_ip_pin = true;
                     if *pinned_id == actual_id {
                         matched_ip_pin = true;
@@ -268,18 +327,10 @@ pub(crate) fn check_peer_identity_against_pins(
         }
     }
     if enforce_tofu {
-        let Ok(mut map) = tofu.lock() else {
+        let Ok(mut cache) = tofu.lock() else {
             return Err(NetError::InvalidHandshake);
         };
-        if let Some(prev) = map.get(&peer_addr).copied() {
-            if actual_id != prev {
-                return Err(NetError::InvalidHandshake);
-            }
-        } else if map.len() >= MAX_TOFU_PEERS {
-            return Err(NetError::InvalidHandshake);
-        } else {
-            map.insert(peer_addr, actual_id);
-        }
+        return cache.verify_or_insert(peer_addr, actual_id);
     }
     Ok(actual_id)
 }
@@ -288,7 +339,7 @@ fn verify_peer_conn_identity(
     conn: &quinn::Connection,
     peer_addr: SocketAddr,
     pinned: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
-    tofu: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    tofu: &Mutex<TofuCache>,
     enforce_tofu: bool,
 ) -> Result<[u8; 32], NetError> {
     let certs = conn
@@ -322,7 +373,7 @@ async fn read_quic_frame(mut recv: quinn::RecvStream) -> Result<WireMessage, Net
         });
     }
 
-    let mut buf = vec![0u8; frame_len];
+    let mut buf = Zeroizing::new(vec![0u8; frame_len]);
     tokio::time::timeout_at(deadline, recv.read_exact(&mut buf))
         .await
         .map_err(|_| NetError::Timeout)?
@@ -356,7 +407,7 @@ pub struct QuicTransport {
     local_peer_id: [u8; 32],
     inner: Arc<Mutex<NodeInner>>,
     pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
-    tofu_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
+    tofu_peers: Arc<Mutex<TofuCache>>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     endpoint: quinn::Endpoint,
     conns: Mutex<HashMap<SocketAddr, quinn::Connection>>,
@@ -368,9 +419,19 @@ impl QuicTransport {
         self.local_peer_id
     }
 
+    pub(crate) fn is_pinned_peer(&self, addr: &SocketAddr) -> bool {
+        self.pinned_peers
+            .lock()
+            .map(|pinned| pinned.contains_key(addr))
+            .unwrap_or(false)
+    }
+
     pub(crate) fn pin_peer(&self, addr: SocketAddr, peer_id: [u8; 32]) {
         if let Ok(mut pinned) = self.pinned_peers.lock() {
             pinned.insert(addr, peer_id);
+        }
+        if let Ok(mut tofu) = self.tofu_peers.lock() {
+            tofu.remove(&addr);
         }
         if let Ok(mut conns) = self.conns.lock() {
             if let Some(prev) = conns.remove(&addr) {
@@ -415,7 +476,7 @@ impl QuicTransport {
             std_mpsc::sync_channel::<(SocketAddr, WireMessage)>(QUIC_INBOUND_QUEUE_CAP);
 
         let pinned_peers = Arc::new(Mutex::new(HashMap::new()));
-        let tofu_peers = Arc::new(Mutex::new(HashMap::new()));
+        let tofu_peers = Arc::new(Mutex::new(TofuCache::default()));
         let transport = Arc::new(Self {
             local_peer_id,
             inner: Arc::clone(&inner),
@@ -475,7 +536,7 @@ impl QuicTransport {
                             break;
                         };
                         let peer_addr = incoming.remote_address();
-                        let peer_ip = peer_addr.ip();
+                        let peer_ip = canonical_ip(peer_addr.ip());
                         if accept_inner
                             .lock()
                             .map(|g| g.peer_table.is_banned(&peer_addr))
@@ -484,7 +545,7 @@ impl QuicTransport {
                             incoming.refuse();
                             continue;
                         }
-                        if !peer_ip.is_loopback() {
+                        if !is_loopback_ip(&peer_ip) {
                             if let Ok(map) = accept_per_ip.lock() {
                                 if map.get(&peer_ip).copied().unwrap_or(0) >= MAX_P2P_CONNS_PER_IP {
                                     incoming.refuse();
@@ -562,7 +623,9 @@ impl QuicTransport {
                                         conn.close(2u32.into(), b"frame_too_large");
                                         break;
                                     }
-                                    Err(NetError::EmptyFrame) | Err(NetError::Serialization(_)) => {
+                                    Err(NetError::EmptyFrame)
+                                    | Err(NetError::Serialization(_))
+                                    | Err(NetError::Timeout) => {
                                         if let Ok(mut g) = conn_inner.lock() {
                                             let (_, banned) = g
                                                 .peer_table
@@ -573,7 +636,12 @@ impl QuicTransport {
                                             }
                                         }
                                     }
-                                    Err(NetError::Timeout) | Err(NetError::Io(_)) => continue,
+                                    Err(NetError::Io(_)) => {
+                                        if conn.close_reason().is_some() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     Err(_) => break,
                                 }
                             }

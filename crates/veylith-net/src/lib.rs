@@ -15,6 +15,7 @@ use veylith_ledger::VeyTx;
 
 mod bridge;
 mod dandelion;
+mod discovery;
 mod obfs;
 mod peer;
 mod quic;
@@ -28,6 +29,7 @@ pub use bridge::{
     MAX_BRIDGE_TICKET_TTL_SECS,
 };
 pub use dandelion::*;
+pub use discovery::*;
 pub use obfs::{BridgeKeypair, ObfsBridgeStream, ObfsReplayFilter};
 pub use peer::*;
 pub(crate) use wire::{
@@ -67,6 +69,12 @@ const MAX_TRACKED_MANIFESTS: usize = 4_096;
 pub const MAX_PEX_PEERS: usize = 32;
 /// Maximum discovered peers retained by `P2pNode`.
 pub(crate) const MAX_KNOWN_PEERS: usize = 128;
+/// Maximum unauthenticated PEX-discovered peers retained so explicitly configured peers cannot be starved.
+const MAX_PEX_DISCOVERED_PEERS: usize = 96;
+/// Maximum idle duration permitted for silent TCP/ObfsBridge peer connections before teardown.
+const MAX_TCP_IDLE_DURATION: Duration = Duration::from_secs(30);
+/// Maximum consecutive 150ms idle read timeouts permitted in `handle_peer_stream`.
+const MAX_TCP_IDLE_TIMEOUTS: usize = 200;
 /// Periodic interval for background `PeerExchange` gossip.
 const PEX_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum bounded onion replay-tag cache entries per node.
@@ -112,6 +120,7 @@ pub(crate) struct NodeInner {
     epoch: u64,
     local_addr: SocketAddr,
     start: Instant,
+    configured_peers: HashSet<SocketAddr>,
     peers: Vec<SocketAddr>,
     bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
     router: DandelionRouter,
@@ -146,22 +155,32 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, base: &mut usize, cap: usize, item: 
 fn is_known_relay_peer_with(
     inner: &Mutex<NodeInner>,
     bridge_keys: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    quic: Option<&Arc<quic::QuicTransport>>,
     target: &SocketAddr,
 ) -> bool {
-    let (in_peers, is_banned) = inner
+    let (in_configured, is_banned) = inner
         .lock()
-        .map(|g| (g.peers.contains(target), g.peer_table.is_banned(target)))
+        .map(|g| {
+            (
+                g.configured_peers.contains(target),
+                g.peer_table.is_banned(target),
+            )
+        })
         .unwrap_or((false, true));
     if is_banned {
         return false;
     }
-    if in_peers {
+    if in_configured {
         return true;
     }
-    bridge_keys
+    if bridge_keys
         .lock()
         .map(|bk| bk.contains_key(target))
         .unwrap_or(false)
+    {
+        return true;
+    }
+    quic.is_some_and(|q| q.is_pinned_peer(target))
 }
 
 impl NodeInner {
@@ -179,12 +198,18 @@ impl NodeInner {
 
     fn build_pex_payload(&self) -> Vec<SocketAddr> {
         let mut out = Vec::with_capacity(MAX_PEX_PEERS);
-        out.push(self.local_addr);
+        if is_valid_peer_addr(&self.local_addr) {
+            out.push(self.local_addr);
+        }
         for p in &self.peers {
             if out.len() >= MAX_PEX_PEERS {
                 break;
             }
-            if *p != self.local_addr && !self.peer_table.is_banned(p) && !out.contains(p) {
+            if *p != self.local_addr
+                && is_valid_peer_addr(p)
+                && !self.peer_table.is_banned(p)
+                && !out.contains(p)
+            {
                 out.push(*p);
             }
         }
@@ -193,21 +218,27 @@ impl NodeInner {
 
     fn add_discovered_peers(&mut self, incoming: Vec<SocketAddr>) -> usize {
         let mut added = 0usize;
+        let local_loopback = is_loopback_ip(&self.local_addr.ip());
+        let mut pex_count = self
+            .peers
+            .iter()
+            .filter(|p| !self.configured_peers.contains(p))
+            .count();
         for addr in incoming {
-            if addr.port() == 0
-                || addr.ip().is_unspecified()
-                || addr.ip().is_multicast()
+            if self.peers.len() >= MAX_KNOWN_PEERS || pex_count >= MAX_PEX_DISCOVERED_PEERS {
+                break;
+            }
+            if !is_valid_peer_addr(&addr)
                 || addr == self.local_addr
-                || (!self.local_addr.ip().is_loopback() && addr.ip().is_loopback())
+                || is_private_or_internal_ip(&addr.ip())
+                || (!local_loopback && is_loopback_ip(&addr.ip()))
                 || self.peer_table.is_banned(&addr)
                 || self.peers.contains(&addr)
             {
                 continue;
             }
-            if self.peers.len() >= MAX_KNOWN_PEERS {
-                break;
-            }
             self.peers.push(addr);
+            pex_count += 1;
             added += 1;
         }
         added
@@ -378,11 +409,14 @@ impl P2pNode {
     ) -> Result<Self, NetError> {
         let bridge_keys = Arc::new(Mutex::new(HashMap::new()));
         let obfs_replay = ObfsReplayFilter::default();
+        let initial_peers = filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS);
+        let configured_peers: HashSet<SocketAddr> = initial_peers.iter().copied().collect();
         let inner = Arc::new(Mutex::new(NodeInner {
             epoch,
             local_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             start: Instant::now(),
-            peers,
+            configured_peers,
+            peers: initial_peers,
             bridge_keys: Arc::clone(&bridge_keys),
             router: DandelionRouter::new(seed, config),
             gate: PreVerifyGate::default(),
@@ -442,47 +476,69 @@ impl P2pNode {
             }
         };
 
+        if let Ok(mut g) = inner.lock() {
+            g.peers.retain(|p| *p != local_addr);
+            g.configured_peers.remove(&local_addr);
+        }
+
         let embargo_inner = Arc::clone(&inner);
         let embargo_shutdown = Arc::clone(&shutdown);
         let embargo_sender = sender.clone();
-        let embargo_handle = std::thread::spawn(move || {
-            let mut last_pex = Instant::now();
-            while !embargo_shutdown.load(Ordering::Acquire) {
-                let do_pex = last_pex.elapsed() >= PEX_ANNOUNCE_INTERVAL;
-                let (to_fluff, pex_job) = {
-                    if let Ok(mut guard) = embargo_inner.lock() {
-                        let now_ms = guard.elapsed_ms();
-                        let expired = guard.router.expired_embargoes(now_ms);
-                        let peers = guard.non_banned_peers();
-                        let mut out = Vec::with_capacity(expired.len());
-                        for (digest, tx) in expired {
-                            if guard.record_fluffed(digest) {
-                                out.push((tx, peers.clone()));
+        let embargo_spawn = std::thread::Builder::new()
+            .name(String::from("veylith-p2p-embargo"))
+            .spawn(move || {
+                let mut last_pex = Instant::now();
+                while !embargo_shutdown.load(Ordering::Acquire) {
+                    let do_pex = last_pex.elapsed() >= PEX_ANNOUNCE_INTERVAL;
+                    let (to_fluff, pex_job) = {
+                        if let Ok(mut guard) = embargo_inner.lock() {
+                            let now_ms = guard.elapsed_ms();
+                            let expired = guard.router.expired_embargoes(now_ms);
+                            let peers = guard.non_banned_peers();
+                            let mut out = Vec::with_capacity(expired.len());
+                            for (digest, tx) in expired {
+                                if guard.record_fluffed(digest) {
+                                    out.push((tx, peers.clone()));
+                                }
                             }
-                        }
-                        let pex = if do_pex && !peers.is_empty() {
-                            Some((peers, guard.build_pex_payload()))
+                            let pex = if do_pex && !peers.is_empty() {
+                                Some((peers, guard.build_pex_payload()))
+                            } else {
+                                None
+                            };
+                            (out, pex)
                         } else {
-                            None
-                        };
-                        (out, pex)
-                    } else {
-                        (Vec::new(), None)
+                            (Vec::new(), None)
+                        }
+                    };
+                    for (tx, peers) in to_fluff {
+                        embargo_sender.broadcast_fluff(&peers, &tx);
                     }
-                };
-                for (tx, peers) in to_fluff {
-                    embargo_sender.broadcast_fluff(&peers, &tx);
-                }
-                if let Some((peers, payload)) = pex_job {
-                    last_pex = Instant::now();
-                    let msg = WireMessage::PeerExchange(payload);
-                    for peer in peers {
-                        let _ = embargo_sender.send_wire(&peer, &msg);
+                    if let Some((peers, payload)) = pex_job {
+                        last_pex = Instant::now();
+                        let msg = WireMessage::PeerExchange(payload);
+                        for peer in peers {
+                            let _ = embargo_sender.send_wire(&peer, &msg);
+                        }
                     }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+            });
+        let embargo_handle = match embargo_spawn {
+            Ok(h) => h,
+            Err(err) => {
+                shutdown.store(true, Ordering::Release);
+                if let Some(q) = quic {
+                    q.shutdown();
+                }
+                if let Some(h) = accept_handle {
+                    let _ = h.join();
+                }
+                return Err(NetError::Io(format!(
+                    "failed spawning P2P embargo thread: {err}"
+                )));
             }
-        });
+        };
 
         Ok(Self {
             local_addr,
@@ -546,9 +602,9 @@ impl P2pNode {
             .send_wire(first_hop, &WireMessage::OnionRelay(Box::new(packet)))
     }
 
-    /// Returns `true` if `addr` is an explicitly configured/discovered or registered bridge peer and not banned.
+    /// Returns `true` if `addr` is an explicitly configured/pinned/bridge relay peer and not banned.
     pub fn is_known_relay_peer(&self, addr: &SocketAddr) -> bool {
-        is_known_relay_peer_with(&self.inner, &self.bridge_keys, addr)
+        is_known_relay_peer_with(&self.inner, &self.bridge_keys, self.quic.as_ref(), addr)
     }
 
     /// Returns the local QUIC mTLS identity fingerprint (`[u8; 32]`) when running `P2pTransport::Quic`.
@@ -566,7 +622,11 @@ impl P2pNode {
     /// Updates the peer list after all mesh nodes have bound ephemeral ports.
     pub fn set_peers(&self, peers: Vec<SocketAddr>) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.peers = peers;
+            let mut filtered = filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS);
+            let local = guard.local_addr;
+            filtered.retain(|p| *p != local);
+            guard.configured_peers = filtered.iter().copied().collect();
+            guard.peers = filtered;
         }
     }
 
@@ -925,7 +985,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let Ok(mut guard) = inner.lock() else {
                     return;
                 };
-                guard.stem_hops_seen += 1;
+                guard.stem_hops_seen = guard.stem_hops_seen.saturating_add(1);
                 if !guard.gate.record_seen(digest) {
                     return;
                 }
@@ -1070,11 +1130,14 @@ pub(crate) fn dispatch_inbound_wire_message(
                         penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                         return;
                     };
-                    if next_sock.port() == 0
-                        || next_sock.ip().is_unspecified()
-                        || next_sock.ip().is_multicast()
-                        || (!local_addr.ip().is_loopback() && next_sock.ip().is_loopback())
-                        || !is_known_relay_peer_with(inner, &bridge_keys, &next_sock)
+                    let quic_ref = match sender {
+                        OutboundSender::Quic(q) => Some(q),
+                        _ => None,
+                    };
+                    if !is_valid_peer_addr(&next_sock)
+                        || next_sock == local_addr
+                        || (!is_loopback_ip(&local_addr.ip()) && is_loopback_ip(&next_sock.ip()))
+                        || !is_known_relay_peer_with(inner, &bridge_keys, quic_ref, &next_sock)
                     {
                         penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                         return;
@@ -1136,64 +1199,69 @@ fn spawn_tcp_accept_loop(
     let accept_shutdown = Arc::clone(&shutdown);
     let accept_active = Arc::clone(&active);
     let accept_per_ip = Arc::clone(&active_per_ip);
-    let accept_handle = std::thread::spawn(move || {
-        while !accept_shutdown.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, peer_addr)) => {
-                    let peer_ip = peer_addr.ip();
-                    if accept_inner
-                        .lock()
-                        .map(|g| g.peer_table.is_banned(&peer_addr))
-                        .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    if !peer_ip.is_loopback() {
-                        if let Ok(map) = accept_per_ip.lock() {
-                            if map.get(&peer_ip).copied().unwrap_or(0) >= MAX_P2P_CONNS_PER_IP {
-                                continue;
+    let accept_handle = std::thread::Builder::new()
+        .name(String::from("veylith-p2p-accept"))
+        .spawn(move || {
+            while !accept_shutdown.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, peer_addr)) => {
+                        let peer_ip = canonical_ip(peer_addr.ip());
+                        if accept_inner
+                            .lock()
+                            .map(|g| g.peer_table.is_banned(&peer_addr))
+                            .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        if !is_loopback_ip(&peer_ip) {
+                            if let Ok(map) = accept_per_ip.lock() {
+                                if map.get(&peer_ip).copied().unwrap_or(0) >= MAX_P2P_CONNS_PER_IP {
+                                    continue;
+                                }
                             }
                         }
+                        let _ = stream.set_nonblocking(false);
+                        let prev = accept_active.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_P2P_CONNS {
+                            accept_active.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        if let Ok(mut map) = accept_per_ip.lock() {
+                            *map.entry(peer_ip).or_insert(0) += 1;
+                        }
+                        let guard = P2pConnGuard {
+                            total: Arc::clone(&accept_active),
+                            per_ip: Arc::clone(&accept_per_ip),
+                            ip: peer_ip,
+                        };
+                        let conn_inner = Arc::clone(&accept_inner);
+                        let conn_shutdown = Arc::clone(&accept_shutdown);
+                        let conn_key = bridge_key.clone();
+                        let conn_replay = obfs_replay.clone();
+                        let conn_sender = sender.clone();
+                        let _ = std::thread::Builder::new()
+                            .name(String::from("veylith-p2p-peer"))
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_peer_stream(
+                                    stream,
+                                    peer_addr,
+                                    conn_inner,
+                                    conn_shutdown,
+                                    conn_key,
+                                    conn_replay,
+                                    conn_sender,
+                                );
+                            });
                     }
-                    let _ = stream.set_nonblocking(false);
-                    let prev = accept_active.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_P2P_CONNS {
-                        accept_active.fetch_sub(1, Ordering::AcqRel);
-                        continue;
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    if let Ok(mut map) = accept_per_ip.lock() {
-                        *map.entry(peer_ip).or_insert(0) += 1;
-                    }
-                    let guard = P2pConnGuard {
-                        total: Arc::clone(&accept_active),
-                        per_ip: Arc::clone(&accept_per_ip),
-                        ip: peer_ip,
-                    };
-                    let conn_inner = Arc::clone(&accept_inner);
-                    let conn_shutdown = Arc::clone(&accept_shutdown);
-                    let conn_key = bridge_key.clone();
-                    let conn_replay = obfs_replay.clone();
-                    let conn_sender = sender.clone();
-                    std::thread::spawn(move || {
-                        let _guard = guard;
-                        handle_peer_stream(
-                            stream,
-                            peer_addr,
-                            conn_inner,
-                            conn_shutdown,
-                            conn_key,
-                            conn_replay,
-                            conn_sender,
-                        );
-                    });
+                    Err(_) => break,
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
             }
-        }
-    });
+        })
+        .map_err(|e| NetError::Io(format!("failed spawning P2P accept thread: {e}")))?;
     Ok((local_addr, accept_handle))
 }
 
@@ -1205,6 +1273,31 @@ fn handle_peer_stream(
     bridge_key: Option<OnionKeypair>,
     obfs_replay: ObfsReplayFilter,
     sender: OutboundSender,
+) {
+    handle_peer_stream_with_idle_limit(
+        stream,
+        peer_addr,
+        inner,
+        shutdown,
+        bridge_key,
+        obfs_replay,
+        sender,
+        MAX_TCP_IDLE_DURATION,
+        MAX_TCP_IDLE_TIMEOUTS,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_peer_stream_with_idle_limit(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    inner: Arc<Mutex<NodeInner>>,
+    shutdown: Arc<AtomicBool>,
+    bridge_key: Option<OnionKeypair>,
+    obfs_replay: ObfsReplayFilter,
+    sender: OutboundSender,
+    idle_timeout: Duration,
+    max_idle_timeouts: usize,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
     let accepted = match bridge_key.as_ref() {
@@ -1220,6 +1313,8 @@ fn handle_peer_stream(
         }
         Err(_) => return,
     };
+    let mut last_activity = Instant::now();
+    let mut consecutive_timeouts = 0usize;
     while !shutdown.load(Ordering::Acquire) {
         if inner
             .lock()
@@ -1230,8 +1325,20 @@ fn handle_peer_stream(
         }
 
         let msg = match encrypted.read_msg() {
-            Ok(m) => m,
-            Err(NetError::Timeout) => continue,
+            Ok(m) => {
+                last_activity = Instant::now();
+                consecutive_timeouts = 0;
+                m
+            }
+            Err(NetError::Timeout) => {
+                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                if consecutive_timeouts >= max_idle_timeouts
+                    || last_activity.elapsed() >= idle_timeout
+                {
+                    break;
+                }
+                continue;
+            }
             Err(NetError::Io(_)) => break,
             Err(NetError::FrameTooLarge { .. }) => {
                 penalize_peer(&inner, peer_addr, PENALTY_OVERSIZED_FRAME);

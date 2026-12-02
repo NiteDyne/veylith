@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use veylith_crypto::{hash32, AssetId, DomainHasher};
 use veylith_ledger::{
     ConfidentialStake, FeeMarketState, GenesisAllocation, IndexedOutput, LedgerSnapshot,
-    LedgerState, RestitutionVault, ShieldedOutput, TransparentAccount, VeyTx, BPS_DENOMINATOR,
-    SLASH_BOUNTY_BPS,
+    LedgerState, PoolFreezeState, RestitutionVault, ShieldedOutput, TransparentAccount,
+    ValidatorBondRecord, VeyTx, BPS_DENOMINATOR, SLASH_BOUNTY_BPS,
 };
 
 use crate::{ct_eq_32, LedgerStore, StorageError};
@@ -134,6 +134,14 @@ struct RedbHeaderBody {
     settled_reward_epochs: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     transparent_accounts: Vec<([u8; 32], TransparentAccount)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    validator_bonds: Vec<ValidatorBondRecord>,
+    #[serde(default)]
+    ecosystem_infra_remaining_motes: u64,
+    #[serde(default)]
+    ecosystem_infra_vested_released_motes: u64,
+    #[serde(default)]
+    pool_freeze: PoolFreezeState,
     accumulator_root: [u8; 32],
     poseidon2_root: [u8; 32],
     output_count: u64,
@@ -210,6 +218,8 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), 
         .iter()
         .map(|(k, v)| (*k, *v))
         .collect();
+    let validator_bonds: Vec<ValidatorBondRecord> =
+        ledger.validator_bonds.values().cloned().collect();
     let ordered_roots = ledger.valid_roots_ordered();
     let valid_roots_order_bytes = encode_valid_roots_order(&ordered_roots);
     let body = RedbHeaderBody {
@@ -231,6 +241,10 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), 
         validator_rewards_motes,
         settled_reward_epochs,
         transparent_accounts,
+        validator_bonds,
+        ecosystem_infra_remaining_motes: ledger.ecosystem_infra_remaining_motes,
+        ecosystem_infra_vested_released_motes: ledger.ecosystem_infra_vested_released_motes,
+        pool_freeze: ledger.pool_freeze.clone(),
         accumulator_root: ledger.accumulator.root(),
         poseidon2_root: ledger.poseidon2_accumulator.root(),
         output_count: ledger.committed_outputs.len() as u64,
@@ -296,6 +310,10 @@ fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError>
             validator_rewards_motes: Vec::new(),
             settled_reward_epochs: Vec::new(),
             transparent_accounts: Vec::new(),
+            validator_bonds: Vec::new(),
+            ecosystem_infra_remaining_motes: 0,
+            ecosystem_infra_vested_released_motes: 0,
+            pool_freeze: PoolFreezeState::default(),
             accumulator_root: v2.body.accumulator_root,
             poseidon2_root: v2.body.poseidon2_root,
             output_count: v2.body.output_count,
@@ -658,6 +676,10 @@ impl LedgerStore for RedbLedgerStore {
             validator_rewards_motes: header.validator_rewards_motes,
             settled_reward_epochs: header.settled_reward_epochs,
             transparent_accounts: header.transparent_accounts,
+            validator_bonds: header.validator_bonds,
+            ecosystem_infra_remaining_motes: header.ecosystem_infra_remaining_motes,
+            ecosystem_infra_vested_released_motes: header.ecosystem_infra_vested_released_motes,
+            pool_freeze: header.pool_freeze,
         };
         let ledger = LedgerState::from_snapshot(snap)
             .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;

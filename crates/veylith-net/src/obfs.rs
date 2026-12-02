@@ -68,7 +68,7 @@ fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
     for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn compute_mask_and_pad_key(
@@ -131,6 +131,17 @@ struct BridgeSessionKeys {
     recv_enc: [u8; 32],
     recv_mac: [u8; 32],
     recv_len: [u8; 32],
+}
+
+impl Drop for BridgeSessionKeys {
+    fn drop(&mut self) {
+        self.send_enc.zeroize();
+        self.send_mac.zeroize();
+        self.send_len.zeroize();
+        self.recv_enc.zeroize();
+        self.recv_mac.zeroize();
+        self.recv_len.zeroize();
+    }
 }
 
 fn derive_bridge_session_keys(
@@ -296,14 +307,6 @@ impl ObfsBridgeStream {
         let masked_srv_pad_len = srv_hdr[64];
         let srv_pad_len = usize::from(masked_srv_pad_len ^ srv_pad_mask);
 
-        let Some(s_pt) = CompressedRistretto(s_pub)
-            .decompress()
-            .filter(|_| is_valid_non_identity_point(&s_pub))
-        else {
-            return Err(NetError::Serialization(String::from(
-                "bridge server returned invalid ephemeral key",
-            )));
-        };
         let exp_srv_tag = server_auth_tag(
             bridge_pk,
             &nonce,
@@ -317,6 +320,14 @@ impl ObfsBridgeStream {
                 "bridge server authentication failed",
             )));
         }
+        let Some(s_pt) = CompressedRistretto(s_pub)
+            .decompress()
+            .filter(|_| is_valid_non_identity_point(&s_pub))
+        else {
+            return Err(NetError::Serialization(String::from(
+                "bridge server returned invalid ephemeral key",
+            )));
+        };
         if srv_pad_len > 0 {
             let mut drain = vec![0u8; srv_pad_len];
             read_exact_with_deadline(&mut stream, &mut drain, deadline)?;
@@ -344,6 +355,7 @@ impl ObfsBridgeStream {
         bridge_key: &BridgeKeypair,
         replay_filter: Option<&ObfsReplayFilter>,
     ) -> Result<Self, NetError> {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
         let bridge_pk = bridge_key.public();
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
         let mut hdr = [0u8; OBFS_CLIENT_HDR_LEN];
@@ -362,22 +374,21 @@ impl ObfsBridgeStream {
         let masked_pad_len = hdr[64];
         let pad_len = usize::from(masked_pad_len ^ pad_mask);
 
+        // Authenticate client MAC before decompressing untrusted curve bytes to avoid probe timing side channels.
         let exp_tag = client_auth_tag(&bridge_pk, &nonce, &e_pub, masked_pad_len);
-        let Some(e_pt) = CompressedRistretto(e_pub)
-            .decompress()
-            .filter(|_| is_valid_non_identity_point(&e_pub))
-        else {
-            // Active probe failure: drop cleanly with zero bytes sent.
-            return Err(NetError::Serialization(String::from(
-                "unauthenticated obfuscated bridge client",
-            )));
-        };
         if !ct_eq_16(&exp_tag, &got_tag) || pad_len >= MAX_HANDSHAKE_PAD {
-            // Active probe failure: drop cleanly with zero bytes sent.
             return Err(NetError::Serialization(String::from(
                 "obfuscated bridge client auth mismatch",
             )));
         }
+        let Some(e_pt) = CompressedRistretto(e_pub)
+            .decompress()
+            .filter(|_| is_valid_non_identity_point(&e_pub))
+        else {
+            return Err(NetError::Serialization(String::from(
+                "unauthenticated obfuscated bridge client",
+            )));
+        };
         if let Some(filter) = replay_filter {
             if !filter.record_fresh(got_tag) {
                 return Err(NetError::Serialization(String::from(
@@ -442,7 +453,7 @@ impl ObfsBridgeStream {
 
     /// Writes a length-masked, randomly padded, Encrypt-then-MAC `WireMessage` frame.
     pub fn write_msg(&mut self, msg: &WireMessage) -> Result<(), NetError> {
-        let payload = encode_wire_message(msg)?;
+        let payload = Zeroizing::new(encode_wire_message(msg)?);
         if payload.is_empty() {
             return Err(NetError::EmptyFrame);
         }
@@ -472,7 +483,7 @@ impl ObfsBridgeStream {
             })?
             .to_be_bytes();
 
-        let mut inner = Vec::with_capacity(inner_len);
+        let mut inner = Zeroizing::new(Vec::with_capacity(inner_len));
         inner.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         inner.extend_from_slice(&(pad_len as u16).to_be_bytes());
         inner.extend_from_slice(&payload);
@@ -529,7 +540,7 @@ impl ObfsBridgeStream {
             });
         }
 
-        let mut inner = vec![0u8; inner_len];
+        let mut inner = Zeroizing::new(vec![0u8; inner_len]);
         read_exact_with_deadline(&mut self.stream, &mut inner, deadline)?;
         let mut mac = [0u8; WIRE_MAC_LEN];
         read_exact_with_deadline(&mut self.stream, &mut mac, deadline)?;
@@ -548,10 +559,13 @@ impl ObfsBridgeStream {
         apply_frame_cipher(&self.recv_enc, counter, &mut inner);
         let msg_len = u32::from_be_bytes([inner[0], inner[1], inner[2], inner[3]]) as usize;
         let pad_len = usize::from(u16::from_be_bytes([inner[4], inner[5]]));
-        if 6usize
-            .checked_add(msg_len)
-            .and_then(|v| v.checked_add(pad_len))
-            != Some(inner_len)
+        if msg_len == 0
+            || msg_len > MAX_P2P_FRAME_BYTES
+            || pad_len >= MAX_FRAME_PAD
+            || 6usize
+                .checked_add(msg_len)
+                .and_then(|v| v.checked_add(pad_len))
+                != Some(inner_len)
         {
             return Err(NetError::Serialization(String::from(
                 "obfuscated bridge padding length mismatch",

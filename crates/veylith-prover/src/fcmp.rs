@@ -3,7 +3,7 @@
 //!
 //! # Protocol Semantics
 //! `VeyFcmpAir` proves batched spends in a single transparent `Plonky3 0.9.0-rc.2` FRI-STARK proof
-//! (`116`-bit conjectured FRI soundness) against a depth-32 append-only Poseidon2 note accumulator
+//! (`128`-bit conjectured FRI soundness) against a depth-32 append-only Poseidon2 note accumulator
 //! (`2^32 = 4,294,967,296` note slots):
 //!
 //! For each hidden spend `(spend_sk, value, asset_tag, rho, rcm, leaf_index, siblings[0..32])`:
@@ -1485,5 +1485,14 @@ mod tests {
         }
         assert!(flipped);
         assert!(verify_fcmp_batch(&proof).is_err());
+    }
+
+    #[test]
+    fn fcmp_conjectured_soundness_meets_128_bit_target() {
+        const { assert!(crate::CONJECTURED_SOUNDNESS_BITS >= 128) };
+        assert_eq!(crate::CONJECTURED_SOUNDNESS_BITS, 128);
+        assert_eq!(crate::FRI_LOG_BLOWUP, 2);
+        assert_eq!(crate::FRI_NUM_QUERIES, 56);
+        assert_eq!(crate::FRI_QUERY_POW_BITS, 16);
     }
 }

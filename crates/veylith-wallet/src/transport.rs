@@ -18,9 +18,9 @@ use veylith_ledger::VeyTx;
 use veylith_net::{current_unix_secs, BridgeTicket};
 use veylith_node::http::ws;
 use veylith_node::{
-    BatchSubmitResponse, BridgeAnnounceResponse, BridgesResponse, FaucetRequest, FinalizedTxRecord,
-    HealthResponse, NodeStateResponse, NotesResponse, OnionSubmitResponse, SubmitTxResponse,
-    TransparentAccountResponse, DEFAULT_NOTES_PAGE_LIMIT,
+    BatchSubmitResponse, BridgeAnnounceResponse, BridgesResponse, CheckpointSyncBundle,
+    FaucetRequest, FinalizedTxRecord, HealthResponse, NodeStateResponse, NotesResponse,
+    OnionSubmitResponse, SubmitTxResponse, TransparentAccountResponse, DEFAULT_NOTES_PAGE_LIMIT,
 };
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -341,22 +341,31 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| String::from("invalid hex HTTP chunk size"))?;
-        pos += rel_end + 2;
+        pos = pos
+            .checked_add(rel_end)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| String::from("HTTP chunk header offset overflow"))?;
         if chunk_len == 0 {
             break;
         }
-        if pos.saturating_add(chunk_len + 2) > raw.len() {
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| String::from("HTTP chunk length overflow"))?;
+        let chunk_with_crlf_end = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| String::from("HTTP chunk trailer overflow"))?;
+        if chunk_with_crlf_end > raw.len() {
             return Err(String::from("truncated HTTP chunked response body"));
         }
         if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
             return Err(String::from("decoded HTTP chunked body exceeded limit"));
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = chunk_end;
         if &raw[pos..pos + 2] != b"\r\n" {
             return Err(String::from("missing CRLF after HTTP chunk"));
         }
-        pos += 2;
+        pos = chunk_with_crlf_end;
     }
     Ok(out)
 }
@@ -780,7 +789,16 @@ impl RpcClient {
                 ..
             }) = head_parsed
             {
-                if resp.len() >= split_pos + sep_len + exp_len {
+                let Some(expected_total) = split_pos
+                    .checked_add(sep_len)
+                    .and_then(|v| v.checked_add(exp_len))
+                else {
+                    return Err(String::from("HTTP Content-Length overflow"));
+                };
+                if expected_total > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(String::from("node HTTP response exceeded size limit"));
+                }
+                if resp.len() >= expected_total {
                     break;
                 }
             }
@@ -1026,6 +1044,11 @@ impl RpcClient {
     /// Fetches public network/epoch summary from the node.
     pub fn fetch_state(&self) -> Result<NodeStateResponse, String> {
         self.get_json("/api/state")
+    }
+
+    /// Fetches an authenticated checkpoint sync bundle (`GET /api/checkpoint`) from the node.
+    pub fn fetch_checkpoint(&self) -> Result<CheckpointSyncBundle, String> {
+        self.get_json("/api/checkpoint")
     }
 
     /// Fetches node health and mode info.

@@ -20,20 +20,25 @@ use veylith_crypto::onion::{
 };
 use veylith_crypto::vrf::{verify_vrf, VrfKeypair};
 use veylith_crypto::{
-    decrypt_note_memo, derive_key_image, derive_key_image_nullifier, derive_stealth_output,
-    encrypt_asset_note_memo, encrypt_note_memo, format_stealth_address, format_transparent_address,
-    generator_h, hash32, hash_to_scalar, is_qr_alphanumeric, parse_stealth_address,
-    parse_transparent_address, prove_blinding_excess, prove_payment_disclosure_as_recipient,
-    prove_spend_auth, random_scalar, verify_payment_disclosure, AddressNetwork, AssetId,
-    DeterministicRng, EpochTrapdoorSchedule, MerkleAccumulator, ParsedAddress, PaymentUri,
-    RangeProof64, RingBatchItem, RingMember, RingSpendProof, StealthKeypair, TransparentKeypair,
+    decrypt_note_memo, derive_hybrid_stealth_secret, derive_key_image, derive_key_image_nullifier,
+    derive_stealth_output, encrypt_asset_note_memo, encrypt_note_memo, format_stealth_address,
+    format_transparent_address, generator_h, hash32, hash_to_scalar, is_qr_alphanumeric,
+    parse_stealth_address, parse_transparent_address, prove_blinding_excess,
+    prove_payment_disclosure_as_recipient, prove_spend_auth, random_scalar,
+    recover_hybrid_stealth_secret, verify_payment_disclosure, AddressNetwork, AssetId,
+    DeterministicRng, EpochTrapdoorSchedule, HybridKemCiphertext, HybridKemKeypair,
+    HybridKemPublicKey, MerkleAccumulator, ParsedAddress, PaymentUri, PqKemError, RangeProof64,
+    RingBatchItem, RingMember, RingSpendProof, StealthKeypair, TransparentKeypair,
     TrapdoorValidatorKey, ValueCommitment, PUBLIC_ADDR_PREFIX_TESTNET,
     SHIELDED_ADDR_PREFIX_TESTNET,
 };
 use veylith_ledger::{
-    compute_ring_inputs_binding, compute_tx_binding, compute_unshield_inputs_binding, LedgerError,
-    LedgerState, RestitutionVault, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput,
-    VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
+    compute_pq_recovery_commitment, compute_ring_inputs_binding, compute_transparent_tx_binding,
+    compute_tx_binding, compute_unshield_inputs_binding, LedgerError, LedgerState,
+    RestitutionVault, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput,
+    ValidatorEpochParticipation, VerifiedCryptoTx, VeyTx, ECOSYSTEM_GRANT_VESTING_EPOCHS,
+    MAX_DELEGATION_MULTIPLE, MIN_VALIDATOR_SELF_BOND_MOTES, MOTES_PER_VYLT,
+    TRANSPARENT_TX_SIG_DOMAIN, UNBONDING_EPOCHS,
 };
 use veylith_net::{
     current_unix_secs, decode_wire_message, BridgeKeypair, BridgeTicket, WireMessage,
@@ -44,7 +49,8 @@ use veylith_prover::fcmp::{
     verify_fcmp_batch_raw, FcmpSpendWitness, FcmpTree, FCMP_TREE_DEPTH,
 };
 use veylith_prover::{
-    prove_batch_raw, verify_batch_raw, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS,
+    prove_batch, prove_batch_raw, verify_batch, verify_batch_raw, BatchTransitionRow,
+    CONJECTURED_SOUNDNESS_BITS,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore, StorageError};
 
@@ -465,14 +471,14 @@ fn make_dag_header(
     batch_root: [u8; 32],
 ) -> DagHeader {
     let placeholder = key.sign_round_header(schedule, round, [0u8; 32]).unwrap();
-    let mut h = DagHeader {
-        epoch: schedule.epoch,
+    let mut h = DagHeader::new(
+        schedule.epoch,
         round,
-        author_burn_commitment: key.burn_commitment,
+        key.burn_commitment,
         parents,
-        tx_batch_root: batch_root,
-        round_sig: placeholder,
-    };
+        batch_root,
+        placeholder,
+    );
     let d = h.digest();
     h.round_sig = key.sign_round_header(schedule, round, d).unwrap();
     h
@@ -1443,6 +1449,447 @@ fn run_attacks(rng: &mut DeterministicRng) {
     println!(
         "  [BLOCKED] 17. Padding leak & VYLTP/VYLTZ/URI forgery -> 2-slot shuffle + 100% checksums rejected"
     );
+
+    verify_attack_check_18_pq_hybrid_kem(rng);
+    verify_attack_check_19_veilstake(rng, tree.root());
+    verify_attack_check_20_pool_freeze(rng, tree.root());
+    verify_attack_check_21_checkpoint_sync();
+    verify_attack_check_22_wave_stark(rng);
+}
+
+fn verify_attack_check_18_pq_hybrid_kem(rng: &mut DeterministicRng) {
+    let alice_kem = HybridKemKeypair::generate(rng).expect("alice hybrid KEM keypair");
+    let bob_kem = HybridKemKeypair::generate(rng).expect("bob hybrid KEM keypair");
+    let alice_stealth = StealthKeypair::generate(rng);
+    let bob_stealth = StealthKeypair::generate(rng);
+
+    let pk = alice_kem.public_key();
+    let (ss_enc, ct) = pk.encapsulate(rng).expect("encapsulate hybrid KEM");
+    let ss_dec = alice_kem
+        .decapsulate(&ct)
+        .expect("alice decapsulate hybrid KEM");
+    assert_eq!(*ss_enc, *ss_dec);
+
+    let ss_wrong = bob_kem.decapsulate(&ct).expect("wrong-key implicit decaps");
+    assert_ne!(*ss_wrong, *ss_enc);
+
+    let mut tampered_bytes = ct.to_bytes();
+    tampered_bytes[40] ^= 0x01;
+    let tampered_ct = HybridKemCiphertext::from_bytes(&tampered_bytes).expect("tampered ML-KEM ct");
+    let ss_tampered = alice_kem
+        .decapsulate(&tampered_ct)
+        .expect("tampered implicit decaps");
+    assert_ne!(*ss_tampered, *ss_enc);
+
+    let err_zero_pk = HybridKemPublicKey::from_parts([0u8; 32], *pk.mlkem768_bytes()).unwrap_err();
+    assert_eq!(err_zero_pk, PqKemError::InvalidX25519Key);
+
+    let err_zero_ct = HybridKemCiphertext::from_parts([0u8; 32], *ct.mlkem768_bytes()).unwrap_err();
+    assert_eq!(err_zero_ct, PqKemError::InvalidX25519Key);
+
+    let mut order4_u = [0u8; 32];
+    order4_u[0] = 1;
+    let low_order_ct =
+        HybridKemCiphertext::from_parts(order4_u, *ct.mlkem768_bytes()).expect("order-4 u parse");
+    let err_low_order = alice_kem.decapsulate(&low_order_ct).unwrap_err();
+    assert_eq!(err_low_order, PqKemError::LowOrderSharedSecret);
+
+    let tx_sk = random_scalar(rng);
+    let derived =
+        derive_hybrid_stealth_secret(rng, &alice_stealth.address(), &pk, tx_sk, 0).expect("derive");
+    let recovered = recover_hybrid_stealth_secret(
+        &alice_stealth,
+        &alice_kem,
+        &derived.output,
+        &derived.kem_ciphertext,
+    )
+    .expect("recover hybrid stealth");
+    assert_eq!(recovered.shared_secret(), derived.shared_secret());
+
+    let err_stealth_wrong = recover_hybrid_stealth_secret(
+        &bob_stealth,
+        &bob_kem,
+        &derived.output,
+        &derived.kem_ciphertext,
+    )
+    .unwrap_err();
+    assert_eq!(err_stealth_wrong, PqKemError::InvalidStealthSecret);
+
+    let err_stealth_tamper =
+        recover_hybrid_stealth_secret(&alice_stealth, &alice_kem, &derived.output, &tampered_ct)
+            .unwrap_err();
+    assert_eq!(err_stealth_tamper, PqKemError::InvalidStealthSecret);
+
+    println!(
+        "  [BLOCKED] 18. PQ hybrid KEM tamper/wrong-key/low-order -> {err_zero_pk} / {err_low_order}"
+    );
+}
+
+fn make_signed_transparent_tx(
+    rng: &mut DeterministicRng,
+    sender: &TransparentKeypair,
+    nonce: u64,
+    outputs: Vec<TransparentOutput>,
+    fee_motes: u64,
+) -> VeyTx {
+    let from_pubkey = sender.public_key();
+    let binding = compute_transparent_tx_binding(&from_pubkey, nonce, &outputs, fee_motes);
+    let (sig_r, sig_s) = sender.sign(rng, TRANSPARENT_TX_SIG_DOMAIN, &binding);
+    VeyTx::Transparent {
+        from_pubkey,
+        nonce,
+        outputs,
+        fee_motes,
+        sig_r,
+        sig_s,
+    }
+}
+
+fn verify_attack_check_19_veilstake(rng: &mut DeterministicRng, victim_root: [u8; 32]) {
+    let mut ledger = LedgerState::bootstrap(100_000_000, victim_root).expect("valid genesis");
+    let ops = TransparentKeypair::generate(rng);
+    ledger
+        .assign_ops_gas_float_to_account(ops.public_key())
+        .expect("assign ops float");
+
+    let val_kp = TransparentKeypair::generate(rng);
+    let del_kp = TransparentKeypair::generate(rng);
+    let val_trap = TrapdoorValidatorKey::generate(rng);
+    let self_bond = MIN_VALIDATOR_SELF_BOND_MOTES;
+    let max_del = self_bond * MAX_DELEGATION_MULTIPLE;
+
+    let fund_tx = make_signed_transparent_tx(
+        rng,
+        &ops,
+        0,
+        vec![
+            TransparentOutput {
+                to_pubkey: val_kp.public_key(),
+                amount_motes: self_bond,
+                memo_tag: None,
+            },
+            TransparentOutput {
+                to_pubkey: del_kp.public_key(),
+                amount_motes: max_del + 1_000,
+                memo_tag: None,
+            },
+        ],
+        DEFAULT_FEE_MOTES,
+    );
+    ledger
+        .apply_tx(&fund_tx)
+        .expect("fund validator and delegator");
+
+    ledger
+        .register_validator_bond(val_kp.public_key(), val_trap.burn_commitment, self_bond)
+        .expect("register validator bond");
+    ledger
+        .delegate_to_validator(del_kp.public_key(), val_kp.public_key(), max_del)
+        .expect("delegate at exact 10x cap");
+    let err_cap = ledger
+        .delegate_to_validator(del_kp.public_key(), val_kp.public_key(), 1)
+        .unwrap_err();
+    assert_eq!(err_cap, LedgerError::DelegationCapExceeded);
+
+    let unlock_epoch = ledger
+        .request_validator_unbond(val_kp.public_key(), 1)
+        .expect("request unbond");
+    assert_eq!(unlock_epoch, 1 + UNBONDING_EPOCHS);
+    let err_early = ledger
+        .finalize_validator_unbond(val_kp.public_key(), unlock_epoch - 1)
+        .unwrap_err();
+    assert_eq!(
+        err_early,
+        LedgerError::UnbondingPeriodNotElapsed {
+            unlock_epoch,
+            current_epoch: unlock_epoch - 1,
+        }
+    );
+
+    let eco_kp = TransparentKeypair::generate(rng);
+    let eco_trap = TrapdoorValidatorKey::generate(rng);
+    let eco_before = ledger.ecosystem_infra_remaining_motes;
+    let minted_before = ledger.total_minted_rewards_motes;
+    ledger
+        .grant_ecosystem_validator_bond(eco_kp.public_key(), eco_trap.burn_commitment, self_bond)
+        .expect("grant zero-inflation ecosystem bond");
+    assert_eq!(
+        ledger.ecosystem_infra_remaining_motes,
+        eco_before - self_bond
+    );
+    assert_eq!(ledger.total_minted_rewards_motes, minted_before);
+
+    let sched1 = eco_trap.prepare_epoch(1, 10).expect("epoch 1 schedule");
+    ledger
+        .register_validator_epoch_stake(1, 10, &eco_kp.public_key(), sched1.epoch_slope_root)
+        .expect("register epoch 1 ecosystem stake");
+    let low_live = ledger
+        .settle_epoch_rewards(
+            1,
+            &[ValidatorEpochParticipation {
+                burn_commitment: eco_trap.burn_commitment,
+                participated_rounds: 7,
+            }],
+        )
+        .expect("settle below-80% epoch");
+    assert!(low_live.payouts.is_empty());
+    let eco_bond_after_low = ledger
+        .validator_bonds
+        .get(&eco_kp.public_key())
+        .expect("eco bond present");
+    assert_eq!(eco_bond_after_low.ecosystem_live_epochs, 0);
+    assert_eq!(eco_bond_after_low.vested_ecosystem_motes, 0);
+
+    let sched2 = eco_trap.prepare_epoch(2, 10).expect("epoch 2 schedule");
+    ledger
+        .register_validator_epoch_stake(2, 10, &eco_kp.public_key(), sched2.epoch_slope_root)
+        .expect("register epoch 2 ecosystem stake");
+    let ok_live = ledger
+        .settle_epoch_rewards(
+            2,
+            &[ValidatorEpochParticipation {
+                burn_commitment: eco_trap.burn_commitment,
+                participated_rounds: 8,
+            }],
+        )
+        .expect("settle >=80% epoch");
+    assert_eq!(ok_live.payouts.len(), 1);
+    let eco_bond_after_ok = ledger
+        .validator_bonds
+        .get(&eco_kp.public_key())
+        .expect("eco bond present");
+    assert_eq!(eco_bond_after_ok.ecosystem_live_epochs, 1);
+    assert_eq!(
+        eco_bond_after_ok.vested_ecosystem_motes,
+        self_bond / ECOSYSTEM_GRANT_VESTING_EPOCHS
+    );
+
+    let slashed = ledger
+        .slash_validator_bond(&eco_kp.public_key())
+        .expect("slash ecosystem bond");
+    assert_eq!(slashed, self_bond);
+    let err_slash_unbond = ledger
+        .request_validator_unbond(eco_kp.public_key(), 3)
+        .unwrap_err();
+    assert_eq!(err_slash_unbond, LedgerError::StakeAlreadySlashed);
+
+    ledger
+        .slash_validator_bond(&val_kp.public_key())
+        .expect("slash unbonding validator bond");
+    let err_slashed_finalize = ledger
+        .finalize_validator_unbond(val_kp.public_key(), unlock_epoch + 10)
+        .unwrap_err();
+    assert_eq!(err_slashed_finalize, LedgerError::StakeAlreadySlashed);
+
+    println!(
+        "  [BLOCKED] 19. VeilStake 10x cap/unbond/eco-vest/slash -> {err_cap} / {err_early} / {err_slashed_finalize}"
+    );
+}
+
+fn verify_attack_check_20_pool_freeze(rng: &mut DeterministicRng, victim_root: [u8; 32]) {
+    let mut ledger = LedgerState::bootstrap(100_000_000, victim_root).expect("valid genesis");
+    let recipient = StealthKeypair::generate(rng);
+    let claim_kp = TransparentKeypair::generate(rng);
+    let fee = DEFAULT_FEE_MOTES;
+    let seed_val = 200 * MOTES_PER_VYLT;
+
+    let (st, sh) = derive_stealth_output(&recipient.address(), random_scalar(rng), 0).unwrap();
+    let blind = random_scalar(rng);
+    let (cm, rp) = RangeProof64::prove(rng, seed_val, blind);
+    let memo = encrypt_note_memo(sh, &st, seed_val, blind, "freeze-seed");
+    let out = ShieldedOutput::new(st, cm, rp, memo);
+    let anchor = ledger.accumulator.root();
+    let bind = compute_tx_binding(
+        1,
+        anchor,
+        seed_val + fee,
+        0,
+        fee,
+        &[],
+        &[out.commitment_hash],
+    );
+    ledger
+        .apply_tx(&VeyTx::Mixed {
+            anchor_root: anchor,
+            transparent_in_motes: seed_val + fee,
+            transparent_out_motes: 0,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![out],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(rng, blind, &bind),
+        })
+        .expect("seed shielded pool");
+
+    let pq_seed = [0x99u8; 32];
+    let rec_amt = 120 * MOTES_PER_VYLT;
+    let rec_cm = compute_pq_recovery_commitment(&pq_seed, &claim_kp.public_key(), rec_amt);
+    ledger
+        .register_pq_recovery_commitment(rec_cm, rec_amt)
+        .expect("register valid PQ recovery commitment");
+
+    let err_over_reg = ledger
+        .register_pq_recovery_commitment([0xAAu8; 32], seed_val)
+        .unwrap_err();
+    assert_eq!(err_over_reg, LedgerError::ShieldedPoolUnderflow);
+
+    ledger
+        .freeze_shielded_pool(1)
+        .expect("freeze shielded pool");
+
+    let (st2, sh2) = derive_stealth_output(&recipient.address(), random_scalar(rng), 1).unwrap();
+    let blind2 = random_scalar(rng);
+    let (cm2, rp2) = RangeProof64::prove(rng, 10 * MOTES_PER_VYLT, blind2);
+    let memo2 = encrypt_note_memo(sh2, &st2, 10 * MOTES_PER_VYLT, blind2, "blocked");
+    let out2 = ShieldedOutput::new(st2, cm2, rp2, memo2);
+    let anchor2 = ledger.accumulator.root();
+    let bind2 = compute_tx_binding(
+        1,
+        anchor2,
+        10 * MOTES_PER_VYLT + fee,
+        0,
+        fee,
+        &[],
+        &[out2.commitment_hash],
+    );
+    let err_frozen_tx = ledger
+        .apply_tx(&VeyTx::Mixed {
+            anchor_root: anchor2,
+            transparent_in_motes: 10 * MOTES_PER_VYLT + fee,
+            transparent_out_motes: 0,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![out2],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(rng, blind2, &bind2),
+        })
+        .unwrap_err();
+    assert_eq!(err_frozen_tx, LedgerError::ShieldedPoolFrozen);
+
+    let err_wrong_seed = ledger
+        .recover_frozen_shielded_note(&[0x55u8; 32], claim_kp.public_key(), rec_amt)
+        .unwrap_err();
+    assert_eq!(err_wrong_seed, LedgerError::UnknownRecoveryCommitment);
+
+    let err_over_claim = ledger
+        .recover_frozen_shielded_note(&pq_seed, claim_kp.public_key(), rec_amt + 1)
+        .unwrap_err();
+    assert_eq!(err_over_claim, LedgerError::UnknownRecoveryCommitment);
+
+    ledger
+        .recover_frozen_shielded_note(&pq_seed, claim_kp.public_key(), rec_amt)
+        .expect("valid PQ recovery succeeds");
+    assert_eq!(
+        ledger
+            .transparent_accounts
+            .get(&claim_kp.public_key())
+            .map(|a| a.balance_motes),
+        Some(rec_amt)
+    );
+
+    let err_double_claim = ledger
+        .recover_frozen_shielded_note(&pq_seed, claim_kp.public_key(), rec_amt)
+        .unwrap_err();
+    assert_eq!(
+        err_double_claim,
+        LedgerError::RecoveryCommitmentAlreadyClaimed
+    );
+
+    let mut overdrain_snap = ledger.to_snapshot();
+    overdrain_snap.pool_freeze.frozen_pool_cap_motes += 1;
+    let err_overdrain_snap = LedgerState::from_snapshot(overdrain_snap).unwrap_err();
+    assert!(matches!(
+        err_overdrain_snap,
+        LedgerError::CorruptSnapshot(_)
+    ));
+
+    println!(
+        "  [BLOCKED] 20. PoolFreeze spend & PQ recovery tamper   -> {err_frozen_tx} / {err_wrong_seed} / {err_double_claim} / {err_overdrain_snap}"
+    );
+}
+
+fn verify_attack_check_21_checkpoint_sync() {
+    let cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 1_000,
+        validator_slots: None,
+        epoch_rounds: Some(64),
+    };
+    let mut src =
+        NodeEngine::new_with_store_default(cfg.clone(), None).expect("boot checkpoint src");
+    let mut dst = NodeEngine::new_with_store_default(cfg, None).expect("boot checkpoint dst");
+
+    let mut target_rng = DeterministicRng::from_seed(9191);
+    let user = StealthKeypair::generate(&mut target_rng);
+    src.faucet_shield("cp-user", &format_stealth_address(&user.address()), 25)
+        .expect("src faucet shield");
+    let valid_bundle = src
+        .export_checkpoint_bundle()
+        .expect("export valid checkpoint bundle");
+
+    let mut bad_version = valid_bundle.clone();
+    bad_version.version = 99;
+    let err_bad_ver = dst.import_verified_checkpoint(bad_version).unwrap_err();
+    assert!(err_bad_ver.contains("unsupported checkpoint version"));
+
+    let mut bad_digest = valid_bundle.clone();
+    bad_digest.snapshot.shielded_pool_motes += 1;
+    let err_tampered_snap = dst.import_verified_checkpoint(bad_digest).unwrap_err();
+    assert!(err_tampered_snap.contains("digest mismatch"));
+
+    let mut bad_summary = valid_bundle.clone();
+    bad_summary.summary.committed_output_count += 1;
+    bad_summary.bundle_digest[0] ^= 0x01;
+    let err_tampered_summary = dst.import_verified_checkpoint(bad_summary).unwrap_err();
+    assert!(err_tampered_summary.contains("digest mismatch"));
+
+    dst.import_verified_checkpoint(valid_bundle)
+        .expect("valid checkpoint sync succeeds");
+    assert_eq!(dst.ledger.accumulator.root(), src.ledger.accumulator.root());
+    println!("  [BLOCKED] 21. Tampered CheckpointSyncBundle rejected   -> {err_tampered_snap}");
+}
+
+fn verify_attack_check_22_wave_stark(rng: &mut DeterministicRng) {
+    let cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 1_000,
+        validator_slots: None,
+        epoch_rounds: Some(64),
+    };
+    let mut node = NodeEngine::new_with_store_default(cfg, None).expect("boot wave stark node");
+    let user = StealthKeypair::generate(rng);
+    node.faucet_shield("wave-user", &format_stealth_address(&user.address()), 20)
+        .expect("wave shield commits");
+    let snap = node.state_snapshot();
+    let cert = snap
+        .last_wave_cert
+        .expect("non-empty wave must emit 128-bit STARK cert");
+    assert!(cert.verified);
+    assert_eq!(cert.soundness_bits, CONJECTURED_SOUNDNESS_BITS);
+    assert_eq!(cert.soundness_bits, 128);
+    assert!(cert.tx_count >= 1);
+    assert!(cert.proof_bytes > 0);
+
+    let row = BatchTransitionRow {
+        in_motes: 100_000,
+        out_motes: 90_000,
+        fee_motes: 10_000,
+        nullifier_hash: [0x11; 32],
+        output_commitment: [0x22; 32],
+    };
+    let proof = prove_batch(&[row], 500_000, 0, 0, 0).expect("prove single wave batch");
+    verify_batch(&proof).expect("valid wave proof verifies");
+    let mut bad_proof = proof;
+    bad_proof.public_inputs.final_acc1 ^= 1;
+    let err_tamper = verify_batch(&bad_proof).unwrap_err();
+    println!(
+        "  [BLOCKED] 22. Live {}-bit VeyBatchAir wave tamper -> verified={} tx_count={} rejected={err_tamper}",
+        cert.soundness_bits, cert.verified, cert.tx_count
+    );
 }
 
 fn build_deterministic_shielded_wave(
@@ -2030,7 +2477,7 @@ fn run_fuzz(rng: &mut DeterministicRng) {
         };
         if mutated != bin_shielded && mutated != bin_ring && mutated != bin_unshield {
             if let Ok(tx) = VeyTx::decode_binary(&mutated) {
-                // If by rare byte mutation inside memo padding decoded cleanly, stateful apply still blocks!
+                // Even if a byte mutation inside memo padding decodes without error, stateful apply still blocks!
                 let _ = ledger.apply_tx(&tx);
             }
             veytx_cases += 1;
@@ -2400,7 +2847,7 @@ fn print_scope_boundary() {
          \t           hidden-index RingShielded & Unshield proofs + unified key images (zero\n\
          \t           cross-mode double-spend), VYLTP/VYLTZ Crockford Base32 addresses & POS\n\
          \t           VYLT: URIs, Plonky3 0.9.0-rc.2 Goldilocks+Poseidon2 batch STARK\n\
-         \t           (veylith-prover, 116-bit FRI) + in-circuit depth-32 Poseidon2-12 FCMP\n\
+         \t           (veylith-prover, {CONJECTURED_SOUNDNESS_BITS}-bit FRI) + in-circuit depth-32 Poseidon2-12 FCMP\n\
          \t           STARK (2^32 note capacity), 256-tx VeyDAG + Redb ACID store, native\n\
          \t           rustls HTTPS/WSS + domain fronting + SOCKS5/Tor + QUIC + ObfsBridge\n\
          \t           + BridgeDirectory + 2..4-hop Sphinx onion + BSC RPC archive fetcher."
