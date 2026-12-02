@@ -230,6 +230,8 @@ pub struct CheckpointStateSummary {
     pub transparent_pool_motes: u64,
     pub burned_fees_motes: u64,
     #[serde(default)]
+    pub executed_headers_root: [u8; 32],
+    #[serde(default)]
     pub last_wave_cert: Option<WaveCertSummary>,
 }
 

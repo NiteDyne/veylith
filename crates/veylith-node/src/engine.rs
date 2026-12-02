@@ -12,9 +12,9 @@ use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use veylith_consensus::{
-    compute_batch_root, empty_batch_root, BatchManifestEntry, ConsensusError, DagHeader,
-    EpochValidator, VeyDag, DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS,
-    MAX_HEADERS_PER_AUTHOR_ROUND,
+    compute_batch_root, empty_batch_root, select_epoch_committee_stake_weighted,
+    BatchManifestEntry, ConsensusError, DagHeader, EpochValidator, StakeCandidate, VeyDag,
+    DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS, MAX_HEADERS_PER_AUTHOR_ROUND,
 };
 use veylith_crypto::onion::OnionKeypair;
 use veylith_crypto::{
@@ -28,10 +28,11 @@ use veylith_crypto::{
 use veylith_ledger::{
     compute_shield_tx_binding, compute_tx_binding, LedgerError, LedgerSnapshot, LedgerState,
     RestitutionVault, ShieldedOutput, ShieldedSpend, ValidatorEpochParticipation, VerifiedCryptoTx,
-    VeyTx, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
+    VeyTx, MAX_BASE_FEE_MOTES, MIN_VALIDATOR_SELF_BOND_MOTES, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
 };
 use veylith_net::{
-    current_unix_secs, save_peer_book_filtered, BridgeDirectory, BridgeTicket, P2pNode,
+    current_unix_secs, save_peer_book_filtered, BridgeDirectory, BridgeTicket,
+    P2pCheckpointAttestation, P2pNode,
 };
 use veylith_prover::{
     prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS, MAX_BATCH_ROWS,
@@ -47,8 +48,9 @@ use crate::{
     DISCLOSURE_RATE_MAX_REQS, DISCLOSURE_RATE_WINDOW_SECS, MAX_APPLIED_TX_DIGESTS,
     MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_BRIDGES_PER_IP, MAX_FAUCET_ENTRIES,
     MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS, MAX_RATE_LIMIT_IPS,
-    MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
-    ONION_RATE_WINDOW_SECS, VALIDATOR_STAKE_VYLT,
+    MAX_REMOTE_CHECKPOINT_DIGESTS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP,
+    ONION_RATE_MAX_REQS, ONION_RATE_WINDOW_SECS, TX_VERIFY_MAX_UNITS, TX_VERIFY_WINDOW_SECS,
+    VALIDATOR_STAKE_VYLT,
 };
 
 const PERSISTED_CONSENSUS_VERSION: u32 = 1;
@@ -475,10 +477,15 @@ impl IpRateLimiter {
     }
 
     fn check_and_record(&mut self, key: &str) -> Result<(), u64> {
+        self.check_and_record_cost(key, 1)
+    }
+
+    fn check_and_record_cost(&mut self, key: &str, cost: usize) -> Result<(), u64> {
+        let cost = cost.max(1);
         self.entries
             .retain(|_, (started, _)| started.elapsed() < self.window);
         if let Some((started, count)) = self.entries.get_mut(key) {
-            if *count >= self.max_reqs {
+            if count.saturating_add(cost) > self.max_reqs {
                 let wait = self
                     .window
                     .saturating_sub(started.elapsed())
@@ -486,8 +493,11 @@ impl IpRateLimiter {
                     .max(1);
                 return Err(wait);
             }
-            *count += 1;
+            *count = count.saturating_add(cost);
             return Ok(());
+        }
+        if cost > self.max_reqs {
+            return Err(self.window.as_secs().max(1));
         }
         if self.entries.len() >= MAX_RATE_LIMIT_IPS {
             if let Some(oldest_key) = self
@@ -499,8 +509,32 @@ impl IpRateLimiter {
                 self.entries.remove(&oldest_key);
             }
         }
-        self.entries.insert(key.to_owned(), (Instant::now(), 1));
+        self.entries.insert(key.to_owned(), (Instant::now(), cost));
         Ok(())
+    }
+
+    fn record_penalty(&mut self, key: &str, penalty: usize) {
+        if penalty == 0 {
+            return;
+        }
+        self.entries
+            .retain(|_, (started, _)| started.elapsed() < self.window);
+        if let Some((_, count)) = self.entries.get_mut(key) {
+            *count = count.saturating_add(penalty);
+            return;
+        }
+        if self.entries.len() >= MAX_RATE_LIMIT_IPS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (started, _))| *started)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries
+            .insert(key.to_owned(), (Instant::now(), penalty));
     }
 }
 
@@ -689,7 +723,11 @@ pub struct NodeEngine {
     bridge_dir: BridgeDirectory,
     checkpoint_limiter: IpRateLimiter,
     checkpoint_cache: Option<(CheckpointCacheKey, CheckpointSyncBundle)>,
+    remote_checkpoint_attestations: HashMap<[u8; 32], HashMap<[u8; 32], CheckpointAttestation>>,
+    remote_checkpoint_order: VecDeque<[u8; 32]>,
+    last_signed_checkpoint: Option<([u8; 32], Vec<P2pCheckpointAttestation>)>,
     disclosure_limiter: IpRateLimiter,
+    tx_verify_limiter: IpRateLimiter,
     round_log: Vec<RoundRecord>,
     pub(crate) store: Option<Arc<dyn LedgerStore>>,
     p2p: Option<Arc<P2pNode>>,
@@ -969,9 +1007,16 @@ impl NodeEngine {
                 CHECKPOINT_RATE_MAX_REQS,
             ),
             checkpoint_cache: None,
+            remote_checkpoint_attestations: HashMap::new(),
+            remote_checkpoint_order: VecDeque::new(),
+            last_signed_checkpoint: None,
             disclosure_limiter: IpRateLimiter::new(
                 Duration::from_secs(DISCLOSURE_RATE_WINDOW_SECS),
                 DISCLOSURE_RATE_MAX_REQS,
+            ),
+            tx_verify_limiter: IpRateLimiter::new(
+                Duration::from_secs(TX_VERIFY_WINDOW_SECS),
+                TX_VERIFY_MAX_UNITS,
             ),
             round_log: Vec::new(),
             store,
@@ -1088,6 +1133,40 @@ impl NodeEngine {
         Ok(())
     }
 
+    pub(crate) fn compute_executed_headers_root(headers: &HashSet<[u8; 32]>) -> [u8; 32] {
+        let mut sorted: Vec<[u8; 32]> = headers.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut buf = Vec::with_capacity(8 + sorted.len() * 32);
+        buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+        for d in &sorted {
+            buf.extend_from_slice(d);
+        }
+        hash32(b"veylith.node.executed_headers.v1", &[&buf])
+    }
+
+    /// Computes the deterministic finalized-state digest signed by `2f+1` committee validators.
+    /// Excludes live uncommitted `next_round` and gossip-frontier `dag_headers` so asynchronous
+    /// multi-operator validators produce identical digests at every committed wave boundary.
+    pub(crate) fn compute_checkpoint_state_digest(
+        version: u32,
+        summary: &CheckpointStateSummary,
+        snapshot: &LedgerSnapshot,
+    ) -> Result<[u8; 32], String> {
+        let mut canonical_summary = summary.clone();
+        canonical_summary.next_round = 0;
+        // `last_wave_cert` embeds Plonky3 parallel FRI grinding witnesses (`proof_digest`),
+        // which are locally valid proofs rather than deterministic consensus bytes.
+        canonical_summary.last_wave_cert = None;
+        let summary_bytes = serde_json::to_vec(&canonical_summary)
+            .map_err(|e| format!("failed serializing canonical checkpoint summary: {e}"))?;
+        let snapshot_bytes = serde_json::to_vec(snapshot)
+            .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?;
+        Ok(hash32(
+            b"veylith.node.checkpoint_state.v1",
+            &[&version.to_le_bytes(), &summary_bytes, &snapshot_bytes],
+        ))
+    }
+
     pub(crate) fn compute_checkpoint_bundle_digest(
         version: u32,
         summary: &CheckpointStateSummary,
@@ -1111,8 +1190,19 @@ impl NodeEngine {
         ))
     }
 
-    /// Exports an authenticated bounded `CheckpointSyncBundle` (`GET /api/checkpoint`).
-    pub fn export_checkpoint_bundle(&self) -> Result<CheckpointSyncBundle, String> {
+    #[allow(clippy::type_complexity)]
+    fn checkpoint_bundle_parts(
+        &self,
+    ) -> Result<
+        (
+            CheckpointStateSummary,
+            LedgerSnapshot,
+            Vec<DagHeader>,
+            [u8; 32],
+            [u8; 32],
+        ),
+        String,
+    > {
         let snapshot = self.ledger.to_snapshot();
         let summary = CheckpointStateSummary {
             epoch: self.epoch,
@@ -1125,6 +1215,7 @@ impl NodeEngine {
             shielded_pool_motes: snapshot.shielded_pool_motes,
             transparent_pool_motes: snapshot.transparent_pool_motes,
             burned_fees_motes: snapshot.burned_fees_motes,
+            executed_headers_root: Self::compute_executed_headers_root(&self.executed_headers),
             last_wave_cert: self.last_wave_cert.clone(),
         };
         let mut dag_headers: Vec<DagHeader> = self.dag.all_headers().cloned().collect();
@@ -1138,26 +1229,97 @@ impl NodeEngine {
                 dag_headers.len()
             ));
         }
+        let state_digest =
+            Self::compute_checkpoint_state_digest(CHECKPOINT_BUNDLE_VERSION, &summary, &snapshot)?;
         let bundle_digest = Self::compute_checkpoint_bundle_digest(
             CHECKPOINT_BUNDLE_VERSION,
             &summary,
             &snapshot,
             &dag_headers,
         )?;
-        let committee_burns: HashSet<[u8; 32]> = self.dag.committee.keys().copied().collect();
-        let mut attestations = Vec::new();
-        for idx in self.local_signer_indices() {
-            if let Some(v) = self.validators.get(idx) {
-                if committee_burns.contains(&v.burn_commitment) {
-                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &bundle_digest);
-                    attestations.push(CheckpointAttestation {
-                        validator_burn_commitment: v.burn_commitment,
-                        sig_r,
-                        sig_s,
-                    });
+        Ok((summary, snapshot, dag_headers, state_digest, bundle_digest))
+    }
+
+    fn validator_bond_for_burn(
+        &self,
+        burn_commitment: &[u8; 32],
+    ) -> Option<&veylith_ledger::ValidatorBondRecord> {
+        self.ledger
+            .validator_bonds
+            .values()
+            .find(|b| b.burn_commitment == *burn_commitment)
+    }
+
+    fn is_active_committee_signer(&self, burn_commitment: &[u8; 32]) -> bool {
+        if !self.dag.committee.contains_key(burn_commitment) {
+            return false;
+        }
+        if self
+            .ledger
+            .stakes
+            .iter()
+            .any(|s| s.burn_commitment == *burn_commitment && s.slashed)
+        {
+            return false;
+        }
+        if let Some(bond) = self.validator_bond_for_burn(burn_commitment) {
+            if bond.slashed {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Exports an authenticated bounded `CheckpointSyncBundle` (`GET /api/checkpoint`),
+    /// merging local validator attestations with verified P2P-gossiped peer attestations.
+    pub fn export_checkpoint_bundle(&self) -> Result<CheckpointSyncBundle, String> {
+        let (summary, snapshot, dag_headers, state_digest, bundle_digest) =
+            self.checkpoint_bundle_parts()?;
+        let mut merged: HashMap<[u8; 32], CheckpointAttestation> = HashMap::new();
+        if let Some(remote) = self.remote_checkpoint_attestations.get(&state_digest) {
+            for (burn, att) in remote {
+                if self.is_active_committee_signer(burn) {
+                    merged.insert(*burn, att.clone());
                 }
             }
         }
+        let cached_local = self
+            .last_signed_checkpoint
+            .as_ref()
+            .filter(|(d, _)| *d == state_digest)
+            .map(|(_, atts)| atts.as_slice());
+        for idx in self.local_signer_indices() {
+            if let Some(v) = self.validators.get(idx) {
+                if !self.is_active_committee_signer(&v.burn_commitment) {
+                    continue;
+                }
+                if let Some(existing) = cached_local.and_then(|list| {
+                    list.iter()
+                        .find(|a| a.validator_burn_commitment == v.burn_commitment)
+                }) {
+                    merged.insert(
+                        v.burn_commitment,
+                        CheckpointAttestation {
+                            validator_burn_commitment: existing.validator_burn_commitment,
+                            sig_r: existing.sig_r,
+                            sig_s: existing.sig_s,
+                        },
+                    );
+                } else {
+                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &state_digest);
+                    merged.insert(
+                        v.burn_commitment,
+                        CheckpointAttestation {
+                            validator_burn_commitment: v.burn_commitment,
+                            sig_r,
+                            sig_s,
+                        },
+                    );
+                }
+            }
+        }
+        let mut attestations: Vec<CheckpointAttestation> = merged.into_values().collect();
+        attestations.sort_by_key(|a| a.validator_burn_commitment);
         let bundle = CheckpointSyncBundle {
             version: CHECKPOINT_BUNDLE_VERSION,
             summary,
@@ -1177,6 +1339,92 @@ impl NodeEngine {
         Ok(bundle)
     }
 
+    /// Produces (or returns cached) local validator Schnorr attestations for the current
+    /// deterministic checkpoint state digest, along with whether the digest changed since last call.
+    pub fn collect_local_checkpoint_attestations(
+        &mut self,
+    ) -> Result<(Vec<P2pCheckpointAttestation>, bool), String> {
+        let (summary, _, _, state_digest, _) = self.checkpoint_bundle_parts()?;
+        if let Some((prev_digest, prev_atts)) = &self.last_signed_checkpoint {
+            if *prev_digest == state_digest {
+                return Ok((prev_atts.clone(), false));
+            }
+        }
+        let mut atts = Vec::new();
+        for idx in self.local_signer_indices() {
+            if let Some(v) = self.validators.get(idx) {
+                if self.is_active_committee_signer(&v.burn_commitment) {
+                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &state_digest);
+                    atts.push(P2pCheckpointAttestation {
+                        epoch: summary.epoch,
+                        next_round: summary.next_round,
+                        bundle_digest: state_digest,
+                        validator_burn_commitment: v.burn_commitment,
+                        sig_r,
+                        sig_s,
+                    });
+                }
+            }
+        }
+        self.last_signed_checkpoint = Some((state_digest, atts.clone()));
+        Ok((atts, true))
+    }
+
+    /// Verifies and stores incoming P2P checkpoint attestations from active committee peers.
+    pub fn ingest_remote_checkpoint_attestations(
+        &mut self,
+        incoming: Vec<P2pCheckpointAttestation>,
+    ) -> usize {
+        let mut accepted = 0usize;
+        for att in incoming {
+            if att.epoch != self.epoch || att.next_round > self.epoch_rounds {
+                continue;
+            }
+            if !self.is_active_committee_signer(&att.validator_burn_commitment) {
+                continue;
+            }
+            if !verify_checkpoint_sig(
+                &att.validator_burn_commitment,
+                &att.bundle_digest,
+                &att.sig_r,
+                &att.sig_s,
+            ) {
+                continue;
+            }
+            if !self
+                .remote_checkpoint_attestations
+                .contains_key(&att.bundle_digest)
+            {
+                while self.remote_checkpoint_attestations.len() >= MAX_REMOTE_CHECKPOINT_DIGESTS {
+                    let Some(evicted) = self.remote_checkpoint_order.pop_front() else {
+                        self.remote_checkpoint_attestations.clear();
+                        break;
+                    };
+                    self.remote_checkpoint_attestations.remove(&evicted);
+                }
+                self.remote_checkpoint_order.push_back(att.bundle_digest);
+            }
+            let entry = self
+                .remote_checkpoint_attestations
+                .entry(att.bundle_digest)
+                .or_default();
+            if let std::collections::hash_map::Entry::Vacant(v) =
+                entry.entry(att.validator_burn_commitment)
+            {
+                v.insert(CheckpointAttestation {
+                    validator_burn_commitment: att.validator_burn_commitment,
+                    sig_r: att.sig_r,
+                    sig_s: att.sig_s,
+                });
+                accepted += 1;
+            }
+        }
+        if accepted > 0 {
+            self.checkpoint_cache = None;
+        }
+        accepted
+    }
+
     /// Exports a rate-limited, cached `CheckpointSyncBundle` for `GET /api/checkpoint`.
     pub fn export_checkpoint_bundle_for_rpc(
         &mut self,
@@ -1190,12 +1438,19 @@ impl NodeEngine {
                     format!("checkpoint rate limit exceeded; retry in {wait}s"),
                 )
             })?;
+        let remote_att_total: usize = self
+            .remote_checkpoint_attestations
+            .values()
+            .map(HashMap::len)
+            .sum();
         let cache_key: CheckpointCacheKey = (
             self.epoch,
             self.next_round,
             self.ledger.accumulator.root(),
             self.dag.all_headers().count(),
-            self.local_signer_indices().len(),
+            self.local_signer_indices()
+                .len()
+                .saturating_add(remote_att_total),
         );
         if let Some((cached_key, cached_bundle)) = &self.checkpoint_cache {
             if *cached_key == cache_key {
@@ -1235,6 +1490,11 @@ impl NodeEngine {
         if expected_digest != bundle.bundle_digest {
             return Err(String::from("checkpoint bundle BLAKE3 digest mismatch"));
         }
+        let expected_state_digest = Self::compute_checkpoint_state_digest(
+            bundle.version,
+            &bundle.summary,
+            &bundle.snapshot,
+        )?;
         if bundle.summary.epoch_rounds != self.epoch_rounds {
             return Err(format!(
                 "checkpoint epoch_rounds {} mismatches local {}",
@@ -1346,7 +1606,7 @@ impl NodeEngine {
             }
             if !verify_checkpoint_sig(
                 &att.validator_burn_commitment,
-                &bundle.bundle_digest,
+                &expected_state_digest,
                 &att.sig_r,
                 &att.sig_s,
             ) {
@@ -1373,6 +1633,14 @@ impl NodeEngine {
         }
         let mut dag_headers = bundle.dag_headers;
         dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
+        if let Some(max_hdr_round) = dag_headers.iter().map(|h| h.round).max() {
+            if bundle.summary.next_round <= max_hdr_round {
+                return Err(format!(
+                    "checkpoint next_round {} does not exceed max imported header round {max_hdr_round}",
+                    bundle.summary.next_round
+                ));
+            }
+        }
         for hdr in dag_headers {
             if hdr.epoch != bundle.summary.epoch || hdr.round >= self.epoch_rounds {
                 return Err(String::from(
@@ -1391,6 +1659,13 @@ impl NodeEngine {
             for hdr_digest in dag.ordered_causal_history(anc.digest) {
                 imported_executed_headers.insert(hdr_digest);
             }
+        }
+        if Self::compute_executed_headers_root(&imported_executed_headers)
+            != bundle.summary.executed_headers_root
+        {
+            return Err(String::from(
+                "checkpoint DAG headers committed history mismatches attested executed_headers_root",
+            ));
         }
         let imported_anchor_count = imported_executed_rounds.len();
 
@@ -1412,6 +1687,9 @@ impl NodeEngine {
         self.mempool_set.clear();
         self.last_wave_cert = None;
         self.checkpoint_cache = None;
+        self.remote_checkpoint_attestations.clear();
+        self.remote_checkpoint_order.clear();
+        self.last_signed_checkpoint = None;
         self.needs_state_sync = false;
         self.p2p_sync_gaps = 0;
         if let Some(ref p2p) = self.p2p {
@@ -1514,6 +1792,217 @@ impl NodeEngine {
             })
     }
 
+    /// Enforces per-IP transaction cryptographic verification CPU budget before Bulletproof/Triptych verification.
+    pub fn check_tx_verify_budget(
+        &mut self,
+        requester_key: &str,
+        cost: usize,
+    ) -> Result<(), (&'static str, String)> {
+        self.tx_verify_limiter
+            .check_and_record_cost(requester_key, cost)
+            .map_err(|wait| {
+                (
+                    "429 Too Many Requests",
+                    format!("tx verification budget exceeded; retry in {wait}s"),
+                )
+            })
+    }
+
+    /// Charges additional verification budget units against `requester_key` after invalid cryptographic proofs.
+    pub fn penalize_tx_verify_budget(&mut self, requester_key: &str, penalty: usize) {
+        self.tx_verify_limiter
+            .record_penalty(requester_key, penalty);
+    }
+
+    /// Cheap O(1) stateful pre-filter executed under a shared read lock BEFORE expensive
+    /// Bulletproof/Triptych verification to drop stale-root, spent-nullifier, low-fee, and duplicate spam.
+    pub fn precheck_tx_cheap(&self, tx: &VeyTx) -> Result<(), (&'static str, String)> {
+        tx.validate_suite()
+            .map_err(|e| ("400 Bad Request", format!("unsupported tx suite: {e}")))?;
+        if self.mode == NodeMode::Testnet && matches!(tx, VeyTx::Mixed { .. }) {
+            return Err((
+                "403 Forbidden",
+                String::from("VeyTx::Mixed is disabled on /api/tx in testnet mode"),
+            ));
+        }
+        if let Ok(digest) = Self::tx_digest(tx) {
+            if self.applied_tx_digests.contains(&digest)
+                || self.discarded_tx_digests.contains(&digest)
+                || self.pending_verified_txs.contains_key(&digest)
+            {
+                return Err((
+                    "400 Bad Request",
+                    String::from("duplicate transaction already processed or pending"),
+                ));
+            }
+        }
+        let check_fee = |fee_motes: u64| -> Result<(), (&'static str, String)> {
+            if fee_motes < self.ledger.fee_market.base_fee_motes {
+                return Err((
+                    "400 Bad Request",
+                    format!(
+                        "transaction fee {fee_motes} motes is below active base fee {} motes",
+                        self.ledger.fee_market.base_fee_motes
+                    ),
+                ));
+            }
+            if fee_motes > MAX_BASE_FEE_MOTES {
+                return Err((
+                    "400 Bad Request",
+                    format!("transaction fee {fee_motes} exceeds maximum {MAX_BASE_FEE_MOTES}"),
+                ));
+            }
+            Ok(())
+        };
+        let check_anchor = |anchor_root: &[u8; 32]| -> Result<(), (&'static str, String)> {
+            if !self.ledger.valid_roots.contains(anchor_root) {
+                return Err((
+                    "400 Bad Request",
+                    String::from("unknown or expired anchor_root"),
+                ));
+            }
+            Ok(())
+        };
+        let check_nullifiers = |nfs: &[&[u8; 32]]| -> Result<(), (&'static str, String)> {
+            let mut local = HashSet::with_capacity(nfs.len());
+            for &&nf in nfs {
+                if !local.insert(nf) || self.ledger.spent_nullifiers.contains(&nf) {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("duplicate or already-spent nullifier"),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        match tx {
+            VeyTx::Shielded {
+                anchor_root,
+                inputs,
+                fee_motes,
+                ..
+            } => {
+                if self.ledger.pool_freeze.frozen {
+                    return Err(("400 Bad Request", String::from("shielded pool is frozen")));
+                }
+                if inputs.is_empty() {
+                    return Err(("400 Bad Request", String::from("empty shielded inputs")));
+                }
+                check_fee(*fee_motes)?;
+                check_anchor(anchor_root)?;
+                let nfs: Vec<&[u8; 32]> = inputs.iter().map(|i| &i.nullifier).collect();
+                check_nullifiers(&nfs)?;
+            }
+            VeyTx::Mixed {
+                anchor_root,
+                shielded_inputs,
+                fee_motes,
+                ..
+            } => {
+                if self.ledger.pool_freeze.frozen {
+                    return Err(("400 Bad Request", String::from("shielded pool is frozen")));
+                }
+                check_fee(*fee_motes)?;
+                check_anchor(anchor_root)?;
+                let nfs: Vec<&[u8; 32]> = shielded_inputs.iter().map(|i| &i.nullifier).collect();
+                check_nullifiers(&nfs)?;
+            }
+            VeyTx::RingShielded {
+                anchor_root,
+                inputs,
+                fee_motes,
+                ..
+            } => {
+                if self.ledger.pool_freeze.frozen {
+                    return Err(("400 Bad Request", String::from("shielded pool is frozen")));
+                }
+                if inputs.is_empty() {
+                    return Err(("400 Bad Request", String::from("empty ring inputs")));
+                }
+                check_fee(*fee_motes)?;
+                check_anchor(anchor_root)?;
+                let nfs: Vec<&[u8; 32]> = inputs.iter().map(|i| &i.nullifier).collect();
+                check_nullifiers(&nfs)?;
+            }
+            VeyTx::Unshield {
+                anchor_root,
+                inputs,
+                fee_motes,
+                ..
+            } => {
+                if self.ledger.pool_freeze.frozen {
+                    return Err(("400 Bad Request", String::from("shielded pool is frozen")));
+                }
+                if inputs.is_empty() {
+                    return Err(("400 Bad Request", String::from("empty unshield inputs")));
+                }
+                check_fee(*fee_motes)?;
+                check_anchor(anchor_root)?;
+                let nfs: Vec<&[u8; 32]> = inputs.iter().map(|i| &i.nullifier).collect();
+                check_nullifiers(&nfs)?;
+            }
+            VeyTx::Shield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                fee_motes,
+                ..
+            } => {
+                if self.ledger.pool_freeze.frozen {
+                    return Err(("400 Bad Request", String::from("shielded pool is frozen")));
+                }
+                check_fee(*fee_motes)?;
+                check_anchor(anchor_root)?;
+                let Some(acct) = self.ledger.transparent_accounts.get(from_pubkey) else {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("unknown transparent sender account"),
+                    ));
+                };
+                if *nonce < acct.nonce {
+                    return Err((
+                        "400 Bad Request",
+                        format!("stale transparent nonce {nonce} < {}", acct.nonce),
+                    ));
+                }
+                if acct.balance_motes < *fee_motes {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("insufficient transparent balance for fee"),
+                    ));
+                }
+            }
+            VeyTx::Transparent {
+                from_pubkey,
+                nonce,
+                fee_motes,
+                ..
+            } => {
+                check_fee(*fee_motes)?;
+                let Some(acct) = self.ledger.transparent_accounts.get(from_pubkey) else {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("unknown transparent sender account"),
+                    ));
+                };
+                if *nonce < acct.nonce {
+                    return Err((
+                        "400 Bad Request",
+                        format!("stale transparent nonce {nonce} < {}", acct.nonce),
+                    ));
+                }
+                if acct.balance_motes < *fee_motes {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("insufficient transparent balance for fee"),
+                    ));
+                }
+            }
+            VeyTx::Slash { .. } => {}
+        }
+        Ok(())
+    }
+
     /// Returns currently valid non-expired `BridgeTicket`s registered with this node.
     pub fn list_bridges(&self) -> BridgesResponse {
         BridgesResponse {
@@ -1595,7 +2084,18 @@ impl NodeEngine {
                     .stakes
                     .iter()
                     .any(|s| s.burn_commitment == v.burn_commitment && s.slashed);
-                (!is_slashed).then_some(idx)
+                if is_slashed {
+                    return None;
+                }
+                if let Some(bond) = self.validator_bond_for_burn(&v.burn_commitment) {
+                    if bond.slashed
+                        || bond.unbonding_unlock_epoch.is_some()
+                        || bond.total_self_bond_motes().unwrap_or(0) < MIN_VALIDATOR_SELF_BOND_MOTES
+                    {
+                        return None;
+                    }
+                }
+                Some(idx)
             })
             .collect()
     }
@@ -1645,9 +2145,10 @@ impl NodeEngine {
             .into_iter()
             .map(|i| self.validators[i].burn_commitment)
             .collect();
+        let tail_start = self.next_round.saturating_sub(2);
         for r in start..self.next_round {
             let round_count = self.dag.headers.keys().filter(|(hr, _)| *hr == r).count();
-            if round_count < committee_len {
+            if round_count < committee_len || r >= tail_start {
                 for ((hr, author), hdr) in &self.dag.headers {
                     if *hr == r && local_burn.contains(author) {
                         out.push(hdr.clone());
@@ -2368,22 +2869,64 @@ impl NodeEngine {
         self.executed_anchor_rounds.clear();
         self.executed_anchor_count = 0;
         self.signed_rounds.clear();
+        self.checkpoint_cache = None;
+        self.remote_checkpoint_attestations.clear();
+        self.remote_checkpoint_order.clear();
+        self.last_signed_checkpoint = None;
         let mut committee = Vec::new();
         let mut next_schedules = Vec::with_capacity(self.validators.len());
-        let active: HashSet<usize> = self.active_validator_indices().into_iter().collect();
+        let active: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
+            self.active_validator_indices().into_iter().collect()
+        } else {
+            let known_burns: HashSet<[u8; 32]> =
+                self.validators.iter().map(|v| v.burn_commitment).collect();
+            let candidates: Vec<StakeCandidate> = self
+                .ledger
+                .validator_bonds
+                .values()
+                .filter(|b| known_burns.contains(&b.burn_commitment))
+                .map(StakeCandidate::from)
+                .collect();
+            let epoch_beacon = hash32(
+                b"veylith.node.epoch_beacon.v1",
+                &[&self.epoch.to_le_bytes(), &self.ledger.accumulator.root()],
+            );
+            let elected_burns: HashSet<[u8; 32]> = select_epoch_committee_stake_weighted(
+                &candidates,
+                epoch_beacon,
+                self.validators.len(),
+            )
+            .into_iter()
+            .filter_map(|vid| {
+                self.ledger
+                    .validator_bonds
+                    .get(&vid)
+                    .map(|b| b.burn_commitment)
+            })
+            .collect();
+            self.active_validator_indices()
+                .into_iter()
+                .filter(|idx| elected_burns.contains(&self.validators[*idx].burn_commitment))
+                .collect()
+        };
 
         for (idx, v) in self.validators.iter().enumerate() {
             if active.contains(&idx) {
                 let sched = v
                     .prepare_epoch(self.epoch, self.epoch_rounds)
                     .ok_or_else(|| String::from("failed to prepare rollover epoch"))?;
+                let stake_motes = self
+                    .validator_bond_for_burn(&v.burn_commitment)
+                    .and_then(|b| b.total_self_bond_motes().ok())
+                    .filter(|&m| m >= MIN_VALIDATOR_SELF_BOND_MOTES)
+                    .unwrap_or(VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT);
                 self.ledger
                     .register_stake(
                         self.epoch,
                         self.epoch_rounds,
                         v.burn_commitment,
                         sched.epoch_slope_root,
-                        VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT,
+                        stake_motes,
                     )
                     .map_err(|e| format!("rollover stake registration failed: {e}"))?;
                 committee.push(EpochValidator {
@@ -4199,6 +4742,7 @@ pub fn spawn_p2p_sync_loop(
         let mut tx_cursor = 0usize;
         let mut manifest_cursor = 0usize;
         let mut hdr_cursor = 0usize;
+        let mut ckpt_cursor = 0usize;
         let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
         let mut last_peer_check = Instant::now() - Duration::from_secs(5);
         let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
@@ -4215,9 +4759,12 @@ pub fn spawn_p2p_sync_loop(
                     p2p.received_manifests_since_with_cursor(manifest_cursor);
                 let (raw_hdrs, next_hdr_cursor, hdr_dropped) =
                     p2p.received_headers_since_with_cursor(hdr_cursor);
+                let (raw_atts, next_ckpt_cursor, _ckpt_dropped) =
+                    p2p.received_checkpoint_attestations_since_with_cursor(ckpt_cursor);
                 tx_cursor = next_tx_cursor;
                 manifest_cursor = next_manifest_cursor;
                 hdr_cursor = next_hdr_cursor;
+                ckpt_cursor = next_ckpt_cursor;
                 let gap_detected = tx_dropped || manifest_dropped || hdr_dropped;
                 if gap_detected {
                     eprintln!(
@@ -4246,13 +4793,16 @@ pub fn spawn_p2p_sync_loop(
                 let mut rebroadcast_hdrs = Vec::new();
                 let mut rebroadcast_manifests = Vec::new();
                 let mut rebroadcast_txs = Vec::new();
+                let mut rebroadcast_atts = Vec::new();
                 let mut outgoing_txs = Vec::new();
                 let mut outgoing_manifests = Vec::new();
                 let mut outgoing_hdrs = Vec::new();
+                let mut outgoing_atts = Vec::new();
 
                 if !verified_txs.is_empty()
                     || !raw_manifests.is_empty()
                     || !raw_hdrs.is_empty()
+                    || !raw_atts.is_empty()
                     || should_rebroadcast
                 {
                     if let Ok(mut guard) = engine.write() {
@@ -4274,6 +4824,18 @@ pub fn spawn_p2p_sync_loop(
                             outgoing_hdrs.extend(hdrs);
                             outgoing_txs.extend(slash_txs);
                         }
+                        if !raw_atts.is_empty() {
+                            guard.ingest_remote_checkpoint_attestations(raw_atts);
+                        }
+                        if let Ok((local_atts, changed)) =
+                            guard.collect_local_checkpoint_attestations()
+                        {
+                            if changed {
+                                outgoing_atts = local_atts;
+                            } else if should_rebroadcast {
+                                rebroadcast_atts = local_atts;
+                            }
+                        }
                         if should_rebroadcast {
                             rebroadcast_hdrs = guard.uncertified_local_headers();
                             let (uncommitted_manifests, uncommitted_txs) =
@@ -4294,6 +4856,9 @@ pub fn spawn_p2p_sync_loop(
                 if !rebroadcast_txs.is_empty() {
                     p2p.rebroadcast_txs(&rebroadcast_txs);
                 }
+                if !rebroadcast_atts.is_empty() {
+                    p2p.rebroadcast_checkpoint_attestations(&rebroadcast_atts);
+                }
                 if !outgoing_txs.is_empty() {
                     // Broadcast slash proofs directly as well as registering them locally so
                     // Dandelion stem embargo cannot delay equivocation punishment.
@@ -4307,6 +4872,9 @@ pub fn spawn_p2p_sync_loop(
                 }
                 for hdr in outgoing_hdrs {
                     let _ = p2p.broadcast_header(hdr);
+                }
+                for att in outgoing_atts {
+                    let _ = p2p.broadcast_checkpoint_attestation(att);
                 }
                 if let Some(ref book_path) = book_path_opt {
                     if last_peer_check.elapsed() >= Duration::from_millis(500) {

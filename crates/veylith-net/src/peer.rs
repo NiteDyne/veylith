@@ -7,13 +7,13 @@ use curve25519_dalek::{
 };
 use veylith_consensus::{DagHeader, DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_HEADER_PARENTS};
 use veylith_crypto::{
-    hash32, hash_to_scalar, is_valid_non_identity_point, slope_commitment_leaf, MerkleAccumulator,
-    RoundTrapdoorSig,
+    hash32, hash_to_scalar, is_valid_non_identity_point, slope_commitment_leaf,
+    verify_checkpoint_sig, MerkleAccumulator, RoundTrapdoorSig,
 };
 use veylith_ledger::{VerifiedCryptoTx, VeyTx};
 
 use crate::discovery::canonical_ip;
-use crate::{NetError, DEFAULT_DEDUP_CAPACITY};
+use crate::{NetError, P2pCheckpointAttestation, DEFAULT_DEDUP_CAPACITY};
 
 /// Maximum peer reputation entries stored in `PeerTable`.
 const MAX_PEER_RECORDS: usize = 4_096;
@@ -238,6 +238,41 @@ impl PreVerifyGate {
             NetError::InvalidHeader,
         )?;
         Ok(header_digest)
+    }
+
+    /// Computes canonical deduplication key for a `P2pCheckpointAttestation`.
+    pub fn checkpoint_attestation_key(att: &P2pCheckpointAttestation) -> [u8; 32] {
+        hash32(
+            b"veylith.net.ckpt_attest.v1",
+            &[
+                &att.epoch.to_le_bytes(),
+                &att.next_round.to_le_bytes(),
+                &att.bundle_digest,
+                &att.validator_burn_commitment,
+            ],
+        )
+    }
+
+    /// Performs stateless Schnorr verification on an incoming `P2pCheckpointAttestation`.
+    pub fn preverify_checkpoint_attestation(
+        att: &P2pCheckpointAttestation,
+    ) -> Result<[u8; 32], NetError> {
+        if !is_valid_non_identity_point(&att.validator_burn_commitment) {
+            return Err(NetError::InvalidHeader(String::from(
+                "checkpoint attestation has invalid validator key",
+            )));
+        }
+        if !verify_checkpoint_sig(
+            &att.validator_burn_commitment,
+            &att.bundle_digest,
+            &att.sig_r,
+            &att.sig_s,
+        ) {
+            return Err(NetError::InvalidHeader(String::from(
+                "checkpoint attestation Schnorr signature verification failed",
+            )));
+        }
+        Ok(Self::checkpoint_attestation_key(att))
     }
 }
 

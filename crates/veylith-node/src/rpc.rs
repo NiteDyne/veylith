@@ -20,9 +20,9 @@ use crate::{MAX_BATCH_TXS, MAX_HTTP_BODY_BYTES};
 
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
-struct RpcReply {
+pub(crate) struct RpcReply {
     status_code: u16,
-    status_line: &'static str,
+    pub(crate) status_line: &'static str,
     content_type: &'static str,
     body: Vec<u8>,
 }
@@ -290,7 +290,10 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
     }
 }
 
-fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
+pub(crate) fn dispatch_post_rpc(
+    req: &http::HttpRequest,
+    engine: &Arc<RwLock<NodeEngine>>,
+) -> RpcReply {
     match req.path.as_str() {
         "/api/tx" => handle_post_tx(req, engine),
         "/api/tx/batch" => handle_post_tx_batch(req, engine),
@@ -310,6 +313,7 @@ fn dispatch_post_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
 }
 
 fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
+    let requester_key = requester_ip_key(req);
     let tx = if is_binary_content_type(req) {
         match VeyTx::decode_binary(&req.body) {
             Ok(tx) => tx,
@@ -327,22 +331,28 @@ fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> 
             Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid VeyTx JSON"),
         }
     };
-    if matches!(tx, VeyTx::Mixed { .. }) {
-        let is_testnet = match engine.read() {
-            Ok(guard) => guard.mode() == NodeMode::Testnet,
-            Err(_) => return RpcReply::poisoned_lock(),
+    {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
         };
-        if is_testnet {
-            return RpcReply::json_err(
-                403,
-                "403 Forbidden",
-                "VeyTx::Mixed is disabled on /api/tx in testnet mode",
-            );
+        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+    }
+    {
+        let Ok(guard) = engine.read() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.precheck_tx_cheap(&tx) {
+            return RpcReply::from_engine_err(status, msg);
         }
     }
     let vtx = match VerifiedCryptoTx::verify(tx) {
         Ok(v) => v,
         Err(e) => {
+            if let Ok(mut guard) = engine.write() {
+                guard.penalize_tx_verify_budget(&requester_key, crate::TX_VERIFY_INVALID_PENALTY);
+            }
             return RpcReply::json_err(
                 400,
                 "400 Bad Request",
@@ -377,6 +387,7 @@ fn submit_verified_tx_rpc(
 }
 
 fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
+    let requester_key = requester_ip_key(req);
     let txs = if is_binary_content_type(req) {
         match VeyTx::decode_batch_binary(&req.body, MAX_BATCH_TXS) {
             Ok(v) => v,
@@ -406,27 +417,63 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>
     if txs.is_empty() {
         return RpcReply::json_err(400, "400 Bad Request", "tx batch cannot be empty");
     }
-    let is_testnet = match engine.read() {
-        Ok(guard) => guard.mode() == NodeMode::Testnet,
-        Err(_) => return RpcReply::poisoned_lock(),
-    };
-    if is_testnet && txs.iter().any(|tx| matches!(tx, VeyTx::Mixed { .. })) {
+    {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, txs.len()) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+    }
+    let mut candidates = Vec::with_capacity(txs.len());
+    let mut pre_rejected = 0usize;
+    {
+        let Ok(guard) = engine.read() else {
+            return RpcReply::poisoned_lock();
+        };
+        if guard.mode() == NodeMode::Testnet
+            && txs.iter().any(|tx| matches!(tx, VeyTx::Mixed { .. }))
+        {
+            return RpcReply::json_err(
+                403,
+                "403 Forbidden",
+                "VeyTx::Mixed is disabled on /api/tx/batch in testnet mode",
+            );
+        }
+        for tx in txs {
+            if guard.precheck_tx_cheap(&tx).is_ok() {
+                candidates.push(tx);
+            } else {
+                pre_rejected += 1;
+            }
+        }
+    }
+    if candidates.is_empty() {
         return RpcReply::json_err(
-            403,
-            "403 Forbidden",
-            "VeyTx::Mixed is disabled on /api/tx/batch in testnet mode",
+            400,
+            "400 Bad Request",
+            "all transactions in batch failed stateful pre-filter",
         );
     }
 
-    let verified_results = VerifiedCryptoTx::verify_batch_parallel(txs);
+    let verified_results = VerifiedCryptoTx::verify_batch_parallel(candidates);
     let mut valid = Vec::with_capacity(verified_results.len());
-    let mut pre_rejected = 0usize;
+    let mut crypto_failed = 0usize;
     for res in verified_results {
         match res {
             Ok(v) => valid.push(v),
-            Err(_) => pre_rejected += 1,
+            Err(_) => crypto_failed += 1,
         }
     }
+    if crypto_failed > 0 {
+        if let Ok(mut guard) = engine.write() {
+            guard.penalize_tx_verify_budget(
+                &requester_key,
+                crypto_failed.saturating_mul(crate::TX_VERIFY_INVALID_PENALTY),
+            );
+        }
+    }
+    pre_rejected = pre_rejected.saturating_add(crypto_failed);
     if valid.is_empty() {
         return RpcReply::json_err(
             400,
@@ -569,22 +616,31 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
                     );
                 }
             };
-            if matches!(tx, VeyTx::Mixed { .. }) {
-                let is_testnet = match engine.read() {
-                    Ok(guard) => guard.mode() == NodeMode::Testnet,
-                    Err(_) => return RpcReply::poisoned_lock(),
+            {
+                let Ok(mut guard) = engine.write() else {
+                    return RpcReply::poisoned_lock();
                 };
-                if is_testnet {
-                    return RpcReply::json_err(
-                        403,
-                        "403 Forbidden",
-                        "VeyTx::Mixed is disabled on /api/tx in testnet mode",
-                    );
+                if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
+                    return RpcReply::from_engine_err(status, msg);
+                }
+            }
+            {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                if let Err((status, msg)) = guard.precheck_tx_cheap(&tx) {
+                    return RpcReply::from_engine_err(status, msg);
                 }
             }
             let vtx = match VerifiedCryptoTx::verify(tx) {
                 Ok(v) => v,
                 Err(e) => {
+                    if let Ok(mut guard) = engine.write() {
+                        guard.penalize_tx_verify_budget(
+                            &requester_key,
+                            crate::TX_VERIFY_INVALID_PENALTY,
+                        );
+                    }
                     return RpcReply::json_err(
                         400,
                         "400 Bad Request",

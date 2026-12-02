@@ -10,7 +10,7 @@ use rand_core::{CryptoRngCore, OsRng};
 use serde::{Deserialize, Serialize};
 use veylith_consensus::{compute_batch_root, DagHeader, MAX_BATCH_TX_DIGESTS};
 use veylith_crypto::is_valid_non_identity_point;
-use veylith_crypto::onion::OnionPacket;
+use veylith_crypto::onion::{verify_schnorr, OnionKeypair, OnionPacket};
 use veylith_ledger::codec::{BinReader, BinWriter};
 use veylith_ledger::VeyTx;
 use zeroize::{Zeroize, Zeroizing};
@@ -23,6 +23,21 @@ pub const MAX_P2P_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_P2P_FRAME_DURATION: Duration = Duration::from_secs(3);
 /// Overhead appended to encrypted wire ciphertext (32-byte keyed BLAKE3 MAC tag).
 pub(crate) const WIRE_MAC_LEN: usize = 32;
+/// Domain separator for server static identity Schnorr proof in TCP P2P handshake v2.
+const TCP_HANDSHAKE_SRV_DOMAIN: &[u8] = b"veylith.p2p.tcp.srv.v2";
+/// Domain separator for client static identity Schnorr proof in TCP P2P handshake v2.
+const TCP_HANDSHAKE_CLI_DOMAIN: &[u8] = b"veylith.p2p.tcp.cli.v2";
+
+/// Validator Schnorr attestation gossipped over P2P to assemble `2f+1` quorum checkpoint bundles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pCheckpointAttestation {
+    pub epoch: u64,
+    pub next_round: u64,
+    pub bundle_digest: [u8; 32],
+    pub validator_burn_commitment: [u8; 32],
+    pub sig_r: [u8; 32],
+    pub sig_s: [u8; 32],
+}
 
 /// Canonical encrypted-binary P2P protocol messages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +57,8 @@ pub enum WireMessage {
         batch_root: [u8; 32],
         tx_digests: Vec<[u8; 32]>,
     },
+    /// Validator Schnorr attestation for a deterministic `CheckpointSyncBundle` digest.
+    CheckpointAttest(P2pCheckpointAttestation),
 }
 
 /// Encodes a `WireMessage` into canonical compact binary framing (eliminating ASCII JSON tags).
@@ -129,6 +146,17 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, NetError> {
             for d in tx_digests {
                 w.write_bytes32(d);
             }
+            Ok(w.into_vec())
+        }
+        WireMessage::CheckpointAttest(att) => {
+            let mut w = BinWriter::with_capacity(1 + 8 + 8 + 32 * 4);
+            w.write_u8(6);
+            w.write_u64(att.epoch);
+            w.write_u64(att.next_round);
+            w.write_bytes32(&att.bundle_digest);
+            w.write_bytes32(&att.validator_burn_commitment);
+            w.write_bytes32(&att.sig_r);
+            w.write_bytes32(&att.sig_s);
             Ok(w.into_vec())
         }
     }
@@ -231,6 +259,37 @@ pub fn decode_wire_message(bytes: &[u8]) -> Result<WireMessage, NetError> {
                 tx_digests,
             })
         }
+        6 => {
+            let mut r = BinReader::new(body);
+            let epoch = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let next_round = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let bundle_digest = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let validator_burn_commitment = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let sig_r = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let sig_s = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            Ok(WireMessage::CheckpointAttest(P2pCheckpointAttestation {
+                epoch,
+                next_round,
+                bundle_digest,
+                validator_burn_commitment,
+                sig_r,
+                sig_s,
+            }))
+        }
         _ => Err(NetError::Serialization(format!(
             "unknown binary WireMessage tag {tag}"
         ))),
@@ -286,16 +345,18 @@ fn random_ephemeral_scalar(rng: &mut impl CryptoRngCore) -> Scalar {
     }
 }
 
-fn derive_session_keys(
+fn derive_session_keys_v2(
     is_initiator: bool,
-    client_pub: &[u8; 32],
-    server_pub: &[u8; 32],
-    shared: &[u8; 32],
+    transcript: &[u8; 128],
+    dh_ee: &[u8; 32],
+    dh_es: &[u8; 32],
+    dh_se: &[u8; 32],
 ) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
-    let mut kdf = blake3::Hasher::new_derive_key("veylith.p2p.session.v1");
-    kdf.update(client_pub);
-    kdf.update(server_pub);
-    kdf.update(shared);
+    let mut kdf = blake3::Hasher::new_derive_key("veylith.p2p.session.v2");
+    kdf.update(transcript);
+    kdf.update(dh_ee);
+    kdf.update(dh_es);
+    kdf.update(dh_se);
     let mut block = Zeroizing::new([0u8; 128]);
     kdf.finalize_xof().fill(&mut block[..]);
     let mut c2s_enc = [0u8; 32];
@@ -311,6 +372,27 @@ fn derive_session_keys(
     } else {
         (s2c_enc, s2c_mac, c2s_enc, c2s_mac)
     }
+}
+
+fn build_handshake_transcript(
+    client_ephem: &[u8; 32],
+    client_static: &[u8; 32],
+    server_ephem: &[u8; 32],
+    server_static: &[u8; 32],
+) -> [u8; 128] {
+    let mut t = [0u8; 128];
+    t[0..32].copy_from_slice(client_ephem);
+    t[32..64].copy_from_slice(client_static);
+    t[64..96].copy_from_slice(server_ephem);
+    t[96..128].copy_from_slice(server_static);
+    t
+}
+
+fn decompress_non_identity(bytes: &[u8; 32]) -> Result<RistrettoPoint, NetError> {
+    CompressedRistretto(*bytes)
+        .decompress()
+        .filter(|_| is_valid_non_identity_point(bytes))
+        .ok_or(NetError::InvalidHandshake)
 }
 
 pub(crate) fn apply_frame_cipher(key: &[u8; 32], counter: u64, data: &mut [u8]) {
@@ -340,9 +422,11 @@ pub(crate) fn compute_frame_mac(
     *mac.finalize().as_bytes()
 }
 
-/// Authenticated encrypted TCP P2P transport using ephemeral Ristretto255 ECDH + keyed BLAKE3 Encrypt-then-MAC.
+/// Mutually authenticated encrypted TCP P2P transport using static+ephemeral Ristretto255 ECDH,
+/// Schnorr identity proofs, and keyed BLAKE3 Encrypt-then-MAC.
 pub struct EncryptedPeerStream {
     stream: TcpStream,
+    peer_static_pubkey: [u8; 32],
     send_enc: [u8; 32],
     send_mac: [u8; 32],
     recv_enc: [u8; 32],
@@ -361,38 +445,94 @@ impl Drop for EncryptedPeerStream {
 }
 
 impl EncryptedPeerStream {
-    /// Connects to `target` and completes an ephemeral Ristretto255 ECDH session handshake.
+    /// Returns the authenticated 32-byte static Ristretto255 public key of the remote peer.
+    pub fn peer_static_pubkey(&self) -> [u8; 32] {
+        self.peer_static_pubkey
+    }
+
+    /// Connects to `target` using an ephemeral local identity (convenience helper for standalone tests).
     pub fn connect(target: &SocketAddr) -> Result<Self, NetError> {
+        let local_id = OnionKeypair::generate(&mut OsRng);
+        Self::connect_authenticated(target, &local_id, None)
+    }
+
+    /// Connects to `target` and completes the mutual static+ephemeral Ristretto255 v2 handshake.
+    /// If `expected_peer_pubkey` is `Some`, fails with `NetError::InvalidHandshake` on mismatch.
+    pub fn connect_authenticated(
+        target: &SocketAddr,
+        local_identity: &OnionKeypair,
+        expected_peer_pubkey: Option<[u8; 32]>,
+    ) -> Result<Self, NetError> {
         let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(400))
             .map_err(|e| NetError::Io(e.to_string()))?;
         let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
 
-        let mut sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
-        let client_pub = RistrettoPoint::mul_base(&sk).compress().to_bytes();
+        let mut ephem_sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
+        let client_ephem = RistrettoPoint::mul_base(&ephem_sk).compress().to_bytes();
+        let client_static = local_identity.public();
+        let mut msg1 = [0u8; 64];
+        msg1[0..32].copy_from_slice(&client_ephem);
+        msg1[32..64].copy_from_slice(&client_static);
         stream
-            .write_all(&client_pub)
+            .write_all(&msg1)
             .and_then(|_| stream.flush())
             .map_err(|e| NetError::Io(e.to_string()))?;
 
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
-        let mut server_pub = [0u8; 32];
-        read_exact_with_deadline(&mut stream, &mut server_pub, deadline)?;
-        let Some(peer_pt) = CompressedRistretto(server_pub)
-            .decompress()
-            .filter(|_| is_valid_non_identity_point(&server_pub))
-        else {
-            return Err(NetError::Serialization(String::from(
-                "peer sent invalid or identity ephemeral public key",
-            )));
-        };
+        let mut msg2 = [0u8; 128];
+        read_exact_with_deadline(&mut stream, &mut msg2, deadline)?;
+        let mut server_ephem = [0u8; 32];
+        let mut server_static = [0u8; 32];
+        let mut srv_r = [0u8; 32];
+        let mut srv_s = [0u8; 32];
+        server_ephem.copy_from_slice(&msg2[0..32]);
+        server_static.copy_from_slice(&msg2[32..64]);
+        srv_r.copy_from_slice(&msg2[64..96]);
+        srv_s.copy_from_slice(&msg2[96..128]);
 
-        let shared = Zeroizing::new((*sk * peer_pt).compress().to_bytes());
-        sk.zeroize();
+        let server_ephem_pt = decompress_non_identity(&server_ephem)?;
+        let server_static_pt = decompress_non_identity(&server_static)?;
+        if let Some(expected) = expected_peer_pubkey {
+            if server_static != expected {
+                return Err(NetError::InvalidHandshake);
+            }
+        }
+        let transcript = build_handshake_transcript(
+            &client_ephem,
+            &client_static,
+            &server_ephem,
+            &server_static,
+        );
+        if !verify_schnorr(
+            &server_static,
+            TCP_HANDSHAKE_SRV_DOMAIN,
+            &transcript,
+            &srv_r,
+            &srv_s,
+        ) {
+            return Err(NetError::InvalidHandshake);
+        }
+
+        let (cli_r, cli_s) =
+            local_identity.sign_schnorr(&mut OsRng, TCP_HANDSHAKE_CLI_DOMAIN, &transcript);
+        let mut msg3 = [0u8; 64];
+        msg3[0..32].copy_from_slice(&cli_r);
+        msg3[32..64].copy_from_slice(&cli_s);
+        stream
+            .write_all(&msg3)
+            .and_then(|_| stream.flush())
+            .map_err(|e| NetError::Io(e.to_string()))?;
+
+        let dh_ee = Zeroizing::new((*ephem_sk * server_ephem_pt).compress().to_bytes());
+        let dh_es = Zeroizing::new((*ephem_sk * server_static_pt).compress().to_bytes());
+        let dh_se = Zeroizing::new(local_identity.ecdh_shared(&server_ephem_pt));
+        ephem_sk.zeroize();
         let (send_enc, send_mac, recv_enc, recv_mac) =
-            derive_session_keys(true, &client_pub, &server_pub, &shared);
+            derive_session_keys_v2(true, &transcript, &dh_ee, &dh_es, &dh_se);
 
         Ok(Self {
             stream,
+            peer_static_pubkey: server_static,
             send_enc,
             send_mac,
             recv_enc,
@@ -402,35 +542,76 @@ impl EncryptedPeerStream {
         })
     }
 
-    /// Accepts an inbound `TcpStream` and completes the responder side of the Ristretto255 ECDH handshake.
-    pub fn accept(mut stream: TcpStream) -> Result<Self, NetError> {
+    /// Accepts an inbound `TcpStream` using an ephemeral local identity (convenience helper for standalone tests).
+    pub fn accept(stream: TcpStream) -> Result<Self, NetError> {
+        let local_id = OnionKeypair::generate(&mut OsRng);
+        Self::accept_authenticated(stream, &local_id)
+    }
+
+    /// Accepts an inbound `TcpStream` and completes the responder side of the mutual static+ephemeral v2 handshake.
+    pub fn accept_authenticated(
+        mut stream: TcpStream,
+        local_identity: &OnionKeypair,
+    ) -> Result<Self, NetError> {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
-        let mut client_pub = [0u8; 32];
-        read_exact_with_deadline(&mut stream, &mut client_pub, deadline)?;
-        let Some(peer_pt) = CompressedRistretto(client_pub)
-            .decompress()
-            .filter(|_| is_valid_non_identity_point(&client_pub))
-        else {
-            return Err(NetError::Serialization(String::from(
-                "client sent invalid or identity ephemeral public key",
-            )));
-        };
+        let mut msg1 = [0u8; 64];
+        read_exact_with_deadline(&mut stream, &mut msg1, deadline)?;
+        let mut client_ephem = [0u8; 32];
+        let mut client_static = [0u8; 32];
+        client_ephem.copy_from_slice(&msg1[0..32]);
+        client_static.copy_from_slice(&msg1[32..64]);
 
-        let mut sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
-        let server_pub = RistrettoPoint::mul_base(&sk).compress().to_bytes();
+        let client_ephem_pt = decompress_non_identity(&client_ephem)?;
+        let client_static_pt = decompress_non_identity(&client_static)?;
+
+        let mut ephem_sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
+        let server_ephem = RistrettoPoint::mul_base(&ephem_sk).compress().to_bytes();
+        let server_static = local_identity.public();
+        let transcript = build_handshake_transcript(
+            &client_ephem,
+            &client_static,
+            &server_ephem,
+            &server_static,
+        );
+        let (srv_r, srv_s) =
+            local_identity.sign_schnorr(&mut OsRng, TCP_HANDSHAKE_SRV_DOMAIN, &transcript);
+        let mut msg2 = [0u8; 128];
+        msg2[0..32].copy_from_slice(&server_ephem);
+        msg2[32..64].copy_from_slice(&server_static);
+        msg2[64..96].copy_from_slice(&srv_r);
+        msg2[96..128].copy_from_slice(&srv_s);
         stream
-            .write_all(&server_pub)
+            .write_all(&msg2)
             .and_then(|_| stream.flush())
             .map_err(|e| NetError::Io(e.to_string()))?;
 
-        let shared = Zeroizing::new((*sk * peer_pt).compress().to_bytes());
-        sk.zeroize();
+        let mut msg3 = [0u8; 64];
+        read_exact_with_deadline(&mut stream, &mut msg3, deadline)?;
+        let mut cli_r = [0u8; 32];
+        let mut cli_s = [0u8; 32];
+        cli_r.copy_from_slice(&msg3[0..32]);
+        cli_s.copy_from_slice(&msg3[32..64]);
+        if !verify_schnorr(
+            &client_static,
+            TCP_HANDSHAKE_CLI_DOMAIN,
+            &transcript,
+            &cli_r,
+            &cli_s,
+        ) {
+            return Err(NetError::InvalidHandshake);
+        }
+
+        let dh_ee = Zeroizing::new((*ephem_sk * client_ephem_pt).compress().to_bytes());
+        let dh_es = Zeroizing::new(local_identity.ecdh_shared(&client_ephem_pt));
+        let dh_se = Zeroizing::new((*ephem_sk * client_static_pt).compress().to_bytes());
+        ephem_sk.zeroize();
         let (send_enc, send_mac, recv_enc, recv_mac) =
-            derive_session_keys(false, &client_pub, &server_pub, &shared);
+            derive_session_keys_v2(false, &transcript, &dh_ee, &dh_es, &dh_se);
 
         Ok(Self {
             stream,
+            peer_static_pubkey: client_static,
             send_enc,
             send_mac,
             recv_enc,

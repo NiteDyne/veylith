@@ -37,7 +37,8 @@ pub(crate) use wire::{
     WIRE_MAC_LEN,
 };
 pub use wire::{
-    decode_wire_message, encode_wire_message, EncryptedPeerStream, WireMessage, MAX_P2P_FRAME_BYTES,
+    decode_wire_message, encode_wire_message, EncryptedPeerStream, P2pCheckpointAttestation,
+    WireMessage, MAX_P2P_FRAME_BYTES,
 };
 
 /// Wire transport protocol used by `P2pNode`.
@@ -65,6 +66,8 @@ const MAX_FLUFF_DIGESTS: usize = 32_768;
 /// Maximum tracked DAG headers retained in node memory.
 const MAX_TRACKED_HEADERS: usize = 4_096;
 const MAX_TRACKED_MANIFESTS: usize = 4_096;
+/// Maximum tracked checkpoint attestations retained in node memory.
+const MAX_TRACKED_ATTESTATIONS: usize = 1_024;
 /// Maximum peer addresses advertised in a single `PeerExchange` message.
 pub const MAX_PEX_PEERS: usize = 32;
 /// Maximum discovered peers retained by `P2pNode`.
@@ -138,6 +141,8 @@ pub(crate) struct NodeInner {
     received_headers: VecDeque<DagHeader>,
     received_manifest_base: usize,
     received_manifests: VecDeque<BatchManifestEntry>,
+    received_attestation_base: usize,
+    received_attestations: VecDeque<P2pCheckpointAttestation>,
 }
 
 fn manifest_seen_key(batch_root: [u8; 32]) -> [u8; 32] {
@@ -155,6 +160,7 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, base: &mut usize, cap: usize, item: 
 fn is_known_relay_peer_with(
     inner: &Mutex<NodeInner>,
     bridge_keys: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    tcp_pinned: Option<&Mutex<HashMap<SocketAddr, [u8; 32]>>>,
     quic: Option<&Arc<quic::QuicTransport>>,
     target: &SocketAddr,
 ) -> bool {
@@ -179,6 +185,9 @@ fn is_known_relay_peer_with(
         .map(|bk| bk.contains_key(&norm))
         .unwrap_or(false)
     {
+        return true;
+    }
+    if tcp_pinned.is_some_and(|pins| pins.lock().map(|m| m.contains_key(&norm)).unwrap_or(false)) {
         return true;
     }
     quic.is_some_and(|q| q.is_pinned_peer(&norm))
@@ -287,6 +296,15 @@ impl NodeInner {
         );
     }
 
+    fn push_attestation(&mut self, att: P2pCheckpointAttestation) {
+        push_bounded(
+            &mut self.received_attestations,
+            &mut self.received_attestation_base,
+            MAX_TRACKED_ATTESTATIONS,
+            att,
+        );
+    }
+
     fn record_onion_tag(&mut self, tag: [u8; 32]) -> bool {
         if !self.onion_tags.insert(tag) {
             return false;
@@ -324,7 +342,12 @@ impl Drop for P2pConnGuard {
 
 #[derive(Clone)]
 pub(crate) enum OutboundSender {
-    Tcp,
+    Tcp {
+        identity: OnionKeypair,
+        pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
+        tofu_peers: Arc<Mutex<quic::TofuCache>>,
+        inner: Arc<Mutex<NodeInner>>,
+    },
     Quic(Arc<quic::QuicTransport>),
     ObfsBridge {
         bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
@@ -334,7 +357,41 @@ pub(crate) enum OutboundSender {
 impl OutboundSender {
     pub(crate) fn send_wire(&self, target: &SocketAddr, msg: &WireMessage) -> Result<(), NetError> {
         match self {
-            Self::Tcp => send_wire(target, msg),
+            Self::Tcp {
+                identity,
+                pinned_peers,
+                tofu_peers,
+                inner,
+            } => {
+                let norm = canonical_sock_addr(*target);
+                let expected_pin = pinned_peers
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&norm).copied());
+                let mut peer = match EncryptedPeerStream::connect_authenticated(
+                    target,
+                    identity,
+                    expected_pin,
+                ) {
+                    Ok(s) => s,
+                    Err(NetError::InvalidHandshake) => {
+                        penalize_peer(inner, *target, PENALTY_INVALID_PAYLOAD);
+                        return Err(NetError::InvalidHandshake);
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Err(err) = quic::check_peer_identity_against_pins(
+                    *target,
+                    peer.peer_static_pubkey(),
+                    pinned_peers,
+                    tofu_peers,
+                    true,
+                ) {
+                    penalize_peer(inner, *target, PENALTY_INVALID_PAYLOAD);
+                    return Err(err);
+                }
+                peer.write_msg(msg)
+            }
             Self::Quic(q) => q.send_wire(target, msg),
             Self::ObfsBridge { bridge_keys } => {
                 let norm = canonical_sock_addr(*target);
@@ -357,7 +414,7 @@ impl OutboundSender {
     pub(crate) fn relay_wire(&self, target: &SocketAddr, msg: &WireMessage) {
         match self {
             Self::Quic(q) => q.send_wire_nonblocking(*target, msg),
-            Self::Tcp | Self::ObfsBridge { .. } => {
+            Self::Tcp { .. } | Self::ObfsBridge { .. } => {
                 let _ = self.send_wire(target, msg);
             }
         }
@@ -377,6 +434,8 @@ pub struct P2pNode {
     transport: P2pTransport,
     onion_key: OnionKeypair,
     bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
+    tcp_pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
+    tcp_tofu_peers: Arc<Mutex<quic::TofuCache>>,
     sender: OutboundSender,
     quic: Option<Arc<quic::QuicTransport>>,
     inner: Arc<Mutex<NodeInner>>,
@@ -421,6 +480,8 @@ impl P2pNode {
         onion_key: OnionKeypair,
     ) -> Result<Self, NetError> {
         let bridge_keys = Arc::new(Mutex::new(HashMap::new()));
+        let tcp_pinned_peers = Arc::new(Mutex::new(HashMap::new()));
+        let tcp_tofu_peers = Arc::new(Mutex::new(quic::TofuCache::default()));
         let obfs_replay = ObfsReplayFilter::default();
         let initial_peers = filter_peer_addrs(&peers, None, true, MAX_KNOWN_PEERS)
             .into_iter()
@@ -449,20 +510,28 @@ impl P2pNode {
             received_headers: VecDeque::new(),
             received_manifest_base: 0,
             received_manifests: VecDeque::new(),
+            received_attestation_base: 0,
+            received_attestations: VecDeque::new(),
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let (local_addr, sender, quic, accept_handle) = match transport {
             P2pTransport::Tcp => {
+                let sender = OutboundSender::Tcp {
+                    identity: onion_key.clone(),
+                    pinned_peers: Arc::clone(&tcp_pinned_peers),
+                    tofu_peers: Arc::clone(&tcp_tofu_peers),
+                    inner: Arc::clone(&inner),
+                };
                 let (local_addr, handle) = spawn_tcp_accept_loop(
                     bind_addr,
                     Arc::clone(&inner),
                     Arc::clone(&shutdown),
                     None,
                     ObfsReplayFilter::default(),
-                    OutboundSender::Tcp,
+                    sender.clone(),
                 )?;
-                (local_addr, OutboundSender::Tcp, None, Some(handle))
+                (local_addr, sender, None, Some(handle))
             }
             P2pTransport::ObfsBridge => {
                 let sender = OutboundSender::ObfsBridge {
@@ -561,6 +630,8 @@ impl P2pNode {
             transport,
             onion_key,
             bridge_keys,
+            tcp_pinned_peers,
+            tcp_tofu_peers,
             sender,
             quic,
             inner,
@@ -620,7 +691,39 @@ impl P2pNode {
 
     /// Returns `true` if `addr` is an explicitly configured/pinned/bridge relay peer and not banned.
     pub fn is_known_relay_peer(&self, addr: &SocketAddr) -> bool {
-        is_known_relay_peer_with(&self.inner, &self.bridge_keys, self.quic.as_ref(), addr)
+        is_known_relay_peer_with(
+            &self.inner,
+            &self.bridge_keys,
+            Some(&self.tcp_pinned_peers),
+            self.quic.as_ref(),
+            addr,
+        )
+    }
+
+    /// Pins an expected 32-byte static Ristretto255 public key (`onion_pubkey`) for TCP P2P peer `peer`.
+    pub fn pin_tcp_peer(&self, peer: SocketAddr, peer_pubkey: [u8; 32]) -> Result<(), NetError> {
+        if !is_valid_non_identity_point(&peer_pubkey) {
+            return Err(NetError::InvalidHandshake);
+        }
+        let norm = canonical_sock_addr(peer);
+        let mut pins = self
+            .tcp_pinned_peers
+            .lock()
+            .map_err(|_| NetError::Io(String::from("TCP peer pin table poisoned")))?;
+        pins.insert(norm, peer_pubkey);
+        if let Ok(mut tofu) = self.tcp_tofu_peers.lock() {
+            tofu.remove(&norm);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `peer` has an explicit static public key pin for TCP P2P transport.
+    pub fn is_pinned_tcp_peer(&self, peer: &SocketAddr) -> bool {
+        let norm = canonical_sock_addr(*peer);
+        self.tcp_pinned_peers
+            .lock()
+            .map(|pins| pins.contains_key(&norm))
+            .unwrap_or(false)
     }
 
     /// Returns the local QUIC mTLS identity fingerprint (`[u8; 32]`) when running `P2pTransport::Quic`.
@@ -884,6 +987,56 @@ impl P2pNode {
             .unwrap_or_else(|_| (Vec::new(), offset, false))
     }
 
+    /// Pre-verifies and broadcasts a locally signed `P2pCheckpointAttestation` to peers.
+    pub fn broadcast_checkpoint_attestation(
+        &self,
+        att: P2pCheckpointAttestation,
+    ) -> Result<[u8; 32], NetError> {
+        let key = PreVerifyGate::preverify_checkpoint_attestation(&att)?;
+        let peers = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| NetError::Io(String::from("node state poisoned")))?;
+            if !guard.gate.record_seen(key) {
+                return Ok(key);
+            }
+            guard.push_attestation(att);
+            guard.non_banned_peers()
+        };
+        let msg = WireMessage::CheckpointAttest(att);
+        for peer in peers {
+            let _ = self.sender.send_wire(&peer, &msg);
+        }
+        Ok(key)
+    }
+
+    /// Rebroadcasts locally signed checkpoint attestations to currently connected non-banned peers.
+    pub fn rebroadcast_checkpoint_attestations(&self, atts: &[P2pCheckpointAttestation]) {
+        if atts.is_empty() {
+            return;
+        }
+        self.send_messages_to_known_peers(atts.iter().copied().map(WireMessage::CheckpointAttest));
+    }
+
+    /// Returns unique validated checkpoint attestations from `offset`, the updated cursor, and
+    /// whether earlier ring-buffered attestations were evicted before `offset`.
+    pub fn received_checkpoint_attestations_since_with_cursor(
+        &self,
+        offset: usize,
+    ) -> (Vec<P2pCheckpointAttestation>, usize, bool) {
+        self.inner
+            .lock()
+            .map(|g| {
+                Self::slice_queue_with_cursor(
+                    &g.received_attestations,
+                    g.received_attestation_base,
+                    offset,
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), offset, false))
+    }
+
     fn slice_queue_with_cursor<T: Clone>(
         queue: &VecDeque<T>,
         base: usize,
@@ -941,11 +1094,6 @@ impl Drop for P2pNode {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-fn send_wire(target: &SocketAddr, msg: &WireMessage) -> Result<(), NetError> {
-    let mut peer = EncryptedPeerStream::connect(target)?;
-    peer.write_msg(msg)
 }
 
 fn penalize_peer(inner: &Mutex<NodeInner>, peer_addr: SocketAddr, delta: i32) {
@@ -1230,6 +1378,10 @@ pub(crate) fn dispatch_inbound_wire_message(
                     let Ok(next_sock) = next_addr.parse::<SocketAddr>() else {
                         return;
                     };
+                    let tcp_pins_ref = match sender {
+                        OutboundSender::Tcp { pinned_peers, .. } => Some(pinned_peers.as_ref()),
+                        _ => None,
+                    };
                     let quic_ref = match sender {
                         OutboundSender::Quic(q) => Some(q),
                         _ => None,
@@ -1237,7 +1389,13 @@ pub(crate) fn dispatch_inbound_wire_message(
                     if !is_valid_peer_addr(&next_sock)
                         || next_sock == local_addr
                         || (!is_loopback_ip(&local_addr.ip()) && is_loopback_ip(&next_sock.ip()))
-                        || !is_known_relay_peer_with(inner, &bridge_keys, quic_ref, &next_sock)
+                        || !is_known_relay_peer_with(
+                            inner,
+                            &bridge_keys,
+                            tcp_pins_ref,
+                            quic_ref,
+                            &next_sock,
+                        )
                     {
                         return;
                     }
@@ -1251,6 +1409,43 @@ pub(crate) fn dispatch_inbound_wire_message(
                         return;
                     };
                     let _ = dispatch_origin_tx(digest, tx, inner, sender);
+                }
+            }
+        }
+        WireMessage::CheckpointAttest(att) => {
+            let pre_key = PreVerifyGate::checkpoint_attestation_key(&att);
+            if inner
+                .lock()
+                .map(|g| g.gate.has_seen(&pre_key))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let Ok(key) = PreVerifyGate::preverify_checkpoint_attestation(&att) else {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return;
+            };
+            let relay_peers = {
+                let Ok(mut guard) = inner.lock() else {
+                    return;
+                };
+                if !guard.gate.record_seen(key) {
+                    None
+                } else {
+                    guard.push_attestation(att);
+                    Some(
+                        guard
+                            .non_banned_peers()
+                            .into_iter()
+                            .filter(|p| *p != peer_addr)
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            };
+            if let Some(peers) = relay_peers {
+                let out = WireMessage::CheckpointAttest(att);
+                for peer in peers {
+                    sender.relay_wire(&peer, &out);
                 }
             }
         }
@@ -1400,11 +1595,34 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
     let accepted = match bridge_key.as_ref() {
         Some(key) => ObfsBridgeStream::accept_with_replay_filter(stream, key, Some(&obfs_replay))
             .map(InboundStream::Obfs),
-        None => EncryptedPeerStream::accept(stream).map(InboundStream::Tcp),
+        None => {
+            let Ok(local_id) = inner.lock().map(|g| g.onion_key.clone()) else {
+                return;
+            };
+            EncryptedPeerStream::accept_authenticated(stream, &local_id).and_then(|s| {
+                if let OutboundSender::Tcp {
+                    pinned_peers,
+                    tofu_peers,
+                    ..
+                } = &sender
+                {
+                    quic::check_peer_identity_against_pins(
+                        peer_addr,
+                        s.peer_static_pubkey(),
+                        pinned_peers,
+                        tofu_peers,
+                        false,
+                    )?;
+                }
+                Ok(InboundStream::Tcp(s))
+            })
+        }
     };
     let mut encrypted = match accepted {
         Ok(s) => s,
-        Err(NetError::Serialization(_) | NetError::InvalidHeader(_)) => {
+        Err(
+            NetError::Serialization(_) | NetError::InvalidHeader(_) | NetError::InvalidHandshake,
+        ) => {
             penalize_peer(&inner, peer_addr, PENALTY_INVALID_PAYLOAD);
             return;
         }

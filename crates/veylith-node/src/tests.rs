@@ -3968,3 +3968,343 @@ fn disclosure_endpoint_rate_limit_blocks_single_ip_flood() {
     );
     assert!(engine.check_disclosure_rate_limit("198.51.100.23").is_ok());
 }
+
+#[test]
+fn multi_operator_four_nodes_aggregate_quorum_checkpoint_for_fifth_node_sync() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use veylith_crypto::{DeterministicRng, StealthKeypair, TrapdoorValidatorKey};
+    use veylith_net::{DandelionConfig, P2pNode};
+
+    let mut rng = DeterministicRng::from_seed(9901);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+
+    let dcfg = DandelionConfig {
+        stem_out_degree: 1,
+        fluff_prob_bps: 10_000,
+        embargo_ms: 150,
+    };
+    let mut p2ps: Vec<Arc<P2pNode>> = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let p2p =
+            P2pNode::spawn("127.0.0.1:0", 9910 + i as u64, 1, dcfg, Vec::new()).expect("spawn p2p");
+        p2ps.push(Arc::new(p2p));
+    }
+    let addrs: Vec<std::net::SocketAddr> = p2ps.iter().map(|p| p.local_addr()).collect();
+    for (i, p) in p2ps.iter().enumerate() {
+        let peers: Vec<std::net::SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter_map(|(j, a)| (j != i).then_some(*a))
+            .collect();
+        p.set_peers(peers);
+        for (j, peer_p2p) in p2ps.iter().enumerate() {
+            if j != i {
+                p.pin_tcp_peer(peer_p2p.local_addr(), peer_p2p.onion_pubkey())
+                    .expect("pin peer tcp pubkey");
+            }
+        }
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut engines: Vec<Arc<RwLock<NodeEngine>>> = Vec::with_capacity(4);
+    let mut loops = Vec::with_capacity(4);
+    for (i, p2p) in p2ps.iter().enumerate() {
+        let cfg = NodeConfig {
+            seed: 9901,
+            mode: NodeMode::Demo,
+            enable_faucet: true,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(vec![i]),
+            epoch_rounds: Some(16),
+        };
+        let mut eng = NodeEngine::new_with_store(cfg, None, vals.clone()).expect("boot slot");
+        eng.attach_p2p(Arc::clone(p2p));
+        let shared = Arc::new(RwLock::new(eng));
+        loops.push(spawn_p2p_sync_loop(
+            Arc::clone(&shared),
+            Arc::clone(&shutdown),
+        ));
+        engines.push(shared);
+    }
+
+    // Trigger a wave across the 4-operator mesh via faucet claim on node 0.
+    let recipient = StealthKeypair::generate(&mut rng);
+    let recip_addr = veylith_crypto::format_stealth_address(&recipient.address());
+    let gossip = {
+        let mut g = engines[0].write().expect("lock 0");
+        g.faucet_shield_with_status_deferred("127.0.0.1", &recip_addr, 5)
+            .expect("faucet")
+            .1
+    };
+    gossip.flush();
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut quorum_bundle = None;
+    while Instant::now() < deadline {
+        if let Ok(g0) = engines[0].read() {
+            if !g0.ledger.committed_outputs.is_empty() && g0.next_round >= 3 {
+                if let Ok(bundle) = g0.export_checkpoint_bundle() {
+                    if bundle.attestations.len() >= g0.dag.quorum() {
+                        quorum_bundle = Some(bundle);
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    shutdown.store(true, Ordering::Release);
+    for h in loops {
+        let _ = h.join();
+    }
+
+    let bundle = quorum_bundle.unwrap_or_else(|| {
+        let diag: Vec<String> = engines
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let g = e.read().unwrap();
+                let b = g.export_checkpoint_bundle().unwrap();
+                let sd = NodeEngine::compute_checkpoint_state_digest(
+                    b.version,
+                    &b.summary,
+                    &b.snapshot,
+                )
+                .unwrap();
+                format!(
+                    "n{i}(ep={},r={},out={},att={},anc={:?},ehr={:02x}{:02x},hdrs={},wcr={:?},sd={:02x}{:02x})",
+                    g.epoch,
+                    g.next_round,
+                    g.ledger.committed_outputs.len(),
+                    b.attestations.len(),
+                    g.executed_anchor_rounds,
+                    b.summary.executed_headers_root[0],
+                    b.summary.executed_headers_root[1],
+                    g.dag.all_headers().count(),
+                    b.summary.last_wave_cert.as_ref().map(|c| c.committed_round),
+                    sd[0],
+                    sd[1],
+                )
+            })
+            .collect();
+        panic!(
+            "node 0 must aggregate 2f+1 peer checkpoint attestations; state={}",
+            diag.join(", ")
+        );
+    });
+    assert!(
+        bundle.attestations.len() >= 3,
+        "expected >= 3 quorum attestations, got {}",
+        bundle.attestations.len()
+    );
+
+    // Boot a fresh 5th observer node and verify it imports node 0's quorum-signed checkpoint.
+    let fifth_cfg = NodeConfig {
+        seed: 9901,
+        mode: NodeMode::Demo,
+        enable_faucet: false,
+        faucet_cooldown_secs: 60,
+        max_faucet_vylt: 100,
+        validator_slots: Some(vec![]),
+        epoch_rounds: Some(16),
+    };
+    let mut fifth = NodeEngine::new_with_store(fifth_cfg, None, vals).expect("boot 5th node");
+    let expected_root = bundle.summary.accumulator_root;
+    let expected_round = bundle.summary.next_round;
+    fifth
+        .import_verified_checkpoint(bundle)
+        .expect("5th node must accept quorum-signed checkpoint from single-slot operator");
+    assert_eq!(fifth.ledger.accumulator.root(), expected_root);
+    assert_eq!(fifth.next_round, expected_round);
+}
+
+#[test]
+fn tx_verify_budget_and_cheap_prefilter_block_spam_before_crypto() {
+    use veylith_crypto::{DeterministicRng, TransparentKeypair};
+    use veylith_ledger::{
+        compute_transparent_tx_binding, TransparentAccount, TransparentOutput, MAX_BASE_FEE_MOTES,
+        TRANSPARENT_TX_SIG_DOMAIN,
+    };
+
+    let mut rng = DeterministicRng::from_seed(9921);
+    let mut engine = NodeEngine::new(9921).expect("boot node");
+    let sender = TransparentKeypair::generate(&mut rng);
+    let recv = TransparentKeypair::generate(&mut rng);
+    engine.ledger.transparent_accounts.insert(
+        sender.public_key(),
+        TransparentAccount {
+            balance_motes: 100_000_000,
+            nonce: 3,
+        },
+    );
+
+    let make_tx = |from: [u8; 32], nonce: u64, fee_motes: u64| VeyTx::Transparent {
+        from_pubkey: from,
+        nonce,
+        outputs: vec![TransparentOutput {
+            to_pubkey: recv.public_key(),
+            amount_motes: 1_000,
+            memo_tag: None,
+        }],
+        fee_motes,
+        sig_r: [0u8; 32],
+        sig_s: [0u8; 32],
+    };
+
+    // Cheap O(1) prefilter rejects low fee, over-cap fee, stale nonce, and unknown account.
+    assert!(engine
+        .precheck_tx_cheap(&make_tx(sender.public_key(), 3, 1))
+        .unwrap_err()
+        .1
+        .contains("below active base fee"));
+    assert!(engine
+        .precheck_tx_cheap(&make_tx(sender.public_key(), 3, MAX_BASE_FEE_MOTES + 1))
+        .unwrap_err()
+        .1
+        .contains("exceeds maximum"));
+    assert!(engine
+        .precheck_tx_cheap(&make_tx(sender.public_key(), 2, DEFAULT_FEE_MOTES))
+        .unwrap_err()
+        .1
+        .contains("stale transparent nonce"));
+    assert!(engine
+        .precheck_tx_cheap(&make_tx(recv.public_key(), 0, DEFAULT_FEE_MOTES))
+        .unwrap_err()
+        .1
+        .contains("unknown transparent sender"));
+    assert!(engine
+        .precheck_tx_cheap(&make_tx(sender.public_key(), 3, DEFAULT_FEE_MOTES))
+        .is_ok());
+
+    // Verify invalid-crypto penalty accelerates per-IP tx verification 429 throttling on POST /api/tx.
+    let shared = Arc::new(RwLock::new(engine));
+    let outputs = vec![TransparentOutput {
+        to_pubkey: recv.public_key(),
+        amount_motes: 1_000,
+        memo_tag: None,
+    }];
+    let binding =
+        compute_transparent_tx_binding(&sender.public_key(), 3, &outputs, DEFAULT_FEE_MOTES);
+    let (sig_r, mut sig_s) = sender.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &binding);
+    sig_s[0] ^= 0x01; // corrupt signature so cheap prefilter passes and crypto verification fails
+    let bad_crypto_tx = VeyTx::Transparent {
+        from_pubkey: sender.public_key(),
+        nonce: 3,
+        outputs,
+        fee_motes: DEFAULT_FEE_MOTES,
+        sig_r,
+        sig_s,
+    };
+    let body = serde_json::to_vec(&bad_crypto_tx).expect("encode bad tx");
+    let cost_per_invalid = 1 + crate::TX_VERIFY_INVALID_PENALTY;
+    let max_attempts = crate::TX_VERIFY_MAX_UNITS / cost_per_invalid;
+    let mut hit_429 = false;
+    let peer_a: std::net::SocketAddr = "203.0.113.77:51001".parse().unwrap();
+    let peer_b: std::net::SocketAddr = "203.0.113.78:51002".parse().unwrap();
+    for _ in 0..=max_attempts + 1 {
+        let req = crate::http::HttpRequest {
+            method: String::from("POST"),
+            path: String::from("/api/tx"),
+            query: String::new(),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body: body.clone(),
+            peer_addr: Some(peer_a),
+        };
+        let reply = crate::rpc::dispatch_post_rpc(&req, &shared);
+        if reply.status_line.starts_with("429 ") {
+            hit_429 = true;
+            break;
+        }
+        assert!(reply.status_line.starts_with("400 "));
+    }
+    assert!(
+        hit_429,
+        "repeated invalid-crypto /api/tx requests must trigger 429 budget throttle"
+    );
+
+    // Distinct IP remains unthrottled.
+    let other_req = crate::http::HttpRequest {
+        method: String::from("POST"),
+        path: String::from("/api/tx"),
+        query: String::new(),
+        headers: vec![(
+            String::from("content-type"),
+            String::from("application/json"),
+        )],
+        body,
+        peer_addr: Some(peer_b),
+    };
+    let other_reply = crate::rpc::dispatch_post_rpc(&other_req, &shared);
+    assert!(other_reply.status_line.starts_with("400 "));
+}
+
+#[test]
+fn rollover_epoch_rotates_committee_from_dynamic_validator_bonds_and_excludes_unbonding() {
+    use veylith_crypto::{DeterministicRng, TransparentKeypair, TrapdoorValidatorKey};
+    use veylith_ledger::{TransparentAccount, MIN_VALIDATOR_SELF_BOND_MOTES};
+
+    let mut rng = DeterministicRng::from_seed(9931);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let cfg = NodeConfig {
+        seed: 9931,
+        mode: NodeMode::Demo,
+        enable_faucet: false,
+        faucet_cooldown_secs: 60,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(8),
+    };
+    let mut engine = NodeEngine::new_with_store(cfg, None, vals.clone()).expect("boot node");
+    let epoch1 = engine.epoch;
+
+    // Register dynamic ValidatorBondRecords for all 4 validators, then start unbonding validator 3.
+    let mut op_ids = Vec::with_capacity(4);
+    for (i, v) in vals.iter().enumerate() {
+        let op = TransparentKeypair::generate(&mut rng);
+        let bond_motes = MIN_VALIDATOR_SELF_BOND_MOTES + (i as u64) * 1_000_000_000;
+        engine.ledger.transparent_accounts.insert(
+            op.public_key(),
+            TransparentAccount {
+                balance_motes: bond_motes,
+                nonce: 0,
+            },
+        );
+        engine
+            .ledger
+            .register_validator_bond(op.public_key(), v.burn_commitment, bond_motes)
+            .expect("register validator bond");
+        op_ids.push(op.public_key());
+    }
+    engine
+        .ledger
+        .request_validator_unbond(op_ids[3], epoch1)
+        .expect("begin unbonding for validator 3");
+
+    // Advance through epoch 1 to trigger epoch rollover.
+    while engine.epoch == epoch1 {
+        engine.advance_round(&[]).expect("advance round");
+    }
+    assert_eq!(engine.epoch, epoch1 + 1);
+    assert_eq!(engine.dag.committee.len(), 3);
+    assert!(!engine.dag.committee.contains_key(&vals[3].burn_commitment));
+    for v in &vals[0..3] {
+        assert!(engine.dag.committee.contains_key(&v.burn_commitment));
+    }
+    // Verify epoch 2 stake records carry the dynamic bond amounts.
+    let expected_v2_bond = MIN_VALIDATOR_SELF_BOND_MOTES + 2 * 1_000_000_000;
+    assert!(engine.ledger.stakes.iter().any(|s| {
+        s.epoch == epoch1 + 1
+            && s.burn_commitment == vals[2].burn_commitment
+            && s.staked_motes == expected_v2_bond
+    }));
+}

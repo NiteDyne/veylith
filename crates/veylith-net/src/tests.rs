@@ -333,12 +333,15 @@ fn encrypted_wire_capture_hides_plaintext_tokens_and_rejects_bit_flip() {
     let tamper_thread = std::thread::spawn(move || {
         let (mut inbound, _) = tamper_listener.accept().unwrap();
         let mut outbound = TcpStream::connect(bad_addr).unwrap();
-        let mut h_in = [0u8; 32];
-        inbound.read_exact(&mut h_in).unwrap();
-        outbound.write_all(&h_in).unwrap();
-        let mut h_out = [0u8; 32];
-        outbound.read_exact(&mut h_out).unwrap();
-        inbound.write_all(&h_out).unwrap();
+        let mut h1 = [0u8; 64];
+        inbound.read_exact(&mut h1).unwrap();
+        outbound.write_all(&h1).unwrap();
+        let mut h2 = [0u8; 128];
+        outbound.read_exact(&mut h2).unwrap();
+        inbound.write_all(&h2).unwrap();
+        let mut h3 = [0u8; 64];
+        inbound.read_exact(&mut h3).unwrap();
+        outbound.write_all(&h3).unwrap();
         let mut frame = Vec::new();
         inbound.read_to_end(&mut frame).unwrap();
         if frame.len() > 10 {
@@ -1697,10 +1700,18 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         received_headers: VecDeque::new(),
         received_manifest_base: 0,
         received_manifests: VecDeque::new(),
+        received_attestation_base: 0,
+        received_attestations: VecDeque::new(),
     }));
     let shutdown = Arc::new(AtomicBool::new(false));
     let srv_inner = Arc::clone(&inner);
     let srv_shutdown = Arc::clone(&shutdown);
+    let srv_sender = OutboundSender::Tcp {
+        identity: OnionKeypair::from_seed(1),
+        pinned_peers: Arc::new(Mutex::new(HashMap::new())),
+        tofu_peers: Arc::new(Mutex::new(quic::TofuCache::default())),
+        inner: Arc::clone(&inner),
+    };
     let srv_handle = std::thread::spawn(move || {
         let (sock, peer_addr) = listener.accept().unwrap();
         handle_peer_stream_with_idle_limit(
@@ -1710,7 +1721,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
             srv_shutdown,
             None,
             ObfsReplayFilter::default(),
-            OutboundSender::Tcp,
+            srv_sender,
             Duration::from_millis(250),
             3,
         );
@@ -1886,4 +1897,155 @@ fn quic_nonblocking_relay_does_not_stall_on_blackholed_peer() {
     relay_node.shutdown();
     sink_node.shutdown();
     drop(blackhole);
+}
+
+#[test]
+fn tcp_p2p_mutual_auth_enforces_pin_and_tofu_blocks_mitm() {
+    let mut node_a = P2pNode::spawn(
+        "127.0.0.1:0",
+        9401,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut node_b = P2pNode::spawn(
+        "127.0.0.1:0",
+        9402,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let b_addr = node_b.local_addr();
+    let wrong_pk = OnionKeypair::from_seed(9999).public();
+
+    // Explicit pin with wrong static key must fail with InvalidHandshake and penalize the peer.
+    node_a.pin_tcp_peer(b_addr, wrong_pk).unwrap();
+    assert!(node_a.is_pinned_tcp_peer(&b_addr));
+    let msg = WireMessage::PeerExchange(Vec::new());
+    let err = node_a.sender.send_wire(&b_addr, &msg).unwrap_err();
+    assert_eq!(err, NetError::InvalidHandshake);
+    assert!(node_a.peer_score(&b_addr) < 0);
+
+    // Pinning the real static key succeeds.
+    node_a.pin_tcp_peer(b_addr, node_b.onion_pubkey()).unwrap();
+    node_a.sender.send_wire(&b_addr, &msg).unwrap();
+
+    // Verify TOFU blocks silent static-key substitution on an unpinned peer.
+    let mut tofu_client = P2pNode::spawn(
+        "127.0.0.1:0",
+        9403,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    tofu_client.sender.send_wire(&b_addr, &msg).unwrap();
+    assert!(tofu_client
+        .tcp_tofu_peers
+        .lock()
+        .unwrap()
+        .contains_key(&b_addr));
+
+    // Shut down node_b and bind an imposter with a different static key on the exact same address.
+    node_b.shutdown();
+    let mut imposter = P2pNode::spawn(
+        &b_addr.to_string(),
+        9404,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_ne!(imposter.onion_pubkey(), node_b.onion_pubkey());
+    let mitm_err = tofu_client.sender.send_wire(&b_addr, &msg).unwrap_err();
+    assert_eq!(mitm_err, NetError::InvalidHandshake);
+
+    imposter.shutdown();
+    tofu_client.shutdown();
+    node_a.shutdown();
+}
+
+#[test]
+fn p2p_checkpoint_attestation_preverifies_relays_and_penalizes_forged_sig() {
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9501);
+    let val = TrapdoorValidatorKey::generate(&mut rng);
+    let bundle_digest = hash32(b"veylith.test.ckpt_digest.v1", &[b"epoch-1-round-3"]);
+    let (sig_r, sig_s) = val.sign_checkpoint(&mut rng, &bundle_digest);
+    let att = P2pCheckpointAttestation {
+        epoch: 1,
+        next_round: 3,
+        bundle_digest,
+        validator_burn_commitment: val.burn_commitment,
+        sig_r,
+        sig_s,
+    };
+
+    // Verify canonical binary wire round-trip (tag 6).
+    let encoded = encode_wire_message(&WireMessage::CheckpointAttest(att)).unwrap();
+    assert_eq!(encoded[0], 6);
+    assert_eq!(
+        decode_wire_message(&encoded).unwrap(),
+        WireMessage::CheckpointAttest(att)
+    );
+
+    let mut node_a = P2pNode::spawn(
+        "127.0.0.1:0",
+        9502,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut node_b = P2pNode::spawn(
+        "127.0.0.1:0",
+        9503,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut node_c = P2pNode::spawn(
+        "127.0.0.1:0",
+        9504,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    node_a.set_peers(vec![node_b.local_addr()]);
+    node_b.set_peers(vec![node_a.local_addr(), node_c.local_addr()]);
+    node_c.set_peers(vec![node_b.local_addr()]);
+
+    node_a.broadcast_checkpoint_attestation(att).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received = Vec::new();
+    while Instant::now() < deadline {
+        let (items, _, _) = node_c.received_checkpoint_attestations_since_with_cursor(0);
+        if !items.is_empty() {
+            received = items;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(received, vec![att]);
+
+    // Forged Schnorr signature must be rejected and penalize the sender without reaching node_c.
+    let mut forged = att;
+    forged.sig_s[0] ^= 0x01;
+    assert!(PreVerifyGate::preverify_checkpoint_attestation(&forged).is_err());
+    let mut raw_cli = EncryptedPeerStream::connect(&node_b.local_addr()).unwrap();
+    raw_cli
+        .write_msg(&WireMessage::CheckpointAttest(forged))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    let (items_c, _, _) = node_c.received_checkpoint_attestations_since_with_cursor(0);
+    assert_eq!(items_c.len(), 1);
+
+    node_a.shutdown();
+    node_b.shutdown();
+    node_c.shutdown();
 }
