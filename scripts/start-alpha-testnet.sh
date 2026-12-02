@@ -16,6 +16,7 @@ mkdir -p "$DATA_DIR/node1" "$DATA_DIR/node2" "$PID_DIR"
 
 echo "Starting Veylith Alpha Testnet (2 validator nodes, explorer, native wallet app)..."
 
+rm -f "$DATA_DIR/node1.log"
 nohup "$BIN_DIR/veylith-node" \
   --mode testnet \
   --bind 127.0.0.1:8787 \
@@ -26,14 +27,31 @@ nohup "$BIN_DIR/veylith-node" \
   --data-dir "$DATA_DIR/node1" \
   > "$DATA_DIR/node1.log" 2>&1 &
 echo $! > "$PID_DIR/node1.pid"
-sleep 1
+
+FAUCET_ADDR=""
+for _ in $(seq 1 25); do
+  if [ -f "$DATA_DIR/node1.log" ]; then
+    FAUCET_ADDR="$(grep -m1 '^Faucet Float' "$DATA_DIR/node1.log" | awk '{print $NF}' || true)"
+    if [ -n "$FAUCET_ADDR" ]; then
+      break
+    fi
+  fi
+  sleep 0.2
+done
+
+NODE2_ARGS=(
+  --mode testnet
+  --bind 127.0.0.1:8788
+  --p2p-bind 127.0.0.1:9002
+  --peer 127.0.0.1:9001
+  --data-dir "$DATA_DIR/node2"
+)
+if [ -n "$FAUCET_ADDR" ]; then
+  NODE2_ARGS+=(--faucet-pubkey "$FAUCET_ADDR")
+fi
 
 nohup "$BIN_DIR/veylith-node" \
-  --mode testnet \
-  --bind 127.0.0.1:8788 \
-  --p2p-bind 127.0.0.1:9002 \
-  --peer 127.0.0.1:9001 \
-  --data-dir "$DATA_DIR/node2" \
+  "${NODE2_ARGS[@]}" \
   > "$DATA_DIR/node2.log" 2>&1 &
 echo $! > "$PID_DIR/node2.pid"
 sleep 2

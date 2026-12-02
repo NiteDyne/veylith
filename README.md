@@ -35,8 +35,8 @@ Open four terminals in the repository root:
 # Terminal 1: Validator node 1 (faucet enabled; writes faucet_key.secret.hex under --data-dir; supports --faucet-pubkey and --dns-seed)
 cargo run -p veylith-node -- --mode testnet --bind 127.0.0.1:8787 --p2p-bind 127.0.0.1:9001 --peer 127.0.0.1:9002 --enable-faucet --data-dir ./testnet-n1
 
-# Terminal 2: Validator node 2 (persists peers.json under --data-dir and syncs via P2P or /api/checkpoint)
-cargo run -p veylith-node -- --mode testnet --bind 127.0.0.1:8788 --p2p-bind 127.0.0.1:9002 --peer 127.0.0.1:9001 --data-dir ./testnet-n2
+# Terminal 2: Validator node 2 (pass --faucet-pubkey <NODE1_FAUCET_VYLTP> from Node 1's "Faucet Float" output; persists peers.json under --data-dir)
+cargo run -p veylith-node -- --mode testnet --bind 127.0.0.1:8788 --p2p-bind 127.0.0.1:9002 --peer 127.0.0.1:9001 --faucet-pubkey <NODE1_FAUCET_VYLTP> --data-dir ./testnet-n2
 
 # Terminal 3: Read-only local block explorer (http://127.0.0.1:8080)
 cargo run -p veylith-explorer -- --node 127.0.0.1:8787 --bind 127.0.0.1:8080

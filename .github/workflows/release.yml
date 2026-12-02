@@ -46,6 +46,7 @@ jobs:
           ./target/release/veylith-sim --scenario all
           ./target/release/veylith-sim --scenario stark
           ./target/release/veylith-sim --scenario fcmp
+          ./target/release/veylith-sim --scenario fuzz
           ./target/release/bsc-forensics --demo
 
       - name: Package Linux archive
@@ -121,6 +122,7 @@ jobs:
           .\target\release\veylith-sim.exe --scenario all
           .\target\release\veylith-sim.exe --scenario stark
           .\target\release\veylith-sim.exe --scenario fcmp
+          .\target\release\veylith-sim.exe --scenario fuzz
           .\target\release\bsc-forensics.exe --demo
 
       - name: Package Windows archive
