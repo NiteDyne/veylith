@@ -108,6 +108,14 @@ fn genesis_split_and_merkle_restitution_claims_and_burn() {
 
     let mut ledger = LedgerState::bootstrap(100_000_000, tree.root()).unwrap();
     assert_eq!(
+        ledger.genesis.victim_vault_motes,
+        10_000_000 * MOTES_PER_VYLT
+    );
+    assert_eq!(
+        ledger.genesis.post_mainnet_bootstrap_motes,
+        75_000_000 * MOTES_PER_VYLT
+    );
+    assert_eq!(
         ledger.genesis.victim_vault_motes
             + ledger.genesis.post_mainnet_bootstrap_motes
             + ledger.genesis.dev_stream_motes
@@ -138,7 +146,7 @@ fn genesis_split_and_merkle_restitution_claims_and_burn() {
 
     assert_eq!(ledger.restitution.finalize_unclaimed_burn(364), 0);
     let burned = ledger.restitution.finalize_unclaimed_burn(365);
-    assert_eq!(burned, 29_990_000 * MOTES_PER_VYLT);
+    assert_eq!(burned, 9_990_000 * MOTES_PER_VYLT);
     let proof_b = tree.prove(1).unwrap();
     assert_eq!(
         ledger
@@ -1833,14 +1841,14 @@ fn restitution_claim_enforces_10_90_linear_vesting_and_full_stakeability() {
     assert_eq!(vc.stakeable_motes(), amt);
     assert_eq!(vc.unlocked_motes_at(10), 1_000 * MOTES_PER_VYLT);
     assert_eq!(vc.locked_motes_at(10), 9_000 * MOTES_PER_VYLT);
-    // Halfway through 720-day vesting window (day 10 + 360 = 370): 10% + 45% = 55%.
-    assert_eq!(vc.unlocked_motes_at(370), 5_500 * MOTES_PER_VYLT);
-    assert_eq!(vc.locked_motes_at(370), 4_500 * MOTES_PER_VYLT);
-    // Full unlock at day 10 + 720 = 730.
-    assert_eq!(vc.unlocked_motes_at(730), amt);
-    assert_eq!(vc.locked_motes_at(730), 0);
+    // Halfway through 540-day vesting window (day 10 + 270 = 280): 10% + 45% = 55%.
+    assert_eq!(vc.unlocked_motes_at(280), 5_500 * MOTES_PER_VYLT);
+    assert_eq!(vc.locked_motes_at(280), 4_500 * MOTES_PER_VYLT);
+    // Full unlock at day 10 + 540 = 550.
+    assert_eq!(vc.unlocked_motes_at(550), amt);
+    assert_eq!(vc.locked_motes_at(550), 0);
     assert_eq!(
-        ledger.restitution.total_unlocked_motes_at(370),
+        ledger.restitution.total_unlocked_motes_at(280),
         5_500 * MOTES_PER_VYLT
     );
 }

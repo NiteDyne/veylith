@@ -676,7 +676,7 @@ mod tests {
         };
         let dataset = fetch_archive_dataset(
             &cfg,
-            30_000_000 * MOTES_PER_VYLT,
+            10_000_000 * MOTES_PER_VYLT,
             vec![ExcludedAddress {
                 address: team.to_owned(),
                 reason: ExclusionReason::TeamWallet,
@@ -690,12 +690,12 @@ mod tests {
         assert_eq!(audit.allocations[0].bsc_address, victim_a);
         assert_eq!(
             audit.allocations[0].allocation_motes,
-            22_500_000 * MOTES_PER_VYLT
+            7_500_000 * MOTES_PER_VYLT
         );
         assert_eq!(audit.allocations[1].bsc_address, victim_b);
         assert_eq!(
             audit.allocations[1].allocation_motes,
-            7_500_000 * MOTES_PER_VYLT
+            2_500_000 * MOTES_PER_VYLT
         );
     }
 }

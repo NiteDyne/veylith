@@ -135,7 +135,7 @@ fn run_cli() -> Result<(), String> {
             chunk_size,
             max_retries: 3,
         };
-        let fetched = fetch_archive_dataset(&cfg, 30_000_000 * MOTES_PER_VYLT, exclusions)?;
+        let fetched = fetch_archive_dataset(&cfg, 10_000_000 * MOTES_PER_VYLT, exclusions)?;
         if let Some(save_path) = save_archive_path {
             let body = serde_json::to_string_pretty(&fetched)
                 .map_err(|e| format!("serialize fetched archive: {e}"))?;

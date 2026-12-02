@@ -98,7 +98,7 @@ quint verify specs/veil_stake.qnt --max-steps=6
 ### Prototype Monetary Parameters
 
 - **Unit:** `1 VYLT = 1,000,000,000 motes` (checked integer arithmetic throughout).
-- **Genesis Split (`100,000,000 VYLT`):** `55%` fair-launch auction + protocol-owned liquidity (`35M` auction, `20M` POL), `30%` 365-day `RestitutionVault` (`10%` liquid + `90%` linear over `720` days, `100%` stakeable, unclaimed burned after Day 365), `8%` core dev (`12m` cliff + `36m` linear), `4%` ecosystem/relay grants, `2.5%` external security audits, `0.5%` transparent `OpsGasFloat`.
+- **Genesis Split (`100,000,000 VYLT`):** `75%` fair-launch auction + protocol-owned liquidity (`50M` auction, `25M` POL), `10%` 365-day `RestitutionVault` (`10%` liquid + `90%` linear over `540` days, `100%` stakeable, unclaimed burned after Day 365), `8%` core dev (`12m` cliff + `36m` linear), `4%` ecosystem/relay grants, `2.5%` external security audits, `0.5%` transparent `OpsGasFloat`.
 - **Emission & Fees:** Decaying staking emission (`4M -> 3M -> 2.25M -> 1.5M -> 1M VYLT/yr` tail) gated at `>= 80%` round participation; EIP-1559 dynamic base-fee burn (`10,000`-mote floor) + validator tips; `90%` burn / `10%` whistleblower bounty on equivocation.
 
 ---

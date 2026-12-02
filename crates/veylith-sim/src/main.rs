@@ -158,11 +158,11 @@ fn run_genesis(victim_root: [u8; 32]) {
     let ledger = LedgerState::bootstrap(100_000_000, victim_root).expect("valid genesis");
     println!("[1/5 Genesis Allocation] 100,000,000 VYLT canonical split:");
     println!(
-        "  Fair-Launch + POL(55.0%) : {} VYLT (35M batch auction + 20M paired POL)",
+        "  Fair-Launch + POL(75.0%) : {} VYLT (50M batch auction + 25M paired POL)",
         ledger.genesis.post_mainnet_bootstrap_motes / MOTES_PER_VYLT
     );
     println!(
-        "  RestitutionVault (30.0%) : {} VYLT (365-day claim, 10%/90% 24m stakeable, Day-365 burn)",
+        "  RestitutionVault (10.0%) : {} VYLT (365-day claim, 10%/90% 18m stakeable, Day-365 burn)",
         ledger.genesis.victim_vault_motes / MOTES_PER_VYLT
     );
     println!(

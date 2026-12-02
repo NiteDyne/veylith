@@ -61,9 +61,9 @@ pub const TAIL_EMISSION_VYLT: u64 = 1_000_000;
 /// Equivocation slash split: `10%` whistleblower/finder bounty, `90%` permanently burned.
 pub const SLASH_BOUNTY_BPS: u64 = 1_000;
 pub const SLASH_BURN_BPS: u64 = 9_000;
-/// Victim restitution unlock schedule: `10%` liquid at claim + `90%` linear over `720` days (24 months).
+/// Victim restitution unlock schedule: `10%` liquid at claim + `90%` linear over `540` days (18 months).
 pub const RESTITUTION_IMMEDIATE_BPS: u64 = 1_000;
-pub const RESTITUTION_VESTING_DAYS: u64 = 720;
+pub const RESTITUTION_VESTING_DAYS: u64 = 540;
 /// EIP-1559 dynamic base-fee floor (`0.00001 VYLT`) and batch utilization target (`50%` of `256` tx).
 pub const DEFAULT_MIN_BASE_FEE_MOTES: u64 = 10_000;
 pub const DEFAULT_TARGET_BATCH_TXS: usize = 128;

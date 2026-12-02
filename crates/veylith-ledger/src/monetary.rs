@@ -15,12 +15,12 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Canonical Genesis supply breakdown (55% Fair-Launch+POL / 30% Victims / 8% Dev / 4% Ecosystem / 2.5% Audit / 0.5% OpsGasFloat).
+/// Canonical Genesis supply breakdown (75% Fair-Launch+POL / 10% Victims / 8% Dev / 4% Ecosystem / 2.5% Audit / 0.5% OpsGasFloat).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisAllocation {
     pub total_motes: u64,
-    pub victim_vault_motes: u64, // 30.0% (365-day claim, Day-365 unclaimed burn)
-    pub post_mainnet_bootstrap_motes: u64, // 55.0% (35% capped auction + 20% POL)
+    pub victim_vault_motes: u64, // 10.0% (365-day claim, Day-365 unclaimed burn)
+    pub post_mainnet_bootstrap_motes: u64, // 75.0% (50% capped auction + 25% POL)
     pub dev_stream_motes: u64,   // 8.0%  (12m cliff + 36m transparent stream)
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ecosystem_infra_motes: u64, // 4.0%  (testnet rewards, ObfsBridge/seed infra, grants)
@@ -37,8 +37,8 @@ impl GenesisAllocation {
         let total_motes = total_vylt
             .checked_mul(MOTES_PER_VYLT)
             .ok_or(LedgerError::SupplyOverflow)?;
-        let victim_vault_motes = (total_motes / 1_000) * 300;
-        let post_mainnet_bootstrap_motes = (total_motes / 1_000) * 550;
+        let victim_vault_motes = (total_motes / 1_000) * 100;
+        let post_mainnet_bootstrap_motes = (total_motes / 1_000) * 750;
         let dev_stream_motes = (total_motes / 1_000) * 80;
         let ecosystem_infra_motes = (total_motes / 1_000) * 40;
         let ops_gas_float_motes = (total_motes / 1_000) * 5;
@@ -63,7 +63,7 @@ impl GenesisAllocation {
     }
 }
 
-/// 10% liquid + 90% 24-month (`720` days) linear restitution schedule; `100%` is stakeable immediately.
+/// 10% liquid + 90% 18-month (`540` days) linear restitution schedule; `100%` is stakeable immediately.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VestingClaim {
     pub leaf: [u8; 32],
@@ -74,7 +74,7 @@ pub struct VestingClaim {
 }
 
 impl VestingClaim {
-    /// Creates a restitution vesting schedule (`10%` immediate liquid, `90%` linear over `720` days).
+    /// Creates a restitution vesting schedule (`10%` immediate liquid, `90%` linear over `540` days).
     pub fn new(leaf: [u8; 32], claim_day: u64, total_motes: u64) -> Self {
         let immediate_liquid_motes = ((u128::from(total_motes)
             * u128::from(RESTITUTION_IMMEDIATE_BPS))

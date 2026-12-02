@@ -473,7 +473,7 @@ pub fn sample_archive_dataset() -> ArchiveDataset {
 
     ArchiveDataset {
         cutoff_block: 28_500_000,
-        total_restitution_motes: 30_000_000 * MOTES_PER_VYLT,
+        total_restitution_motes: 10_000_000 * MOTES_PER_VYLT,
         exclusions: vec![
             ExcludedAddress {
                 address: deployer.to_owned(),
