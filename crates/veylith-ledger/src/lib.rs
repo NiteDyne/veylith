@@ -710,27 +710,14 @@ impl LedgerState {
                 fee_motes,
                 ..
             } => {
-                if inputs.is_empty() || transparent_outputs.is_empty() {
-                    return Err(LedgerError::EmptyInputs);
-                }
-                if inputs.len() > MAX_TX_INPUTS
-                    || shielded_change.len() > MAX_TX_OUTPUTS
-                    || transparent_outputs.len() > MAX_TX_OUTPUTS
-                {
-                    return Err(LedgerError::TxBatchTooLarge);
-                }
-                let total_t_out = sum_transparent_outputs(transparent_outputs)?;
-                let total_pool_debit = total_t_out
-                    .checked_add(*fee_motes)
-                    .ok_or(LedgerError::ArithmeticOverflow)?;
-                self.shielded_pool_motes
-                    .checked_sub(total_pool_debit)
-                    .ok_or(LedgerError::ShieldedPoolUnderflow)?;
-                let mut deltas = BTreeMap::new();
-                self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
-                self.next_fee_totals(*fee_motes)?;
-                self.check_spends_stateful(*anchor_root, inputs)?;
-                self.check_outputs_unique(shielded_change)?;
+                let _ = self.prepare_unshield_stateful(
+                    tx,
+                    *anchor_root,
+                    inputs,
+                    shielded_change,
+                    transparent_outputs,
+                    *fee_motes,
+                )?;
                 Ok(())
             }
             VeyTx::Shield {
@@ -986,20 +973,11 @@ impl LedgerState {
         Ok(())
     }
 
-    fn prepare_ring_shielded_stateful(
+    fn check_ring_spends_stateful(
         &self,
-        tx: &VeyTx,
         anchor_root: [u8; 32],
         inputs: &[RingSpend],
-        outputs: &[ShieldedOutput],
-        fee_motes: u64,
-    ) -> Result<(u64, u64, u64, [u8; 32]), LedgerError> {
-        if inputs.is_empty() {
-            return Err(LedgerError::EmptyInputs);
-        }
-        if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
-            return Err(LedgerError::TxBatchTooLarge);
-        }
+    ) -> Result<(), LedgerError> {
         if !self.valid_roots.contains(&anchor_root) {
             return Err(LedgerError::UnknownAnchorRoot);
         }
@@ -1010,17 +988,14 @@ impl LedgerState {
             }
             validate_ring_spend_shape(sp)?;
         }
+        Ok(())
+    }
 
-        let new_shielded_pool = self
-            .shielded_pool_motes
-            .checked_sub(fee_motes)
-            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
-        let (new_burned_fees, new_tips) = self.next_fee_totals(fee_motes)?;
-        self.check_outputs_unique(outputs)?;
-
-        let binding = tx
-            .binding_digest()
-            .ok_or(LedgerError::InvalidBalanceProof)?;
+    fn verify_ring_spends_stateful(
+        &self,
+        inputs: &[RingSpend],
+        binding: &[u8; 32],
+    ) -> Result<(), LedgerError> {
         let mut rings: Vec<Vec<RingMember>> = Vec::with_capacity(inputs.len());
         for sp in inputs {
             let mut ring = Vec::with_capacity(sp.ring_indices.len());
@@ -1054,7 +1029,96 @@ impl LedgerState {
         if !RingSpendProof::verify_batch(&batch_items) {
             return Err(LedgerError::InvalidSpendAuthorization);
         }
+        Ok(())
+    }
+
+    fn prepare_ring_shielded_stateful(
+        &self,
+        tx: &VeyTx,
+        anchor_root: [u8; 32],
+        inputs: &[RingSpend],
+        outputs: &[ShieldedOutput],
+        fee_motes: u64,
+    ) -> Result<(u64, u64, u64, [u8; 32]), LedgerError> {
+        if inputs.is_empty() {
+            return Err(LedgerError::EmptyInputs);
+        }
+        if inputs.len() > MAX_TX_INPUTS || outputs.len() > MAX_TX_OUTPUTS {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        self.check_ring_spends_stateful(anchor_root, inputs)?;
+
+        let new_shielded_pool = self
+            .shielded_pool_motes
+            .checked_sub(fee_motes)
+            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(fee_motes)?;
+        self.check_outputs_unique(outputs)?;
+
+        let binding = tx
+            .binding_digest()
+            .ok_or(LedgerError::InvalidBalanceProof)?;
+        self.verify_ring_spends_stateful(inputs, &binding)?;
         Ok((new_shielded_pool, new_burned_fees, new_tips, binding))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_unshield_stateful(
+        &self,
+        tx: &VeyTx,
+        anchor_root: [u8; 32],
+        inputs: &[RingSpend],
+        shielded_change: &[ShieldedOutput],
+        transparent_outputs: &[TransparentOutput],
+        fee_motes: u64,
+    ) -> Result<
+        (
+            u64,
+            u64,
+            u64,
+            u64,
+            BTreeMap<[u8; 32], TransparentAccount>,
+            [u8; 32],
+        ),
+        LedgerError,
+    > {
+        if inputs.is_empty() || transparent_outputs.is_empty() {
+            return Err(LedgerError::EmptyInputs);
+        }
+        if inputs.len() > MAX_TX_INPUTS
+            || shielded_change.len() > MAX_TX_OUTPUTS
+            || transparent_outputs.len() > MAX_TX_OUTPUTS
+        {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        self.check_ring_spends_stateful(anchor_root, inputs)?;
+
+        let total_t_out = sum_transparent_outputs(transparent_outputs)?;
+        let total_pool_debit = total_t_out
+            .checked_add(fee_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let new_shielded_pool = self
+            .shielded_pool_motes
+            .checked_sub(total_pool_debit)
+            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+
+        let mut deltas = BTreeMap::new();
+        self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(fee_motes)?;
+        self.check_outputs_unique(shielded_change)?;
+
+        let binding = tx
+            .binding_digest()
+            .ok_or(LedgerError::InvalidBalanceProof)?;
+        self.verify_ring_spends_stateful(inputs, &binding)?;
+        Ok((
+            total_t_out,
+            new_shielded_pool,
+            new_burned_fees,
+            new_tips,
+            deltas,
+            binding,
+        ))
     }
 
     fn apply_ring_shielded(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
@@ -1247,35 +1311,19 @@ impl LedgerState {
         else {
             return Err(LedgerError::InvalidBalanceProof);
         };
-        if inputs.is_empty() || transparent_outputs.is_empty() {
-            return Err(LedgerError::EmptyInputs);
-        }
-        if inputs.len() > MAX_TX_INPUTS
-            || shielded_change.len() > MAX_TX_OUTPUTS
-            || transparent_outputs.len() > MAX_TX_OUTPUTS
-        {
-            return Err(LedgerError::TxBatchTooLarge);
-        }
-        let total_t_out = sum_transparent_outputs(transparent_outputs)?;
-        let total_pool_debit = total_t_out
-            .checked_add(*fee_motes)
-            .ok_or(LedgerError::ArithmeticOverflow)?;
-        let new_shielded_pool = self
-            .shielded_pool_motes
-            .checked_sub(total_pool_debit)
-            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
-
-        let mut deltas = BTreeMap::new();
-        self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
-        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
+        let (total_t_out, new_shielded_pool, new_burned_fees, new_tips, deltas, binding) = self
+            .prepare_unshield_stateful(
+                tx,
+                *anchor_root,
+                inputs,
+                shielded_change,
+                transparent_outputs,
+                *fee_motes,
+            )?;
 
         if verify_crypto {
-            let binding = tx
-                .binding_digest()
-                .ok_or(LedgerError::InvalidBalanceProof)?;
-            self.verify_spends(*anchor_root, inputs, &binding)?;
             self.verify_outputs(shielded_change)?;
-            let in_commits: Vec<ValueCommitment> = inputs.iter().map(|i| i.value_commit).collect();
+            let in_commits: Vec<ValueCommitment> = inputs.iter().map(|i| i.pseudo_commit).collect();
             let out_commits: Vec<ValueCommitment> =
                 shielded_change.iter().map(|o| o.value_commit).collect();
             if !verify_mixed_pedersen_balance(
@@ -1289,9 +1337,6 @@ impl LedgerState {
             ) {
                 return Err(LedgerError::InvalidBalanceProof);
             }
-        } else {
-            self.check_spends_stateful(*anchor_root, inputs)?;
-            self.check_outputs_unique(shielded_change)?;
         }
 
         self.shielded_pool_motes = new_shielded_pool;
@@ -1300,7 +1345,10 @@ impl LedgerState {
         for (pk, acct) in deltas {
             self.transparent_accounts.insert(pk, acct);
         }
-        self.commit_spends_and_outputs(inputs, shielded_change);
+        for sp in inputs {
+            self.spent_nullifiers.insert(sp.nullifier);
+        }
+        self.commit_outputs(shielded_change);
         Ok(())
     }
 

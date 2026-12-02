@@ -437,7 +437,7 @@ impl WalletController {
         self.send_private_motes(from, to, motes, memo)
     }
 
-    /// Returns the derived `vylt_t...` public/exchange address for `account`.
+    /// Returns the derived `VYLTP...` public/exchange address for `account`.
     pub fn public_address(&self, account: &str) -> Result<String, String> {
         let store = self
             .store
@@ -446,7 +446,7 @@ impl WalletController {
         store.get_entry(account)?.public_address()
     }
 
-    /// Unshields private notes owned by `from` into a `vylt_t...` destination (or local account alias).
+    /// Unshields private notes owned by `from` into a `VYLTP...` destination (or local account alias).
     pub fn unshield_motes(
         &self,
         from: &str,
@@ -475,7 +475,7 @@ impl WalletController {
         self.client.submit_tx(&tx)
     }
 
-    /// Parses decimal VYLT text and unshields into a public `vylt_t...` destination.
+    /// Parses decimal VYLT text and unshields into a public `VYLTP...` destination.
     pub fn unshield_decimal(
         &self,
         from: &str,
@@ -488,7 +488,7 @@ impl WalletController {
         Ok((motes, resp))
     }
 
-    /// Sends public-lane VYLT from `from`'s `vylt_t...` account to another `vylt_t...` address or alias.
+    /// Sends public-lane VYLT from `from`'s `VYLTP...` account to another `VYLTP...` address or alias.
     pub fn send_public_motes(
         &self,
         from: &str,
@@ -698,8 +698,17 @@ mod tests {
         assert_eq!(ver.amount_motes, 12_345_000_000);
 
         // Dual-lane exchange workflow: alice unshields 30 VYLT -> bob public -> bob shields 10 VYLT -> bob private.
+        let alice_stealth = ctrl
+            .accounts()
+            .into_iter()
+            .find(|(n, _)| n == "alice")
+            .map(|(_, a)| a)
+            .expect("alice account present");
+        assert!(alice_stealth.starts_with("VYLTZ"));
+        assert_eq!(alice_stealth.len(), 117);
         let bob_pub = ctrl.public_address("bob").expect("bob public address");
-        assert!(bob_pub.starts_with("vylt_t"));
+        assert!(bob_pub.starts_with("VYLTP"));
+        assert_eq!(bob_pub.len(), 66);
         ctrl.unshield_decimal("alice", &bob_pub, "30", Some(5150))
             .expect("alice unshield to bob");
         ctrl.send_public_decimal("bob", "alice", "12.5", Some(77))

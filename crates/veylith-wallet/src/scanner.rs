@@ -90,7 +90,7 @@ pub fn parse_vylt_motes(raw: &str) -> Result<u64, String> {
     Ok(total)
 }
 
-/// Parses `<view_pk_hex>:<spend_pk_hex>` or concatenated 128-char hex into `StealthAddress`.
+/// Parses native (`VYLTZ...`/`VYTZ...`) or transitional hex stealth addresses into `StealthAddress`.
 pub fn parse_stealth_address(raw: &str) -> Result<StealthAddress, String> {
     parse_stealth_address_hex(raw)
 }

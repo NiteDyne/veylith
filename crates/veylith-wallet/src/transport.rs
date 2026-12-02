@@ -1033,7 +1033,7 @@ impl RpcClient {
         self.get_json("/api/health")
     }
 
-    /// Fetches public balance, nonce, and recent transparent activity for a `vylt_t...` address.
+    /// Fetches public balance, nonce, and recent transparent activity for a `VYLTP...` (or legacy `vylt_t...`) address.
     pub fn fetch_transparent_account(
         &self,
         address: &str,

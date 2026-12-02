@@ -573,7 +573,7 @@ pub fn write_tx(w: &mut BinWriter, tx: &VeyTx) {
             w.write_bytes32(anchor_root);
             w.write_u32(inputs.len() as u32);
             for sp in inputs {
-                write_spend(w, sp);
+                write_ring_spend(w, sp);
             }
             w.write_u32(shielded_change.len() as u32);
             for out in shielded_change {
@@ -723,7 +723,7 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
             let in_len = r.read_len(MAX_TX_INPUTS)?;
             let mut inputs = Vec::with_capacity(in_len);
             for _ in 0..in_len {
-                inputs.push(read_spend(r)?);
+                inputs.push(read_ring_spend(r)?);
             }
             let chg_len = r.read_len(MAX_TX_OUTPUTS)?;
             let mut shielded_change = Vec::with_capacity(chg_len);

@@ -5,12 +5,12 @@
 
 ---
 
-## Baseline Completed in `v0.1.0-alpha` + Gate 0
+## Baseline Completed in `v0.1.0-alpha` + Gate 0 + Milestone 1
 
-- **12-Crate Rust Workspace & CI:** `unsafe_code = "forbid"` and `clippy::all = "warn"` enforced workspace-wide in `Cargo.toml`, uniform `rustfmt`, `155` unit and integration tests passing across 12 crates, plus Linux (`ubuntu-latest`) & Windows (`windows-latest`) GitHub Actions CI (`ci.yml`) and cross-platform tagged release packaging (`release.yml`).
+- **12-Crate Rust Workspace & CI:** `unsafe_code = "forbid"` and `clippy::all = "warn"` enforced workspace-wide in `Cargo.toml`, uniform `rustfmt`, `159` unit and integration tests passing across 12 crates (`veylith-sim` `17`-vector adversarial suite + `5,900`-mutation zero-panic fuzz harness), plus Linux (`ubuntu-latest`) & Windows (`windows-latest`) GitHub Actions CI (`ci.yml`) and cross-platform tagged release packaging (`release.yml`).
 - **Dual-Lane Confidential & Exchange-Ready Ledger (`veylith-crypto`, `veylith-ledger`):**
-  - Ristretto255 DKSAP-v2 stealth addresses, Pedersen `ValueCommitment`s, 64-bit `RangeProof64` Bulletproofs, 1-of-64 `triptych` ring proofs (`VeyTx::RingShielded`), unified `U` nullifier key images preventing cross-mode double-spending, ECVRF beacons, and 2..4-hop Sphinx onions.
-  - Exchange-compatible transparent account lane (`TransparentKeypair`, alpha hex `vylt_t...` addresses, `derive_child` HD sub-addresses, `VeyTx::{Transparent, Unshield, Shield}`, `memo_tag: Option<u64>`, `GET /api/account`, `GET /api/tx?digest=...`).
+  - Ristretto255 DKSAP-v2 stealth addresses, Pedersen `ValueCommitment`s, 64-bit `RangeProof64` Bulletproofs, 1-of-64 `triptych` ring proofs (`VeyTx::RingShielded` and hidden-index `RingSpend` `VeyTx::Unshield`), unified `U` nullifier key images preventing cross-mode double-spending, ECVRF beacons, and 2..4-hop Sphinx onions.
+  - Exchange-compatible transparent account lane (`TransparentKeypair`, native Crockford Base32 + 40-bit BLAKE3 checksummed `VYLTP...` / `VYTTP...` public addresses with transitional `vylt_t` parser compatibility, `derive_child` HD sub-addresses, `VeyTx::{Transparent, Unshield, Shield}`, `memo_tag: Option<u64>`, `GET /api/account`, `GET /api/tx?digest=...`).
   - Explicit `shielded_pool_motes` turnstile (`LedgerError::ShieldedPoolUnderflow`) capping net unshielded withdrawals to the shielded pool's tracked balance, plus `MixedPassthroughForbidden`.
   - Finalized monetary rules: `100,000,000 VYLT` genesis (`55%` Fair-Launch + POL, `30%` 365-day `RestitutionVault` with `10%` liquid / `90%` `720`-day linear stakeable vesting and Day-365 burn, `8%` cliff-locked core dev, `4%` ecosystem/infra, `2.5%` audit vault, `0.5%` transparent `OpsGasFloat`), decaying validator emission (`4M -> 3M -> 2.25M -> 1.5M -> 1M VYLT/yr` tail gated at `>= 80%` round participation), EIP-1559 dynamic base-fee floor (`10,000` motes) + validator tips, and `90%` burn / `10%` whistleblower slash split.
 - **Consensus, Storage & Censorship-Resistant Networking (`veylith-consensus`, `veylith-storage`, `veylith-net`, `veylith-node`):**
@@ -27,7 +27,7 @@
 
 Every privacy, consensus, and post-quantum upgrade on this roadmap **must preserve** the exchange integration surface established in `v0.1.0-alpha`:
 
-1. **Public Account Addresses & Sub-Addresses:** Canonical public keys derived deterministically or via `derive_child` HD paths for per-user CEX deposit attribution. In **Milestone 1** (strictly *before* Milestone 3 exchange staging sign-off), the unchecksummed alpha hex encoding (`vylt_t<64hex>`) upgrades to checksummed **`VYLTP...`** (Crockford Base32 + BLAKE3-40), with temporary `vylt_t` parse compatibility during Milestone 1-2 development transitions.
+1. **Public Account Addresses & Sub-Addresses:** Canonical public keys derived deterministically or via `derive_child` HD paths for per-user CEX deposit attribution. Upgraded in **Milestone 1** (completed strictly *before* Milestone 3 exchange staging sign-off) from unchecksummed alpha hex (`vylt_t<64hex>`) to checksummed **`VYLTP...`** (Crockford Base32 + BLAKE3-40), with temporary `vylt_t` parse compatibility during Milestone 1-2 development transitions.
 2. **Transparent Accounting & Replay Protection:** Plaintext `TransparentAccount { balance_motes, nonce }` and `TransparentOutput { to_pubkey, amount_motes, memo_tag }`.
 3. **Cross-Lane & Exchange RPC Endpoints:** `VeyTx::Transparent`, `VeyTx::Unshield`, and `VeyTx::Shield`, plus `GET /api/account?address=...`, `GET /api/tx?digest=...`, and `POST /api/verify_disclosure` (`PaymentDisclosureProof`).
 4. **Supply Turnstile Circuit-Breaker:** Strict conservation across `transparent_pool_motes`, `transparent_accounts`, and `shielded_pool_motes` (`ShieldedPoolUnderflow` enforcement).
@@ -58,21 +58,20 @@ All Gate 0 correctness, restart-safety, scaling, and post-Gate-0 security harden
 
 ---
 
-## Milestone 1: Shielded Privacy Closeout & Native Address Cutover (`VYLTP` / `VYLTZ`)
+## Milestone 1: Shielded Privacy Closeout & Native Address Cutover (`VYLTP` / `VYLTZ`) (Completed & Verified)
 
 1. **Hidden-Index `VeyTx::Unshield` & Finite `v1` ECC Freeze:**
-   - Upgrade `VeyTx::Unshield` inputs (`veylith-ledger`, `veylith-wallet`) from leaf-revealing `ShieldedSpend` to hidden-index `RingSpend` using the existing `1`-of-`64` Triptych implementation (`triptych.rs`) and unified `U` nullifiers, leaving `TransparentOutput` and `shielded_pool_motes` identical for exchanges.
-   - `build_preferred_private_send_tx` already defaults private transfers in `veylith-wallet` and `veylith-desktop` to `VeyTx::RingShielded` once `outputs.len() >= MIN_RING_SIZE`; freeze all further Ristretto/ECC feature engineering (no Ristretto FCMP).
-2. **Wallet Metadata & Decoy Privacy Fixes (`veylith-wallet`, `veylith-desktop`):**
-   - Implemented in `veylith-wallet/src/tx.rs`: random slot permutation in `build_canonical_two_outputs`, pure-integer recency-weighted decoy sampling in `sample_recency_weighted_index` / `pick_ring_members` (`80%` cubic recency / `20%` uniform tail), and canonical dummy/change padding in `build_unshield_tx`.
-   - Remaining Milestone 1 wallet task: add turnstile amount/timing hygiene warnings in CLI/Desktop around unshield and reshield flows.
-3. **Non-Bech32m Native Address & Retail POS QR Standard:**
-   - Adopt a native Veylith encoding distinct from Bech32m: **UPPERCASE Crockford Base32** (case-insensitive input parser normalizing `O->0` and `I/L->1`, excluding `U`, zero mid-address hyphens so double-click copy-paste stays unbroken, 100% compatible with ISO/IEC 18004 **QR Alphanumeric mode**) paired with a **40-bit domain-separated `BLAKE3` checksum (`5` bytes, `1 in 2^40` undetected random typo rate)**:
-     - **Public / Exchange Address:** `32B` pubkey + `1B` suite/version + `5B` BLAKE3-40 (`38B` -> `61` chars) prefixed **`VYLTP...`** on mainnet (`66` chars total) and **`VYTTP...`** on testnet.
-     - **Shielded `v1` Address:** `64B` DKSAP-v2 + `1B` suite/version + `5B` BLAKE3-40 (`70B` -> `112` chars) prefixed **`VYLTZ...`** on mainnet (`117` chars total) and **`VYTZ...`** on testnet (retaining transitional `vylt_t` parse tolerance only through Milestone 2).
-   - Define compact **QR-Alphanumeric POS payment URIs**: `VYLT:<ADDR>/<AMOUNT>/M<TAG>` (strictly within `0-9 A-Z $ % * + - . / :` with zero lowercase, `?`, or `=` characters so countertop and thermal-receipt QR matrices stay minimal).
-4. **Expanded Adversarial Simulation (`veylith-sim`):**
-   - Add adversarial tests for out-of-order DAG batch convergence, validator restart anti-equivocation, decoy age-distribution resistance, hidden-index `Unshield`, canonical change padding, and turnstile pool exhaustion boundaries.
+   - Upgraded `VeyTx::Unshield` inputs (`veylith-ledger`, `veylith-storage`, `veylith-wallet`, `veylith-node`) from leaf-revealing `ShieldedSpend` to hidden-index `RingSpend` using the `1`-of-`64` Triptych implementation (`triptych.rs`, `veylith.tx.unshield.v2`, binary codec v2) and unified `U` nullifiers verified across both admission and execution, while keeping `TransparentOutput`, `memo_tag`, and `shielded_pool_motes` turnstile conservation unchanged.
+   - `build_preferred_private_send_tx` defaults private transfers in `veylith-wallet` and `veylith-desktop` to `VeyTx::RingShielded` once `outputs.len() >= MIN_RING_SIZE`; further Ristretto/ECC feature engineering is frozen (no Ristretto FCMP).
+2. **Wallet Metadata, Decoy Sampling & Turnstile Hygiene (`veylith-wallet`, `veylith-desktop`):**
+   - Implemented random slot permutation in `build_canonical_two_outputs`, pure-integer recency-weighted decoy sampling in `sample_recency_weighted_index` / `pick_ring_members` (`80%` cubic recency / `20%` uniform tail), canonical dummy/change padding in `build_unshield_tx`, and deterministic turnstile timing/amount privacy warnings (`turnstile_privacy_warnings`) surfaced in wallet CLI stderr and desktop Send UI on `Unshield` / `ShieldFromPublic`.
+3. **Non-Bech32m Native Address & Retail POS QR Standard (`veylith-crypto`):**
+   - Implemented **UPPERCASE Crockford Base32** (`address.rs`, case-insensitive parser normalizing `O->0` and `I/L->1`, excluding `U`, zero mid-address hyphens so double-click copy-paste stays unbroken, 100% ISO/IEC 18004 **QR Alphanumeric mode**) with a constant-time **40-bit domain-separated `BLAKE3` checksum (`5` bytes, `1 in 2^40` undetected random typo rate)** and strict canonical zero-padding validation:
+     - **Public / Exchange Address:** `1B` suite byte (`0x01`) + `32B` pubkey + `5B` BLAKE3-40 (`38B` -> `61` chars) prefixed **`VYLTP...`** on mainnet (`66` chars total) and **`VYTTP...`** on testnet.
+     - **Shielded `v1` Address:** `1B` suite byte (`0x01`) + `64B` DKSAP-v2 + `5B` BLAKE3-40 (`70B` -> `112` chars) prefixed **`VYLTZ...`** on mainnet (`117` chars total) and **`VYTZ...`** on testnet (`116` chars), with transitional `vylt_t` parser compatibility preserved for Milestone 1-2 migration.
+   - Added compact **QR-Alphanumeric POS payment URIs (`PaymentUri` + `veylith-wallet payment-uri`)**: `VYLT:<ADDR>/<AMOUNT>/M<TAG>` restricted to `0-9 A-Z $ % * + - . / :`, alongside UTF-8 / signed-hex parser hardening across `decode_hex` and address codecs.
+4. **Expanded Adversarial Simulation & Fuzz Audit (`veylith-sim`):**
+   - Expanded `veylith-sim` to `17` deterministic attack/convergence vectors (`--scenario all`: `17/17 [BLOCKED]`) and `5,900` zero-panic fuzz mutations (`--scenario fuzz`), adding Ring `Unshield` tamper/cross-mode/MASP isolation, turnstile exhaustion bounds, two-replica out-of-order DAG batch convergence, validator restart anti-equivocation verification, decoy age distribution bounds (`newest 30% >= 2000/4000`, `oldest 50% >= 500/4000`), shuffled output slot parity, and forged `VYLTP`/`VYLTZ`/`VYLT:` rejection.
 
 ---
 

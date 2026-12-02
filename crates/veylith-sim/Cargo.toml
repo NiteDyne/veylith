@@ -15,6 +15,7 @@ veylith-net.workspace = true
 veylith-node.workspace = true
 veylith-prover.workspace = true
 veylith-storage.workspace = true
+veylith-wallet.workspace = true
 
 [lints]
 workspace = true

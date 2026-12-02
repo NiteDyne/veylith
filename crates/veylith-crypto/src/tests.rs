@@ -751,5 +751,216 @@ fn transparent_keypair_hd_derivation_address_and_schnorr_verification() {
     let zero_pt = RistrettoPoint::default().compress().to_bytes();
     let bad_addr = format_transparent_address(&zero_pt);
     assert!(parse_transparent_address(&bad_addr).is_err());
+    let bad_legacy_addr = format!("{LEGACY_TRANSPARENT_ADDR_PREFIX}{}", encode_hex(&zero_pt));
+    assert!(parse_transparent_address(&bad_legacy_addr).is_err());
     assert!(parse_transparent_address("0x1234").is_err());
+}
+
+#[test]
+fn native_crockford_addresses_checksum_padding_networks_and_pos_uris() {
+    let mut rng = DeterministicRng::from_seed(909);
+    let tkp = TransparentKeypair::generate(&mut rng);
+    let skp = StealthKeypair::generate(&mut rng);
+    let stealth = skp.address();
+
+    let pub_main = format_transparent_address(&tkp.public_key());
+    let pub_test =
+        format_transparent_address_for_network(&tkp.public_key(), AddressNetwork::Testnet);
+    let sh_main = format_stealth_address(&stealth);
+    let sh_test = format_stealth_address_for_network(&stealth, AddressNetwork::Testnet);
+
+    assert!(pub_main.starts_with(PUBLIC_ADDR_PREFIX_MAINNET));
+    assert_eq!(pub_main.len(), 66);
+    assert!(pub_test.starts_with(PUBLIC_ADDR_PREFIX_TESTNET));
+    assert_eq!(pub_test.len(), 66);
+    assert!(sh_main.starts_with(SHIELDED_ADDR_PREFIX_MAINNET));
+    assert_eq!(sh_main.len(), 117);
+    assert!(sh_test.starts_with(SHIELDED_ADDR_PREFIX_TESTNET));
+    assert_eq!(sh_test.len(), 116);
+
+    for addr in [&pub_main, &pub_test, &sh_main, &sh_test] {
+        assert!(is_qr_alphanumeric(addr));
+        assert!(!addr.contains('-'));
+        assert!(!addr.contains('U'));
+    }
+
+    assert_eq!(
+        parse_transparent_address_for_network(&pub_main, AddressNetwork::Mainnet),
+        Ok(tkp.public_key())
+    );
+    assert!(parse_transparent_address_for_network(&pub_main, AddressNetwork::Testnet).is_err());
+    assert_eq!(
+        parse_transparent_address_for_network(&pub_test, AddressNetwork::Testnet),
+        Ok(tkp.public_key())
+    );
+    assert_eq!(
+        parse_stealth_address_for_network(&sh_main, AddressNetwork::Mainnet),
+        Ok(stealth)
+    );
+    assert!(parse_stealth_address_for_network(&sh_main, AddressNetwork::Testnet).is_err());
+    assert_eq!(
+        parse_stealth_address_for_network(&sh_test, AddressNetwork::Testnet),
+        Ok(stealth)
+    );
+
+    // Crockford input tolerance: lowercase and O->0, I/L->1 on body characters (not prefix).
+    let prefix_len = PUBLIC_ADDR_PREFIX_MAINNET.len();
+    let tolerant_pub = format!(
+        "{}{}",
+        &pub_main[..prefix_len].to_ascii_lowercase(),
+        pub_main[prefix_len..]
+            .to_ascii_lowercase()
+            .replace('0', "o")
+            .replace('1', "l")
+    );
+    assert_eq!(
+        parse_transparent_address(&tolerant_pub),
+        Ok(tkp.public_key())
+    );
+
+    // Transitional legacy formats still parse in general parsers, rejected in strict network parsers.
+    let legacy_pub = format!(
+        "{LEGACY_TRANSPARENT_ADDR_PREFIX}{}",
+        encode_hex(&tkp.public_key())
+    );
+    assert_eq!(parse_transparent_address(&legacy_pub), Ok(tkp.public_key()));
+    assert!(parse_transparent_address_for_network(&legacy_pub, AddressNetwork::Mainnet).is_err());
+    let legacy_sh = format!(
+        "{}:{}",
+        encode_hex(&stealth.view_pk),
+        encode_hex(&stealth.spend_pk)
+    );
+    assert_eq!(parse_stealth_address(&legacy_sh), Ok(stealth));
+    assert!(parse_stealth_address_for_network(&legacy_sh, AddressNetwork::Mainnet).is_err());
+
+    // Reject U, mid-address hyphens, single-char typo, checksum tampering, and prefix swap.
+    let mut with_hyphen = pub_main.clone();
+    with_hyphen.insert(10, '-');
+    assert!(parse_transparent_address(&with_hyphen).is_err());
+
+    let mut with_u = pub_main.clone();
+    with_u.replace_range(10..11, "U");
+    assert!(parse_transparent_address(&with_u).is_err());
+
+    let mut typo_sh = sh_main.clone();
+    let repl = if &typo_sh[20..21] == "A" { "B" } else { "A" };
+    typo_sh.replace_range(20..21, repl);
+    assert!(parse_stealth_address(&typo_sh).is_err());
+
+    let swapped_net = format!("{PUBLIC_ADDR_PREFIX_TESTNET}{}", &pub_main[prefix_len..]);
+    assert!(parse_transparent_address(&swapped_net).is_err());
+    let swapped_sh_net = format!(
+        "{SHIELDED_ADDR_PREFIX_TESTNET}{}",
+        &sh_main[SHIELDED_ADDR_PREFIX_MAINNET.len()..]
+    );
+    assert!(parse_stealth_address(&swapped_sh_net).is_err());
+
+    // Reject non-canonical trailing Crockford padding bit on 38-byte public addresses (bit 0 of final char).
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut chars: Vec<char> = pub_main.chars().collect();
+    let last_char = chars.pop().unwrap();
+    let idx = CROCKFORD
+        .iter()
+        .position(|&c| c as char == last_char)
+        .unwrap();
+    assert_eq!(
+        idx & 1,
+        0,
+        "canonical encoder must emit zero trailing padding bit"
+    );
+    chars.push(CROCKFORD[idx ^ 1] as char);
+    let non_canonical_pub: String = chars.into_iter().collect();
+    assert!(parse_transparent_address(&non_canonical_pub).is_err());
+
+    // Reject unknown suite version byte even with recomputed checksum.
+    let mut bad_suite_raw = vec![0x02u8];
+    bad_suite_raw.extend_from_slice(&tkp.public_key());
+    let bad_dig = crate::hash32(
+        b"veylith.address.checksum.v1",
+        &[
+            PUBLIC_ADDR_PREFIX_MAINNET.as_bytes(),
+            &[0x02u8],
+            &tkp.public_key(),
+        ],
+    );
+    bad_suite_raw.extend_from_slice(&bad_dig[..5]);
+    let bad_suite_addr = format!(
+        "{PUBLIC_ADDR_PREFIX_MAINNET}{}",
+        encode_crockford_base32(&bad_suite_raw)
+    );
+    assert!(parse_transparent_address(&bad_suite_addr).is_err());
+
+    // POS QR-Alphanumeric URIs roundtrip and enforce strict syntax and checksums.
+    let uri_pub = PaymentUri {
+        target: ParsedAddress::Public {
+            network: AddressNetwork::Mainnet,
+            pubkey: tkp.public_key(),
+        },
+        amount_motes: Some(12_345_000_000),
+        memo_tag: Some(90_001),
+    };
+    let encoded_pub = uri_pub.encode();
+    assert!(is_qr_alphanumeric(&encoded_pub));
+    assert!(!encoded_pub.contains('?'));
+    assert!(!encoded_pub.contains('='));
+    assert_eq!(PaymentUri::parse(&encoded_pub), Ok(uri_pub));
+
+    let uri_sh = PaymentUri {
+        target: ParsedAddress::Shielded {
+            network: AddressNetwork::Testnet,
+            address: stealth,
+        },
+        amount_motes: Some(500_000_000),
+        memo_tag: None,
+    };
+    let encoded_sh = uri_sh.encode();
+    assert!(is_qr_alphanumeric(&encoded_sh));
+    assert_eq!(PaymentUri::parse(&encoded_sh), Ok(uri_sh));
+
+    let uri_bare = PaymentUri {
+        target: ParsedAddress::Public {
+            network: AddressNetwork::Testnet,
+            pubkey: tkp.public_key(),
+        },
+        amount_motes: None,
+        memo_tag: Some(42),
+    };
+    assert_eq!(PaymentUri::parse(&uri_bare.encode()), Ok(uri_bare));
+
+    assert!(PaymentUri::parse(&format!("VYLT:{legacy_pub}/10")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/0")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/+10")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/10.")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/.5")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/1.1234567890")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/M42/10")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}?amount=10")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/1/2")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{pub_main}/M1/M2")).is_err());
+}
+
+#[test]
+fn non_ascii_and_signed_hex_inputs_never_panic() {
+    let split128 = format!("{}\u{00E9}{}", "a".repeat(63), "b".repeat(63));
+    assert_eq!(split128.len(), 128);
+    assert!(!split128.is_char_boundary(64));
+
+    let cases = [
+        "\u{FFFD}\u{FFFD}",
+        "\u{00E9}x",
+        "\u{00E9}\u{00E9}",
+        "+a",
+        "0x+a",
+        "0X+a",
+        &split128,
+    ];
+    for raw in cases {
+        assert_eq!(decode_hex(raw), None);
+        assert_eq!(decode_hex32(raw), None);
+        assert!(parse_transparent_address(raw).is_err());
+        assert!(parse_stealth_address(raw).is_err());
+        let uri = format!("VYLT:{raw}");
+        assert!(PaymentUri::parse(&uri).is_err());
+    }
 }

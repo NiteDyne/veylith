@@ -447,7 +447,7 @@ impl LedgerStore for RedbLedgerStore {
                 .map_err(map_redb_err)?;
             for tx in txs {
                 match tx {
-                    VeyTx::Shielded { inputs, .. } | VeyTx::Unshield { inputs, .. } => {
+                    VeyTx::Shielded { inputs, .. } => {
                         for sp in inputs {
                             nf_tbl
                                 .insert(sp.nullifier.as_slice(), 1u8)
@@ -463,7 +463,7 @@ impl LedgerStore for RedbLedgerStore {
                                 .map_err(map_redb_err)?;
                         }
                     }
-                    VeyTx::RingShielded { inputs, .. } => {
+                    VeyTx::RingShielded { inputs, .. } | VeyTx::Unshield { inputs, .. } => {
                         for sp in inputs {
                             nf_tbl
                                 .insert(sp.nullifier.as_slice(), 1u8)

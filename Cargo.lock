@@ -3500,6 +3500,7 @@ dependencies = [
  "veylith-node",
  "veylith-prover",
  "veylith-storage",
+ "veylith-wallet",
 ]
 
 [[package]]

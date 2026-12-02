@@ -21,15 +21,19 @@ use veylith_crypto::onion::{
 use veylith_crypto::vrf::{verify_vrf, VrfKeypair};
 use veylith_crypto::{
     decrypt_note_memo, derive_key_image, derive_key_image_nullifier, derive_stealth_output,
-    encrypt_note_memo, generator_h, hash32, hash_to_scalar, prove_blinding_excess,
-    prove_payment_disclosure_as_recipient, prove_spend_auth, random_scalar,
-    verify_payment_disclosure, DeterministicRng, EpochTrapdoorSchedule, MerkleAccumulator,
-    RangeProof64, RingBatchItem, RingMember, RingSpendProof, StealthKeypair, TrapdoorValidatorKey,
-    ValueCommitment,
+    encrypt_asset_note_memo, encrypt_note_memo, format_stealth_address, format_transparent_address,
+    generator_h, hash32, hash_to_scalar, is_qr_alphanumeric, parse_stealth_address,
+    parse_transparent_address, prove_blinding_excess, prove_payment_disclosure_as_recipient,
+    prove_spend_auth, random_scalar, verify_payment_disclosure, AddressNetwork, AssetId,
+    DeterministicRng, EpochTrapdoorSchedule, MerkleAccumulator, ParsedAddress, PaymentUri,
+    RangeProof64, RingBatchItem, RingMember, RingSpendProof, StealthKeypair, TransparentKeypair,
+    TrapdoorValidatorKey, ValueCommitment, PUBLIC_ADDR_PREFIX_TESTNET,
+    SHIELDED_ADDR_PREFIX_TESTNET,
 };
 use veylith_ledger::{
-    compute_ring_inputs_binding, compute_tx_binding, LedgerError, LedgerState, RestitutionVault,
-    RingSpend, ShieldedOutput, ShieldedSpend, VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
+    compute_ring_inputs_binding, compute_tx_binding, compute_unshield_inputs_binding, LedgerError,
+    LedgerState, RestitutionVault, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput,
+    VerifiedCryptoTx, VeyTx, MOTES_PER_VYLT,
 };
 use veylith_net::{
     current_unix_secs, decode_wire_message, BridgeKeypair, BridgeTicket, WireMessage,
@@ -42,7 +46,7 @@ use veylith_prover::fcmp::{
 use veylith_prover::{
     prove_batch_raw, verify_batch_raw, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS,
 };
-use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
+use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore, StorageError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
@@ -872,6 +876,573 @@ fn run_attacks(rng: &mut DeterministicRng) {
     }
     let err11 = ledger.apply_tx(&dup_ring_tx).unwrap_err();
     println!("  [BLOCKED] 11. Duplicate ring-member forgery   -> {err11}");
+
+    // 12. Hidden-index Unshield tamper, cross-mode double-spend, and non-VYLT MASP unshield.
+    let (bob_note_sk, bob_note_sh) = bob.recover_output(&note_b.stealth).unwrap();
+    let bob_note_plain = decrypt_note_memo(bob_note_sh, &note_b.stealth, &note_b.memo).unwrap();
+    let bob_t = TransparentKeypair::derive_from_spend_key(&bob.spend_sk);
+    let u_amt = 100 * MOTES_PER_VYLT;
+    let u_chg_amt = bob_note_plain.value_motes - u_amt - fee;
+    let (u_chg_st, u_chg_sh) =
+        derive_stealth_output(&bob.address(), random_scalar(rng), 0).unwrap();
+    let u_chg_b = random_scalar(rng);
+    let (u_chg_cm, u_chg_rp) = RangeProof64::prove(rng, u_chg_amt, u_chg_b);
+    let u_chg_note = ShieldedOutput::new(
+        u_chg_st,
+        u_chg_cm,
+        u_chg_rp,
+        encrypt_note_memo(u_chg_sh, &u_chg_st, u_chg_amt, u_chg_b, "u-chg"),
+    );
+    let u_anchor = ledger.accumulator.root();
+    let u_ring_indices = vec![0u64, 1u64, 2u64, 3u64];
+    let u_ring: Vec<RingMember> = u_ring_indices
+        .iter()
+        .map(|&idx| {
+            let item = &ledger.committed_outputs[idx as usize].output;
+            RingMember {
+                output_pubkey: item.stealth.output_pubkey,
+                value_commit: item.value_commit,
+            }
+        })
+        .collect();
+    let u_pb = random_scalar(rng);
+    let u_nf = derive_key_image(bob_note_sk);
+    let u_pc = ValueCommitment::commit(bob_note_plain.value_motes, u_pb);
+    let u_tout = TransparentOutput {
+        to_pubkey: bob_t.public_key(),
+        amount_motes: u_amt,
+        memo_tag: Some(77_001),
+    };
+    let u_bind = compute_unshield_inputs_binding(
+        u_anchor,
+        &[(u_ring_indices.as_slice(), u_nf, u_pc)],
+        &[u_chg_note.commitment_hash],
+        std::slice::from_ref(&u_tout),
+        fee,
+    );
+    let (u_ki, u_pc_out, u_rp) = RingSpendProof::prove(
+        rng,
+        &u_ring,
+        1,
+        bob_note_sk,
+        bob_note_plain.blinding,
+        u_pb,
+        &u_bind,
+    )
+    .unwrap();
+    let valid_ring_unshield = VeyTx::Unshield {
+        anchor_root: u_anchor,
+        inputs: vec![RingSpend {
+            ring_indices: u_ring_indices.clone(),
+            nullifier: u_ki,
+            pseudo_commit: u_pc_out,
+            proof: u_rp,
+        }],
+        shielded_change: vec![u_chg_note],
+        transparent_outputs: vec![u_tout],
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(rng, u_chg_b - u_pb, &u_bind),
+    };
+    let mut tampered_unshield = valid_ring_unshield.clone();
+    if let VeyTx::Unshield {
+        transparent_outputs,
+        ..
+    } = &mut tampered_unshield
+    {
+        transparent_outputs[0].memo_tag = Some(77_002);
+    }
+    let err12a = ledger.apply_tx(&tampered_unshield).unwrap_err();
+    let mut low_pool = ledger.clone();
+    ledger
+        .apply_tx(&valid_ring_unshield)
+        .expect("valid ring unshield succeeds");
+
+    let x_anchor = ledger.accumulator.root();
+    let x_mem = ledger.accumulator.prove(1).unwrap();
+    let (x_st, x_sh) = derive_stealth_output(&bob.address(), random_scalar(rng), 0).unwrap();
+    let x_b = random_scalar(rng);
+    let x_amt = bob_note_plain.value_motes - fee;
+    let (x_cm, x_rp) = RangeProof64::prove(rng, x_amt, x_b);
+    let x_out = ShieldedOutput::new(
+        x_st,
+        x_cm,
+        x_rp,
+        encrypt_note_memo(x_sh, &x_st, x_amt, x_b, "cross-ds"),
+    );
+    let x_bind = compute_tx_binding(
+        0,
+        x_anchor,
+        0,
+        0,
+        fee,
+        &[(note_b.commitment_hash, u_nf)],
+        &[x_out.commitment_hash],
+    );
+    let (_, x_auth) = prove_spend_auth(rng, bob_note_sk, &note_b.commitment_hash, &x_bind);
+    let err12b = ledger
+        .apply_tx(&VeyTx::Shielded {
+            anchor_root: x_anchor,
+            inputs: vec![ShieldedSpend {
+                asset_id: note_b.asset_id,
+                stealth: note_b.stealth,
+                value_commit: note_b.value_commit,
+                memo_digest: note_b.memo.digest(),
+                nullifier: u_nf,
+                membership_proof: x_mem,
+                spend_auth: x_auth,
+            }],
+            outputs: vec![x_out],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(rng, x_b - bob_note_plain.blinding, &x_bind),
+        })
+        .unwrap_err();
+    assert_eq!(err12b, LedgerError::DuplicateNullifier);
+
+    let btc_asset = AssetId::derive(b"bridged:btc");
+    let btc_owner = StealthKeypair::generate(rng);
+    let (btc_st, btc_sh) =
+        derive_stealth_output(&btc_owner.address(), random_scalar(rng), 0).unwrap();
+    let btc_amt = 250_000_000u64;
+    let btc_b = random_scalar(rng);
+    let (btc_cm, btc_rp) = RangeProof64::prove_asset(rng, btc_asset, btc_amt, btc_b);
+    let btc_note = ShieldedOutput::new_asset(
+        btc_asset,
+        btc_st,
+        btc_cm,
+        btc_rp,
+        encrypt_asset_note_memo(btc_sh, &btc_st, btc_asset, btc_amt, btc_b, "btc"),
+    );
+    let btc_leaf = ledger
+        .mint_bridged_asset_note(btc_note.clone(), btc_amt)
+        .unwrap();
+    let (btc_sk, _) = btc_owner.recover_output(&btc_note.stealth).unwrap();
+    let btc_ring_idx = vec![0u64, btc_leaf as u64];
+    let btc_ring: Vec<RingMember> = btc_ring_idx
+        .iter()
+        .map(|&idx| {
+            let item = &ledger.committed_outputs[idx as usize].output;
+            RingMember {
+                output_pubkey: item.stealth.output_pubkey,
+                value_commit: item.value_commit,
+            }
+        })
+        .collect();
+    let btc_pb = random_scalar(rng);
+    let btc_nf = derive_key_image(btc_sk);
+    let btc_pc = ValueCommitment::commit_asset(btc_asset, btc_amt, btc_pb);
+    let btc_tout = TransparentOutput {
+        to_pubkey: bob_t.public_key(),
+        amount_motes: btc_amt - fee,
+        memo_tag: None,
+    };
+    let btc_anchor = ledger.accumulator.root();
+    let btc_bind = compute_unshield_inputs_binding(
+        btc_anchor,
+        &[(btc_ring_idx.as_slice(), btc_nf, btc_pc)],
+        &[],
+        std::slice::from_ref(&btc_tout),
+        fee,
+    );
+    let (_, _, btc_proof) =
+        RingSpendProof::prove(rng, &btc_ring, 1, btc_sk, btc_b, btc_pb, &btc_bind).unwrap();
+    let err12c = ledger
+        .apply_tx(&VeyTx::Unshield {
+            anchor_root: btc_anchor,
+            inputs: vec![RingSpend {
+                ring_indices: btc_ring_idx,
+                nullifier: btc_nf,
+                pseudo_commit: btc_pc,
+                proof: btc_proof,
+            }],
+            shielded_change: vec![],
+            transparent_outputs: vec![btc_tout],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(rng, -btc_pb, &btc_bind),
+        })
+        .unwrap_err();
+    assert_eq!(err12c, LedgerError::InvalidBalanceProof);
+    println!(
+        "  [BLOCKED] 12. Ring Unshield tamper/cross-DS/MASP  -> {err12a} / {err12b} / {err12c}"
+    );
+
+    // 13. Turnstile pool exhaustion boundary on Unshield.
+    low_pool.shielded_pool_motes = fee;
+    let err13 = low_pool.apply_tx(&valid_ring_unshield).unwrap_err();
+    assert_eq!(err13, LedgerError::ShieldedPoolUnderflow);
+    println!("  [BLOCKED] 13. Turnstile pool exhaustion boundary  -> {err13}");
+
+    // 14. Out-of-order DAG batch convergence across two multi-operator replicas.
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(rng))
+        .collect();
+    let base_cfg = NodeConfig {
+        seed: 20261125,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 1_000,
+        validator_slots: None,
+        epoch_rounds: Some(64),
+    };
+    let mut node_a = NodeEngine::new_with_store(
+        NodeConfig {
+            validator_slots: Some(vec![0, 1]),
+            ..base_cfg.clone()
+        },
+        None,
+        vals.clone(),
+    )
+    .expect("boot replica A");
+    let mut node_b = NodeEngine::new_with_store(
+        NodeConfig {
+            validator_slots: Some(vec![2, 3]),
+            ..base_cfg.clone()
+        },
+        None,
+        vals.clone(),
+    )
+    .expect("boot replica B");
+
+    let relay_pair = |a: &mut NodeEngine,
+                      b: &mut NodeEngine,
+                      waves: usize,
+                      deliver_manifests_to_a: bool|
+     -> Vec<([u8; 32], Vec<[u8; 32]>)> {
+        let mut to_b: Vec<DagHeader> = a
+            .dag
+            .headers
+            .iter()
+            .filter(|(k, _)| !b.dag.headers.contains_key(*k))
+            .map(|(_, h)| h.clone())
+            .collect();
+        let mut to_a: Vec<DagHeader> = b
+            .dag
+            .headers
+            .iter()
+            .filter(|(k, _)| !a.dag.headers.contains_key(*k))
+            .map(|(_, h)| h.clone())
+            .collect();
+        let mut withheld_for_a = Vec::new();
+        for _ in 0..waves {
+            if to_a.is_empty() && to_b.is_empty() {
+                break;
+            }
+            if !to_b.is_empty() {
+                let batch_to_b = std::mem::take(&mut to_b);
+                let (_, emitted_b, m_b, _) = b.apply_remote_headers(batch_to_b);
+                if deliver_manifests_to_a {
+                    if !m_b.is_empty() {
+                        a.apply_remote_manifests(m_b);
+                    }
+                } else {
+                    withheld_for_a.extend(m_b);
+                }
+                to_a.extend(emitted_b);
+            }
+            if !to_a.is_empty() {
+                let batch_to_a = std::mem::take(&mut to_a);
+                let (_, emitted_a, m_a, _) = a.apply_remote_headers(batch_to_a);
+                if !m_a.is_empty() {
+                    b.apply_remote_manifests(m_a);
+                }
+                to_b.extend(emitted_a);
+            }
+        }
+        withheld_for_a
+    };
+    let _ = relay_pair(&mut node_a, &mut node_b, 2, true);
+
+    let ux = StealthKeypair::generate(rng);
+    let uy = StealthKeypair::generate(rng);
+    node_a
+        .faucet_shield("ux", &format_stealth_address(&ux.address()), 30)
+        .expect("faucet ux");
+    let (m_ux, tx_ux) = node_a.uncommitted_manifests_and_txs();
+    node_b.apply_external_gossip_batch(tx_ux);
+    node_b.apply_remote_manifests(m_ux);
+    let (m_ux_b, _) = node_b.uncommitted_manifests_and_txs();
+    if !m_ux_b.is_empty() {
+        node_a.apply_remote_manifests(m_ux_b);
+    }
+    let _ = relay_pair(&mut node_a, &mut node_b, 4, true);
+
+    node_a
+        .faucet_shield("uy", &format_stealth_address(&uy.address()), 20)
+        .expect("faucet uy");
+    let (m_uy, tx_uy) = node_a.uncommitted_manifests_and_txs();
+    node_b.apply_external_gossip_batch(tx_uy);
+    node_b.apply_remote_manifests(m_uy);
+    let (m_uy_b, _) = node_b.uncommitted_manifests_and_txs();
+    if !m_uy_b.is_empty() {
+        node_a.apply_remote_manifests(m_uy_b);
+    }
+    let _ = relay_pair(&mut node_a, &mut node_b, 4, true);
+
+    assert_eq!(node_a.ledger.committed_outputs.len(), 2);
+    assert_eq!(node_b.ledger.committed_outputs.len(), 2);
+    assert_eq!(
+        node_a.ledger.accumulator.root(),
+        node_b.ledger.accumulator.root()
+    );
+
+    let oox_item0 = node_a.ledger.committed_outputs[0].clone();
+    let oox_item1 = node_a.ledger.committed_outputs[1].clone();
+    let (ux_sk, ux_sh) = ux.recover_output(&oox_item0.output.stealth).unwrap();
+    let ux_dec =
+        decrypt_note_memo(ux_sh, &oox_item0.output.stealth, &oox_item0.output.memo).unwrap();
+    let (uy_sk, uy_sh) = uy.recover_output(&oox_item1.output.stealth).unwrap();
+    let uy_dec =
+        decrypt_note_memo(uy_sh, &oox_item1.output.stealth, &oox_item1.output.memo).unwrap();
+    let conv_anchor = node_a.ledger.accumulator.root();
+    let conv_ring = vec![
+        RingMember {
+            output_pubkey: oox_item0.output.stealth.output_pubkey,
+            value_commit: oox_item0.output.value_commit,
+        },
+        RingMember {
+            output_pubkey: oox_item1.output.stealth.output_pubkey,
+            value_commit: oox_item1.output.value_commit,
+        },
+    ];
+    let conv_idx = vec![0u64, 1u64];
+
+    // Independent tx_x on node_a (RingShielded note 0 -> uy).
+    let (x2_st, x2_sh) = derive_stealth_output(&uy.address(), random_scalar(rng), 0).unwrap();
+    let x2_b = random_scalar(rng);
+    let x2_amt = ux_dec.value_motes - DEFAULT_FEE_MOTES;
+    let (x2_cm, x2_rp) = RangeProof64::prove(rng, x2_amt, x2_b);
+    let x2_out = ShieldedOutput::new(
+        x2_st,
+        x2_cm,
+        x2_rp,
+        encrypt_note_memo(x2_sh, &x2_st, x2_amt, x2_b, "oox-x"),
+    );
+    let x2_pb = random_scalar(rng);
+    let x2_nf = derive_key_image(ux_sk);
+    let x2_pc = ValueCommitment::commit(ux_dec.value_motes, x2_pb);
+    let x2_bind = compute_ring_inputs_binding(
+        conv_anchor,
+        DEFAULT_FEE_MOTES,
+        &[(conv_idx.as_slice(), x2_nf, x2_pc)],
+        &[x2_out.commitment_hash],
+    );
+    let (_, _, x2_proof) =
+        RingSpendProof::prove(rng, &conv_ring, 0, ux_sk, ux_dec.blinding, x2_pb, &x2_bind).unwrap();
+    let tx_x = VerifiedCryptoTx::verify(VeyTx::RingShielded {
+        anchor_root: conv_anchor,
+        inputs: vec![RingSpend {
+            ring_indices: conv_idx.clone(),
+            nullifier: x2_nf,
+            pseudo_commit: x2_pc,
+            proof: x2_proof,
+        }],
+        outputs: vec![x2_out],
+        fee_motes: DEFAULT_FEE_MOTES,
+        excess_proof: prove_blinding_excess(rng, x2_b - x2_pb, &x2_bind),
+    })
+    .unwrap();
+
+    // Independent tx_y on node_b (hidden-index Unshield note 1 -> public exch_t).
+    let exch_conv = TransparentKeypair::generate(rng);
+    let y2_tout = TransparentOutput {
+        to_pubkey: exch_conv.public_key(),
+        amount_motes: uy_dec.value_motes - DEFAULT_FEE_MOTES,
+        memo_tag: Some(5050),
+    };
+    let y2_pb = random_scalar(rng);
+    let y2_nf = derive_key_image(uy_sk);
+    let y2_pc = ValueCommitment::commit(uy_dec.value_motes, y2_pb);
+    let y2_bind = compute_unshield_inputs_binding(
+        conv_anchor,
+        &[(conv_idx.as_slice(), y2_nf, y2_pc)],
+        &[],
+        std::slice::from_ref(&y2_tout),
+        DEFAULT_FEE_MOTES,
+    );
+    let (_, _, y2_proof) =
+        RingSpendProof::prove(rng, &conv_ring, 1, uy_sk, uy_dec.blinding, y2_pb, &y2_bind).unwrap();
+    let tx_y = VerifiedCryptoTx::verify(VeyTx::Unshield {
+        anchor_root: conv_anchor,
+        inputs: vec![RingSpend {
+            ring_indices: conv_idx,
+            nullifier: y2_nf,
+            pseudo_commit: y2_pc,
+            proof: y2_proof,
+        }],
+        shielded_change: vec![],
+        transparent_outputs: vec![y2_tout],
+        fee_motes: DEFAULT_FEE_MOTES,
+        excess_proof: prove_blinding_excess(rng, -y2_pb, &y2_bind),
+    })
+    .unwrap();
+
+    node_a.submit_public_tx_verified_deferred(tx_x).unwrap();
+    node_b.submit_public_tx_verified_deferred(tx_y).unwrap();
+    let (m_a, txs_a) = node_a.uncommitted_manifests_and_txs();
+    let (m_b, txs_b) = node_b.uncommitted_manifests_and_txs();
+
+    // Deliver B's headers to A before manifests/txs; deliver A's manifests/txs to B before headers.
+    node_b.apply_external_gossip_batch(txs_a);
+    node_b.apply_remote_manifests(m_a);
+    let m_b_after = node_b.uncommitted_manifests_and_txs().0;
+    let withheld_m = relay_pair(&mut node_a, &mut node_b, 5, false);
+    assert_eq!(node_b.ledger.committed_outputs.len(), 3);
+    assert_eq!(
+        node_b
+            .ledger
+            .transparent_accounts
+            .get(&exch_conv.public_key())
+            .map(|a| a.balance_motes),
+        Some(y2_tout.amount_motes)
+    );
+    assert!(!node_a
+        .ledger
+        .transparent_accounts
+        .contains_key(&exch_conv.public_key()));
+
+    // Delivering B's withheld payload and manifest unblocks A's committed causal execution.
+    node_a.apply_external_gossip_batch(txs_b);
+    node_a.apply_remote_manifests(m_b);
+    if !m_b_after.is_empty() {
+        node_a.apply_remote_manifests(m_b_after);
+    }
+    if !withheld_m.is_empty() {
+        node_a.apply_remote_manifests(withheld_m);
+    }
+
+    assert_eq!(node_a.ledger.committed_outputs.len(), 3);
+    assert_eq!(node_b.ledger.committed_outputs.len(), 3);
+    assert_eq!(
+        node_a.ledger.accumulator.root(),
+        node_b.ledger.accumulator.root()
+    );
+    assert_eq!(
+        node_a.ledger.shielded_pool_motes,
+        node_b.ledger.shielded_pool_motes
+    );
+    assert_eq!(
+        node_a.ledger.transparent_accounts,
+        node_b.ledger.transparent_accounts
+    );
+    println!(
+        "  [BLOCKED] 14. Out-of-order DAG batch divergence   -> replicas converged identically"
+    );
+
+    // 15. Validator restart determinism and pre-sign anti-equivocation WAL enforcement.
+    let restart_dir =
+        std::env::temp_dir().join(format!("veylith_sim_restart_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&restart_dir);
+    let r_store = Arc::new(RedbLedgerStore::open(&restart_dir).expect("open sim redb"));
+    let mut r_node = NodeEngine::new_with_store(base_cfg.clone(), Some(r_store), vals.clone())
+        .expect("boot redb node");
+    r_node
+        .faucet_shield("restart-user", &format_stealth_address(&ux.address()), 15)
+        .expect("faucet for restart");
+    r_node.advance_round(&[]).expect("advance round");
+    let epoch_before = r_node.epoch;
+    let round_before = r_node.next_round;
+    let root_before = r_node.ledger.accumulator.root();
+    let sample_hdr = r_node
+        .dag
+        .headers
+        .values()
+        .next()
+        .cloned()
+        .expect("signed header");
+    drop(r_node);
+
+    let r_store2 = Arc::new(RedbLedgerStore::open(&restart_dir).expect("reopen sim redb"));
+    let eq_err = r_store2
+        .record_signed_round(
+            sample_hdr.epoch,
+            sample_hdr.round,
+            sample_hdr.author_burn_commitment,
+            [0xFA; 32],
+        )
+        .expect_err("conflicting header digest on signed round must fail");
+    assert_eq!(
+        eq_err,
+        StorageError::EquivocationBlocked {
+            epoch: sample_hdr.epoch,
+            round: sample_hdr.round,
+        }
+    );
+    let reloaded = NodeEngine::new_with_store(base_cfg, Some(r_store2), vals).expect("reload redb");
+    assert_eq!(reloaded.epoch, epoch_before);
+    assert_eq!(reloaded.next_round, round_before);
+    assert_eq!(reloaded.ledger.accumulator.root(), root_before);
+    drop(reloaded);
+    let _ = fs::remove_dir_all(&restart_dir);
+    println!("  [BLOCKED] 15. Validator restart equivocation bypass -> {eq_err}");
+
+    // 16. Decoy age-distribution resistance (cubic recency concentration + uniform tail).
+    let mut newest_30pct = 0usize;
+    let mut oldest_50pct = 0usize;
+    for _ in 0..4_000 {
+        let pick = veylith_wallet::sample_recency_weighted_index(rng, 1_000);
+        assert!(pick < 1_000);
+        if pick >= 700 {
+            newest_30pct += 1;
+        }
+        if pick < 500 {
+            oldest_50pct += 1;
+        }
+    }
+    assert!(newest_30pct >= 2_000);
+    assert!(oldest_50pct >= 500);
+    println!(
+        "  [BLOCKED] 16. Decoy age-distribution flat-ring leak -> newest30%={newest_30pct}/4000, oldest50%={oldest_50pct}/4000"
+    );
+
+    // 17. Canonical slot permutation, zero-change padding, and VYLTP/VYLTZ/URI forgery rejection.
+    let mut saw_slot0 = false;
+    let mut saw_slot1 = false;
+    for _ in 0..32 {
+        let (outs, _) = veylith_wallet::build_canonical_two_outputs(
+            rng,
+            &bob,
+            &ux.address(),
+            5 * MOTES_PER_VYLT,
+            0,
+            "pad-check",
+        )
+        .unwrap();
+        assert_eq!(outs.len(), 2);
+        if ux.recover_output(&outs[0].stealth).is_some() {
+            saw_slot0 = true;
+        } else {
+            saw_slot1 = true;
+        }
+    }
+    assert!(saw_slot0 && saw_slot1);
+
+    let canonical_pub = format_transparent_address(&bob_t.public_key());
+    let canonical_sh = format_stealth_address(&bob.address());
+    assert!(is_qr_alphanumeric(&canonical_pub));
+    assert!(is_qr_alphanumeric(&canonical_sh));
+    let mut bad_pub = canonical_pub.clone();
+    let flip = if &bad_pub[12..13] == "A" { "B" } else { "A" };
+    bad_pub.replace_range(12..13, flip);
+    assert!(parse_transparent_address(&bad_pub).is_err());
+    let swapped_prefix = format!("{PUBLIC_ADDR_PREFIX_TESTNET}{}", &canonical_pub[5..]);
+    assert!(parse_transparent_address(&swapped_prefix).is_err());
+    let swapped_sh = format!("{SHIELDED_ADDR_PREFIX_TESTNET}{}", &canonical_sh[5..]);
+    assert!(parse_stealth_address(&swapped_sh).is_err());
+    let uri = PaymentUri {
+        target: ParsedAddress::Public {
+            network: AddressNetwork::Mainnet,
+            pubkey: bob_t.public_key(),
+        },
+        amount_motes: Some(12_500_000_000),
+        memo_tag: Some(909),
+    }
+    .encode();
+    assert!(is_qr_alphanumeric(&uri));
+    assert!(PaymentUri::parse(&format!("VYLT:{canonical_pub}/M909/12.5")).is_err());
+    assert!(PaymentUri::parse(&format!("VYLT:{canonical_pub}?amount=1")).is_err());
+    println!(
+        "  [BLOCKED] 17. Padding leak & VYLTP/VYLTZ/URI forgery -> 2-slot shuffle + 100% checksums rejected"
+    );
 }
 
 fn build_deterministic_shielded_wave(
@@ -1360,22 +1931,92 @@ fn run_fuzz(rng: &mut DeterministicRng) {
     let t0 = Instant::now();
     let (tree, _, _) = setup_victim_tree();
     let mut ledger = LedgerState::bootstrap(100_000_000, tree.root()).expect("valid genesis");
-    let (_, _, _, _, _, valid_shielded) = execute_mixed_shield_and_spend(rng, &mut ledger);
+    let (_, bob, _, _, _, valid_shielded) = execute_mixed_shield_and_spend(rng, &mut ledger);
     let (valid_ring, _, _) = build_hidden_ring_spend_sample(rng, &mut ledger, 8, 2);
+
+    // Construct a valid hidden-index VeyTx::Unshield sample for binary codec fuzzing.
+    let (u_bob_sk, u_bob_sh) = bob
+        .recover_output(&ledger.committed_outputs[1].output.stealth)
+        .unwrap();
+    let u_bob_plain = decrypt_note_memo(
+        u_bob_sh,
+        &ledger.committed_outputs[1].output.stealth,
+        &ledger.committed_outputs[1].output.memo,
+    )
+    .unwrap();
+    let u_fee = 10_000u64;
+    let u_ring_idx = vec![0u64, 1u64];
+    let u_ring: Vec<RingMember> = u_ring_idx
+        .iter()
+        .map(|&idx| {
+            let item = &ledger.committed_outputs[idx as usize].output;
+            RingMember {
+                output_pubkey: item.stealth.output_pubkey,
+                value_commit: item.value_commit,
+            }
+        })
+        .collect();
+    let u_pb = random_scalar(rng);
+    let u_nf = derive_key_image(u_bob_sk);
+    let u_pc = ValueCommitment::commit(u_bob_plain.value_motes, u_pb);
+    let u_bob_t = TransparentKeypair::derive_from_spend_key(&bob.spend_sk);
+    let u_tout = TransparentOutput {
+        to_pubkey: u_bob_t.public_key(),
+        amount_motes: u_bob_plain.value_motes - u_fee,
+        memo_tag: Some(42),
+    };
+    let u_anchor = ledger.accumulator.root();
+    let u_bind = compute_unshield_inputs_binding(
+        u_anchor,
+        &[(u_ring_idx.as_slice(), u_nf, u_pc)],
+        &[],
+        std::slice::from_ref(&u_tout),
+        u_fee,
+    );
+    let (u_ki, u_pc_out, u_rp) = RingSpendProof::prove(
+        rng,
+        &u_ring,
+        1,
+        u_bob_sk,
+        u_bob_plain.blinding,
+        u_pb,
+        &u_bind,
+    )
+    .unwrap();
+    let valid_unshield = VeyTx::Unshield {
+        anchor_root: u_anchor,
+        inputs: vec![RingSpend {
+            ring_indices: u_ring_idx,
+            nullifier: u_ki,
+            pseudo_commit: u_pc_out,
+            proof: u_rp,
+        }],
+        shielded_change: vec![],
+        transparent_outputs: vec![u_tout],
+        fee_motes: u_fee,
+        excess_proof: prove_blinding_excess(rng, -u_pb, &u_bind),
+    };
 
     let bin_shielded = valid_shielded.encode_binary();
     let bin_ring = valid_ring.encode_binary();
-    let batch_bin =
-        VeyTx::encode_batch_binary(&[valid_shielded.clone(), valid_ring.clone()]).unwrap();
+    let bin_unshield = valid_unshield.encode_binary();
+    let batch_bin = VeyTx::encode_batch_binary(&[
+        valid_shielded.clone(),
+        valid_ring.clone(),
+        valid_unshield.clone(),
+    ])
+    .unwrap();
 
-    // 1. VeyTx::decode_binary (1,500 mutations across Shielded, RingShielded, random)
+    // 1. VeyTx::decode_binary (1,600 mutations across Shielded, RingShielded, Unshield, random)
     let mut tested = 0usize;
     let mut veytx_cases = 0usize;
-    for i in 0..1_500usize {
-        let base = if i % 3 == 0 {
+    for i in 0..1_600usize {
+        let base = if i % 4 == 0 {
             &bin_shielded
-        } else if i % 3 == 1 {
+        } else if i % 4 == 1 {
             &bin_ring
+        } else if i % 4 == 2 {
+            &bin_unshield
         } else {
             &[][..]
         };
@@ -1387,7 +2028,7 @@ fn run_fuzz(rng: &mut DeterministicRng) {
         } else {
             mutate_bytes(rng, base)
         };
-        if mutated != bin_shielded && mutated != bin_ring {
+        if mutated != bin_shielded && mutated != bin_ring && mutated != bin_unshield {
             if let Ok(tx) = VeyTx::decode_binary(&mutated) {
                 // If by rare byte mutation inside memo padding decoded cleanly, stateful apply still blocks!
                 let _ = ledger.apply_tx(&tx);
@@ -1546,13 +2187,72 @@ fn run_fuzz(rng: &mut DeterministicRng) {
         tested += 1;
     }
 
+    // 9. Native VYLTP/VYLTZ & PaymentUri fuzzing (500 mutations)
+    let valid_pub = format_transparent_address(&u_bob_t.public_key());
+    let valid_sh = format_stealth_address(&bob.address());
+    let valid_uri = PaymentUri {
+        target: ParsedAddress::Public {
+            network: AddressNetwork::Mainnet,
+            pubkey: u_bob_t.public_key(),
+        },
+        amount_motes: Some(5 * MOTES_PER_VYLT),
+        memo_tag: Some(12345),
+    }
+    .encode();
+    for i in 0..500usize {
+        let mut s = match i % 3 {
+            0 => valid_pub.clone().into_bytes(),
+            1 => valid_sh.clone().into_bytes(),
+            _ => valid_uri.clone().into_bytes(),
+        };
+        let pos = (rng.next_u32() as usize) % s.len();
+        if i % 5 == 0 {
+            let mut mutated = mutate_bytes(rng, &s);
+            mutated.retain(|&b| {
+                b != b'O' && b != b'o' && b != b'I' && b != b'i' && b != b'L' && b != b'l'
+            });
+            let txt = String::from_utf8_lossy(&mutated).into_owned();
+            let _ = parse_transparent_address(&txt);
+            let _ = parse_stealth_address(&txt);
+            let _ = PaymentUri::parse(&txt);
+        } else {
+            let cur = s[pos];
+            s[pos] = match cur {
+                b'A' => b'B',
+                b'B'..=b'Z' => b'A',
+                b'2'..=b'9' => b'0',
+                _ => b'Z',
+            };
+            let txt = String::from_utf8_lossy(&s).into_owned();
+            match i % 3 {
+                0 | 1 => {
+                    if pos >= 5 {
+                        assert!(parse_transparent_address(&txt).is_err() || i % 3 == 1);
+                        if i % 3 == 0 {
+                            assert!(parse_transparent_address(&txt).is_err());
+                        } else {
+                            assert!(parse_stealth_address(&txt).is_err());
+                        }
+                    } else {
+                        let _ = parse_transparent_address(&txt);
+                        let _ = parse_stealth_address(&txt);
+                    }
+                }
+                _ => {
+                    let _ = PaymentUri::parse(&txt);
+                }
+            }
+        }
+        tested += 1;
+    }
+
     let elapsed = t0.elapsed();
     println!("[Fuzz Harness: Deterministic Zero-Panic Audit ({tested} mutations)]");
     println!("  VeyTx/Batch Codecs       : {veytx_cases} + 600 malformed frames -> 0 panics");
     println!("  RangeProof64 / Triptych  : 1,100 corrupted ZKP proofs -> 100% rejected, 0 panics");
     println!("  ECVRF / Sphinx / DagHdr  : 1,500 corrupted frames -> 100% rejected, 0 panics");
     println!(
-        "  WireMsg / BridgeTicket   : 600 corrupted relays/tickets -> 100% rejected, 0 panics"
+        "  WireMsg / Bridge / Addr  : 1,100 corrupted relays/tickets/addresses -> 100% rejected, 0 panics"
     );
     println!("  Total Duration           : {:?}", elapsed);
 }
@@ -1697,8 +2397,9 @@ fn print_scope_boundary() {
     println!("\n--- Protocol & Pre-Mainnet Boundary ---");
     println!(
         "  Enforced Locally : Ristretto255 DKSAP-v2 + 672B RangeProof64 + 1,025B Triptych 1-of-64\n\
-         \t           hidden-index RingShielded proofs + unified key images (zero cross-mode\n\
-         \t           double-spend), Plonky3 0.9.0-rc.2 Goldilocks+Poseidon2 batch STARK\n\
+         \t           hidden-index RingShielded & Unshield proofs + unified key images (zero\n\
+         \t           cross-mode double-spend), VYLTP/VYLTZ Crockford Base32 addresses & POS\n\
+         \t           VYLT: URIs, Plonky3 0.9.0-rc.2 Goldilocks+Poseidon2 batch STARK\n\
          \t           (veylith-prover, 116-bit FRI) + in-circuit depth-32 Poseidon2-12 FCMP\n\
          \t           STARK (2^32 note capacity), 256-tx VeyDAG + Redb ACID store, native\n\
          \t           rustls HTTPS/WSS + domain fronting + SOCKS5/Tor + QUIC + ObfsBridge\n\

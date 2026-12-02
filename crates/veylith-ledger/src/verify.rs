@@ -389,6 +389,39 @@ fn verify_mixed_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerE
     )
 }
 
+fn verify_ring_io_and_balance_stateless(
+    inputs: &[RingSpend],
+    transparent_out_motes: u64,
+    outputs: &[ShieldedOutput],
+    fee_motes: u64,
+    binding: &[u8],
+    excess_proof: &ExcessSchnorrProof,
+    verify_ranges: bool,
+) -> Result<(), LedgerError> {
+    let mut seen_nf = HashSet::with_capacity(inputs.len());
+    for sp in inputs {
+        if !seen_nf.insert(sp.nullifier) {
+            return Err(LedgerError::DuplicateNullifier);
+        }
+        validate_ring_spend_shape(sp)?;
+    }
+    check_outputs_integrity_and_ranges(outputs, verify_ranges)?;
+    let in_commits: Vec<ValueCommitment> = inputs.iter().map(|i| i.pseudo_commit).collect();
+    let out_commits: Vec<ValueCommitment> = outputs.iter().map(|o| o.value_commit).collect();
+    if !verify_mixed_pedersen_balance(
+        0,
+        transparent_out_motes,
+        &in_commits,
+        &out_commits,
+        fee_motes,
+        binding,
+        excess_proof,
+    ) {
+        return Err(LedgerError::InvalidBalanceProof);
+    }
+    Ok(())
+}
+
 fn verify_ring_shielded_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
     let VeyTx::RingShielded {
         inputs,
@@ -409,28 +442,15 @@ fn verify_ring_shielded_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(),
     let binding = tx
         .binding_digest()
         .ok_or(LedgerError::InvalidBalanceProof)?;
-    let mut seen_nf = HashSet::with_capacity(inputs.len());
-    for sp in inputs {
-        if !seen_nf.insert(sp.nullifier) {
-            return Err(LedgerError::DuplicateNullifier);
-        }
-        validate_ring_spend_shape(sp)?;
-    }
-    check_outputs_integrity_and_ranges(outputs, verify_ranges)?;
-    let in_commits: Vec<ValueCommitment> = inputs.iter().map(|i| i.pseudo_commit).collect();
-    let out_commits: Vec<ValueCommitment> = outputs.iter().map(|o| o.value_commit).collect();
-    if !verify_mixed_pedersen_balance(
+    verify_ring_io_and_balance_stateless(
+        inputs,
         0,
-        0,
-        &in_commits,
-        &out_commits,
+        outputs,
         *fee_motes,
         &binding,
         excess_proof,
-    ) {
-        return Err(LedgerError::InvalidBalanceProof);
-    }
-    Ok(())
+        verify_ranges,
+    )
 }
 
 fn verify_transparent_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
@@ -475,12 +495,12 @@ fn verify_transparent_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
 
 fn verify_unshield_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), LedgerError> {
     let VeyTx::Unshield {
-        anchor_root,
         inputs,
         shielded_change,
         transparent_outputs,
         fee_motes,
         excess_proof,
+        ..
     } = tx
     else {
         return Err(LedgerError::InvalidBalanceProof);
@@ -501,17 +521,13 @@ fn verify_unshield_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledg
     let binding = tx
         .binding_digest()
         .ok_or(LedgerError::InvalidBalanceProof)?;
-    verify_io_and_balance_stateless(
-        StatelessIoCheck {
-            anchor_root: *anchor_root,
-            transparent_in_motes: 0,
-            transparent_out_motes: total_t_out,
-            inputs,
-            outputs: shielded_change,
-            fee_motes: *fee_motes,
-            binding: &binding,
-            excess_proof,
-        },
+    verify_ring_io_and_balance_stateless(
+        inputs,
+        total_t_out,
+        shielded_change,
+        *fee_motes,
+        &binding,
+        excess_proof,
         verify_ranges,
     )
 }

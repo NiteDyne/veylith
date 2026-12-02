@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rand_core::OsRng;
-use veylith_crypto::{encode_hex, AssetId, PaymentDisclosureProof};
+use veylith_crypto::{
+    encode_hex, format_stealth_address, AddressNetwork, AssetId, ParsedAddress,
+    PaymentDisclosureProof, PaymentUri,
+};
 use veylith_node::DEFAULT_FEE_MOTES;
 use veylith_wallet::{
     build_local_accumulator, build_preferred_private_send_tx, build_shield_from_public_tx,
     build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
-    scan_notes, shield_to_address_motes, verify_disclosure_via_node, RpcClient, WalletStore,
+    scan_notes, shield_to_address_motes, turnstile_privacy_warnings, verify_disclosure_via_node,
+    RpcClient, TurnstileFlow, WalletStore,
 };
 use zeroize::Zeroizing;
 
@@ -38,12 +42,13 @@ fn print_usage() {
          \tkeygen --name <label>\n\
          \taddress --name <label>\n\
          \tpublic-address --name <label>\n\
-         \tpublic-balance (--name <label> | --address <vylt_t...>)\n\
+         \tpayment-uri --name <label> [--public] [--testnet] [--amount <vylt>] [--memo-tag <u64>]\n\
+         \tpublic-balance (--name <label> | --address <VYLTP...>)\n\
          \tfaucet --to <label|addr> [--amount <vylt>]\n\
          \tshield --to <label|addr> --amount <vylt> [--memo <text>]\n\
          \tshield-public --from <label> [--to <label|addr>] --amount <vylt> [--memo <text>]\n\
-         \tunshield --from <label> --to <label|vylt_t...> --amount <vylt> [--memo-tag <u64>]\n\
-         \tsend-public --from <label> --to <label|vylt_t...> --amount <vylt> [--memo-tag <u64>]\n\
+         \tunshield --from <label> --to <label|VYLTP...> --amount <vylt> [--memo-tag <u64>]\n\
+         \tsend-public --from <label> --to <label|VYLTP...> --amount <vylt> [--memo-tag <u64>]\n\
          \tbalance --name <label>\n\
          \tsend --from <label> --to <label|addr> --amount <vylt> [--memo <text>]\n\
          \tdisclose --name <label> --leaf <index> --auditor <text> [--out <file>]\n\
@@ -245,6 +250,48 @@ fn run_cli() -> Result<(), String> {
             let addr = store.get_entry(&name)?.public_address()?;
             println!("{addr}");
         }
+        "payment-uri" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            let is_public = take_bool_flag(&mut args, "--public");
+            let is_testnet = take_bool_flag(&mut args, "--testnet");
+            let amount_motes = match take_opt_flag(&mut args, "--amount")? {
+                Some(raw) => Some(parse_vylt_motes(&raw)?),
+                None => None,
+            };
+            let memo_tag = match take_opt_flag(&mut args, "--memo-tag")? {
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --memo-tag '{raw}': expected u64"))?,
+                ),
+                None => None,
+            };
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let entry = store.get_entry(&name)?;
+            let network = if is_testnet {
+                AddressNetwork::Testnet
+            } else {
+                AddressNetwork::Mainnet
+            };
+            let target = if is_public {
+                ParsedAddress::Public {
+                    network,
+                    pubkey: entry.transparent_keypair()?.public_key(),
+                }
+            } else {
+                ParsedAddress::Shielded {
+                    network,
+                    address: entry.to_keypair()?.address(),
+                }
+            };
+            let uri = PaymentUri {
+                target,
+                amount_motes,
+                memo_tag,
+            };
+            println!("{}", uri.encode());
+        }
         "public-balance" => {
             let addr = match take_opt_flag(&mut args, "--address")? {
                 Some(raw) => raw,
@@ -291,6 +338,16 @@ fn run_cli() -> Result<(), String> {
             }
             let sender = store.get_keypair(&from)?;
             let to_pk = store.resolve_transparent_pubkey(&to)?;
+            let self_target = store
+                .get_entry(&from)
+                .and_then(|e| e.transparent_keypair())
+                .map(|kp| kp.public_key() == to_pk)
+                .unwrap_or(false);
+            for notice in
+                turnstile_privacy_warnings(TurnstileFlow::Unshield, amount_motes, self_target)
+            {
+                eprintln!("privacy notice: {notice}");
+            }
             let tx = build_unshield_tx(
                 &mut OsRng,
                 &client,
@@ -355,6 +412,18 @@ fn run_cli() -> Result<(), String> {
             }
             let sender = store.get_entry(&from)?.transparent_keypair()?;
             let recipient = store.resolve_address(&to)?;
+            let self_target = store
+                .get_entry(&from)
+                .and_then(|e| e.to_keypair())
+                .map(|kp| kp.address() == recipient)
+                .unwrap_or(false);
+            for notice in turnstile_privacy_warnings(
+                TurnstileFlow::ShieldFromPublic,
+                amount_motes,
+                self_target,
+            ) {
+                eprintln!("privacy notice: {notice}");
+            }
             let tx = build_shield_from_public_tx(
                 &mut OsRng,
                 &client,
@@ -385,11 +454,7 @@ fn run_cli() -> Result<(), String> {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             let recipient = store.resolve_address(&to)?;
-            let addr_str = format!(
-                "{}:{}",
-                encode_hex(&recipient.view_pk),
-                encode_hex(&recipient.spend_pk)
-            );
+            let addr_str = format_stealth_address(&recipient);
             let resp = client.request_faucet(&addr_str, amount_vylt)?;
             println!(
                 "Faucet shielded {amount_vylt} test VYLT -> finalized at epoch {} round {} (tx {})",

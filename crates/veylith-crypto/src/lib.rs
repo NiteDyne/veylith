@@ -11,6 +11,7 @@
 //! - Append-only BLAKE3 Merkle accumulator with strict path-index/depth verification
 //! - VeilStake 2-of-2 one-time equivocation trapdoor bound to epoch slope Merkle commitments
 
+pub mod address;
 pub mod bulletproof;
 pub mod onion;
 pub mod poseidon2;
@@ -25,6 +26,7 @@ mod tests;
 mod transparent;
 mod trapdoor;
 
+pub use address::*;
 pub use bulletproof::RangeProof64;
 pub use commitment::*;
 pub use merkle::*;
@@ -51,17 +53,32 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes a hexadecimal string (accepting an optional `0x` prefix).
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a hexadecimal string (accepting an optional `0x` or `0X` prefix).
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let trimmed = s.trim();
-    let raw = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    if !raw.len().is_multiple_of(2) {
+    let raw = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = raw.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for i in (0..raw.len()).step_by(2) {
-        let byte = u8::from_str_radix(&raw[i..i + 2], 16).ok()?;
-        out.push(byte);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
     }
     Some(out)
 }

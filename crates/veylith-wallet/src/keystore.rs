@@ -8,8 +8,8 @@ use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{
-    decode_hex32, encode_hex, parse_transparent_address, StealthAddress, StealthKeypair,
-    TransparentKeypair,
+    decode_hex32, encode_hex, format_stealth_address_for_network, parse_transparent_address,
+    AddressNetwork, StealthAddress, StealthKeypair, TransparentKeypair,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -74,20 +74,39 @@ impl WalletEntry {
         Ok(kp)
     }
 
-    /// Returns the public stealth address as `<view_pk_hex>:<spend_pk_hex>`.
-    pub fn formatted_address(&self) -> String {
+    /// Returns the public stealth address as native `VYLTZ...` (`Mainnet`) or `VYTZ...` (`Testnet`).
+    pub fn formatted_address_for_network(&self, network: AddressNetwork) -> String {
+        if let (Some(view_pk), Some(spend_pk)) = (
+            decode_hex32(&self.view_pk_hex),
+            decode_hex32(&self.spend_pk_hex),
+        ) {
+            return format_stealth_address_for_network(
+                &StealthAddress { view_pk, spend_pk },
+                network,
+            );
+        }
         format!("{}:{}", self.view_pk_hex, self.spend_pk_hex)
     }
 
-    /// Derives this wallet's deterministic unshielded (`vylt_t...`) keypair from its spend scalar.
+    /// Returns the canonical `VYLTZ...` public stealth address.
+    pub fn formatted_address(&self) -> String {
+        self.formatted_address_for_network(AddressNetwork::Mainnet)
+    }
+
+    /// Derives this wallet's deterministic unshielded (`VYLTP...`) keypair from its spend scalar.
     pub fn transparent_keypair(&self) -> Result<TransparentKeypair, String> {
         let kp = self.to_keypair()?;
         Ok(TransparentKeypair::derive_from_spend_key(&kp.spend_sk))
     }
 
-    /// Returns this wallet's `vylt_t...` public/exchange address.
+    /// Returns this wallet's `VYLTP...` public/exchange address.
     pub fn public_address(&self) -> Result<String, String> {
         Ok(self.transparent_keypair()?.address())
+    }
+
+    /// Returns this wallet's `VYLTP...` (`Mainnet`) or `VYTTP...` (`Testnet`) public address.
+    pub fn public_address_for_network(&self, network: AddressNetwork) -> Result<String, String> {
+        Ok(self.transparent_keypair()?.address_for_network(network))
     }
 }
 
@@ -550,7 +569,7 @@ impl WalletStore {
         self.get_entry(name)?.to_keypair()
     }
 
-    /// Resolves either a local wallet label or `<view_pk_hex>:<spend_pk_hex>` (or 128-char hex).
+    /// Resolves either a local wallet label or native `VYLTZ...`/`VYTZ...` (or transitional hex) stealth address.
     pub fn resolve_address(&self, target: &str) -> Result<StealthAddress, String> {
         if let Ok(entry) = self.get_entry(target) {
             return Ok(entry.to_keypair()?.address());
@@ -558,7 +577,7 @@ impl WalletStore {
         parse_stealth_address(target)
     }
 
-    /// Resolves either a stored wallet label (using its derived `vylt_t...` key) or a raw `vylt_t...` address.
+    /// Resolves either a stored wallet label (using its derived `VYLTP...` key) or a raw public address.
     pub fn resolve_transparent_pubkey(&self, target: &str) -> Result<[u8; 32], String> {
         if let Ok(entry) = self.get_entry(target) {
             return Ok(entry.transparent_keypair()?.public_key());

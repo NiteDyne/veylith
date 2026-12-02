@@ -4,9 +4,7 @@ use crate::{
     DEFAULT_DEMO_EPOCH_ROUNDS, DEFAULT_TESTNET_EPOCH_ROUNDS, MAX_EPOCH_ROUNDS, MIN_EPOCH_ROUNDS,
 };
 use serde::{Deserialize, Serialize};
-use veylith_crypto::{
-    decode_hex32, is_valid_non_identity_point, MerkleProof, PaymentDisclosureProof, StealthAddress,
-};
+use veylith_crypto::{parse_stealth_address, MerkleProof, PaymentDisclosureProof, StealthAddress};
 use veylith_ledger::ShieldedOutput;
 use veylith_net::BridgeTicket;
 /// Runtime mode controlling whether demo key-holding endpoints are exposed.
@@ -88,28 +86,9 @@ pub struct HealthResponse {
     pub needs_state_sync: bool,
 }
 
-/// Parses `<view_pk_hex>:<spend_pk_hex>` or 128-char hex into a validated non-identity `StealthAddress`.
+/// Parses native (`VYLTZ...`/`VYTZ...`) or transitional hex stealth addresses into a validated `StealthAddress`.
 pub fn parse_stealth_address_hex(raw: &str) -> Result<StealthAddress, String> {
-    let trimmed = raw.trim();
-    let (view_pk, spend_pk) = if let Some((v_hex, s_hex)) = trimmed.split_once(':') {
-        let v = decode_hex32(v_hex).ok_or_else(|| String::from("invalid view_pk hex"))?;
-        let s = decode_hex32(s_hex).ok_or_else(|| String::from("invalid spend_pk hex"))?;
-        (v, s)
-    } else if trimmed.len() == 128 {
-        let v = decode_hex32(&trimmed[..64]).ok_or_else(|| String::from("invalid view_pk hex"))?;
-        let s = decode_hex32(&trimmed[64..]).ok_or_else(|| String::from("invalid spend_pk hex"))?;
-        (v, s)
-    } else {
-        return Err(format!(
-            "'{raw}' is not a valid <view_pk>:<spend_pk> stealth address"
-        ));
-    };
-    if !is_valid_non_identity_point(&view_pk) || !is_valid_non_identity_point(&spend_pk) {
-        return Err(String::from(
-            "stealth address contains invalid or identity point",
-        ));
-    }
-    Ok(StealthAddress { view_pk, spend_pk })
+    parse_stealth_address(raw).map_err(str::to_owned)
 }
 
 /// Summary of an active demo wallet on the local node.
@@ -168,7 +147,7 @@ pub struct TransparentTxRecord {
     pub fee_motes: u64,
 }
 
-/// Public unshielded account snapshot returned by `GET /api/account?address=vylt_t...`.
+/// Public unshielded account snapshot returned by `GET /api/account?address=VYLTP...`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransparentAccountResponse {
     pub address: String,

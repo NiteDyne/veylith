@@ -323,26 +323,35 @@ pub fn compute_transparent_tx_binding(
     hasher.finalize32()
 }
 
-/// Computes the canonical binding digest for `VeyTx::Unshield` (`z -> t`) spends and excess proofs.
-pub fn compute_unshield_tx_binding(
+/// Computes the canonical binding digest for `VeyTx::Unshield` (`z -> t`) from raw
+/// `(ring_indices, nullifier, pseudo_commit)` tuples prior to Triptych proof generation.
+pub fn compute_unshield_inputs_binding(
     anchor_root: [u8; 32],
-    spend_pairs: &[([u8; 32], [u8; 32])],
+    inputs: &[(&[u64], [u8; 32], ValueCommitment)],
     shielded_out_cms: &[[u8; 32]],
     transparent_outputs: &[TransparentOutput],
     fee_motes: u64,
 ) -> [u8; 32] {
-    let part_count = 6usize
-        .saturating_add(spend_pairs.len().saturating_mul(2))
+    let mut part_count = 6usize
         .saturating_add(shielded_out_cms.len())
         .saturating_add(transparent_outputs.len().saturating_mul(4));
-    let mut hasher = DomainHasher::new(b"veylith.tx.unshield.v1", part_count);
+    for (ring_indices, _, _) in inputs {
+        part_count = part_count
+            .saturating_add(3)
+            .saturating_add(ring_indices.len());
+    }
+    let mut hasher = DomainHasher::new(b"veylith.tx.unshield.v2", part_count);
     hasher.update_part(&[5u8]);
     hasher.update_part(&anchor_root);
     hasher.update_part(&fee_motes.to_le_bytes());
-    hasher.update_part(&(spend_pairs.len() as u64).to_le_bytes());
-    for (cm, nf) in spend_pairs {
-        hasher.update_part(cm);
-        hasher.update_part(nf);
+    hasher.update_part(&(inputs.len() as u64).to_le_bytes());
+    for (ring_indices, nullifier, pseudo_commit) in inputs {
+        hasher.update_part(&(ring_indices.len() as u64).to_le_bytes());
+        for idx in *ring_indices {
+            hasher.update_part(&idx.to_le_bytes());
+        }
+        hasher.update_part(nullifier);
+        hasher.update_part(&pseudo_commit.0);
     }
     hasher.update_part(&(shielded_out_cms.len() as u64).to_le_bytes());
     for cm in shielded_out_cms {
@@ -350,6 +359,27 @@ pub fn compute_unshield_tx_binding(
     }
     feed_transparent_outputs(&mut hasher, transparent_outputs);
     hasher.finalize32()
+}
+
+/// Computes the canonical binding digest for hidden-index `VeyTx::Unshield` (`z -> t`) spends and excess proofs.
+pub fn compute_unshield_tx_binding(
+    anchor_root: [u8; 32],
+    inputs: &[RingSpend],
+    shielded_out_cms: &[[u8; 32]],
+    transparent_outputs: &[TransparentOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let refs: Vec<(&[u64], [u8; 32], ValueCommitment)> = inputs
+        .iter()
+        .map(|sp| (sp.ring_indices.as_slice(), sp.nullifier, sp.pseudo_commit))
+        .collect();
+    compute_unshield_inputs_binding(
+        anchor_root,
+        &refs,
+        shielded_out_cms,
+        transparent_outputs,
+        fee_motes,
+    )
 }
 
 /// Computes the canonical binding digest for `VeyTx::Shield` (`t -> z`) deposits.
@@ -422,10 +452,11 @@ pub enum VeyTx {
         sig_r: [u8; 32],
         sig_s: [u8; 32],
     },
-    /// Withdrawal from shielded MASP notes directly to public / exchange `vylt_t...` accounts (`z -> t`).
+    /// Withdrawal from shielded MASP notes directly to public / exchange `VYLTP...` accounts (`z -> t`)
+    /// using hidden-leaf-index 1-of-`2^m` Triptych ring inputs.
     Unshield {
         anchor_root: [u8; 32],
-        inputs: Vec<ShieldedSpend>,
+        inputs: Vec<RingSpend>,
         shielded_change: Vec<ShieldedOutput>,
         transparent_outputs: Vec<TransparentOutput>,
         fee_motes: u64,
@@ -532,15 +563,11 @@ impl VeyTx {
                 fee_motes,
                 ..
             } => {
-                let spend_pairs: Vec<([u8; 32], [u8; 32])> = inputs
-                    .iter()
-                    .map(|sp| (sp.commitment_hash(), sp.nullifier))
-                    .collect();
                 let out_cms: Vec<[u8; 32]> =
                     shielded_change.iter().map(|o| o.commitment_hash).collect();
                 Some(compute_unshield_tx_binding(
                     *anchor_root,
-                    &spend_pairs,
+                    inputs,
                     &out_cms,
                     transparent_outputs,
                     *fee_motes,

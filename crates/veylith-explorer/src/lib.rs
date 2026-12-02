@@ -207,7 +207,7 @@ fn handle_explorer_request(
                 return http::json_err(
                     stream,
                     "400 Bad Request",
-                    "missing or invalid vylt_t transparent address",
+                    "missing or invalid VYLTP/VYTTP/vylt_t transparent address",
                 );
             }
             match proxy.fetch_transparent_account(addr) {
@@ -436,6 +436,15 @@ mod tests {
         );
         assert_eq!(s_acct, 200, "acct resp: {acct_resp}");
         assert!(acct_resp.contains(&alice_pub));
+        let legacy_alice_pub = format!("vylt_t{}", encode_hex(&kp.public_key()));
+        let (s_acct_legacy, acct_legacy_resp) = http_raw(
+            exp_addr,
+            "GET",
+            &format!("/api/account?address={legacy_alice_pub}"),
+            None,
+        );
+        assert_eq!(s_acct_legacy, 200, "legacy acct resp: {acct_legacy_resp}");
+        assert!(acct_legacy_resp.contains(&alice_pub));
         let (s_bad, _) = http_raw(exp_addr, "GET", "/api/account?address=bad", None);
         assert_eq!(s_bad, 400);
         let (s_tx_nf, _) = http_raw(

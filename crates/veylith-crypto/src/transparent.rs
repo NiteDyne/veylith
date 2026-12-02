@@ -1,39 +1,18 @@
-//! Ristretto255 transparent account addresses (`vylt_t...`), HD child derivation, and Schnorr auth.
+//! Ristretto255 transparent account addresses (`VYLTP...`), HD child derivation, and Schnorr auth.
 
 use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 use rand_core::CryptoRngCore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    decode_hex32, encode_hex, hash_to_scalar, is_valid_non_identity_point, onion,
-    random_nonzero_scalar,
+    format_transparent_address, format_transparent_address_for_network, hash_to_scalar, onion,
+    random_nonzero_scalar, AddressNetwork,
 };
 
-/// Canonical prefix for public / exchange transparent addresses (`vylt_t<64-hex>`).
-pub const TRANSPARENT_ADDR_PREFIX: &str = "vylt_t";
+/// Canonical prefix for public / exchange transparent addresses (`VYLTP...`).
+pub const TRANSPARENT_ADDR_PREFIX: &str = crate::address::PUBLIC_ADDR_PREFIX_MAINNET;
 
-/// Formats a compressed 32-byte Ristretto255 public key into a `vylt_t...` transparent address.
-pub fn format_transparent_address(pubkey: &[u8; 32]) -> String {
-    format!("{TRANSPARENT_ADDR_PREFIX}{}", encode_hex(pubkey))
-}
-
-/// Parses and validates a `vylt_t<64-hex>` transparent / exchange address into a non-identity Ristretto255 key.
-pub fn parse_transparent_address(raw: &str) -> Result<[u8; 32], &'static str> {
-    let trimmed = raw.trim();
-    let hex_part = trimmed
-        .strip_prefix(TRANSPARENT_ADDR_PREFIX)
-        .ok_or("transparent address must start with 'vylt_t'")?;
-    if hex_part.len() != 64 {
-        return Err("transparent address must contain 64 hex characters after 'vylt_t'");
-    }
-    let pk = decode_hex32(hex_part).ok_or("invalid hexadecimal encoding in transparent address")?;
-    if !is_valid_non_identity_point(&pk) {
-        return Err("transparent address encodes an invalid or identity curve point");
-    }
-    Ok(pk)
-}
-
-/// Ristretto255 transparent account keypair (`vylt_t...`) supporting Schnorr authorization and HD child derivation.
+/// Ristretto255 transparent account keypair (`VYLTP...`) supporting Schnorr authorization and HD child derivation.
 #[derive(Clone, Debug)]
 pub struct TransparentKeypair {
     sk: Scalar,
@@ -63,7 +42,7 @@ impl TransparentKeypair {
         Some(Self { sk, pk })
     }
 
-    /// Deterministically derives the companion `vylt_t...` account key from a stealth wallet's `spend_sk`.
+    /// Deterministically derives the companion `VYLTP...` account key from a stealth wallet's `spend_sk`.
     pub fn derive_from_spend_key(spend_sk: &Scalar) -> Self {
         let spend_bytes = Zeroizing::new(spend_sk.to_bytes());
         let mut ctr = 0u32;
@@ -104,9 +83,14 @@ impl TransparentKeypair {
         self.pk
     }
 
-    /// Returns the canonical `vylt_t...` public / exchange address string.
+    /// Returns the canonical `VYLTP...` public / exchange address string.
     pub fn address(&self) -> String {
         format_transparent_address(&self.pk)
+    }
+
+    /// Returns the `VYLTP...` (Mainnet) or `VYTTP...` (Testnet) public address string.
+    pub fn address_for_network(&self, network: AddressNetwork) -> String {
+        format_transparent_address_for_network(&self.pk, network)
     }
 
     /// Signs `message` under `domain` using domain-separated Ristretto255 Schnorr.

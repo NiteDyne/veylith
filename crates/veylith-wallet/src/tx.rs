@@ -13,7 +13,7 @@ use veylith_crypto::{
 };
 use veylith_ledger::{
     compute_ring_inputs_binding, compute_shield_tx_binding, compute_transparent_tx_binding,
-    compute_tx_binding, compute_unshield_tx_binding, RingSpend, ShieldedOutput, ShieldedSpend,
+    compute_tx_binding, compute_unshield_inputs_binding, RingSpend, ShieldedOutput, ShieldedSpend,
     TransparentOutput, VeyTx, MAX_RING_SIZE, MIN_RING_SIZE, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
     TRANSPARENT_TX_SIG_DOMAIN,
 };
@@ -117,7 +117,7 @@ fn build_stealth_note_output(
     ))
 }
 
-pub(crate) fn build_canonical_two_outputs(
+pub fn build_canonical_two_outputs(
     rng: &mut impl CryptoRngCore,
     sender: &StealthKeypair,
     recipient: &StealthAddress,
@@ -224,10 +224,7 @@ fn finalize_merkle_spends(
 
 /// Samples a decoy leaf index with pure-integer cubic skew toward recent outputs (80%)
 /// blended with full-history uniform sampling (20%), avoiding floating-point arithmetic.
-pub(crate) fn sample_recency_weighted_index(
-    rng: &mut impl CryptoRngCore,
-    total_outputs: usize,
-) -> usize {
+pub fn sample_recency_weighted_index(rng: &mut impl CryptoRngCore, total_outputs: usize) -> usize {
     if total_outputs <= 1 {
         return 0;
     }
@@ -328,6 +325,36 @@ fn prepare_ring_inputs(
     Ok((prepared, pseudo_blind_sum))
 }
 
+fn prove_prepared_ring_spends(
+    rng: &mut impl CryptoRngCore,
+    prepared: Vec<PreparedRingInput>,
+    tx_binding: &[u8; 32],
+) -> Result<Vec<RingSpend>, String> {
+    let mut inputs = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        let (ki, pc, proof) = RingSpendProof::prove(
+            rng,
+            &item.ring,
+            item.secret_index,
+            item.spend_sk,
+            item.input_blinding,
+            item.pseudo_blinding,
+            tx_binding,
+        )
+        .ok_or_else(|| String::from("failed generating Triptych ring spend proof"))?;
+        if ki != item.nullifier || pc != item.pseudo_commit {
+            return Err(String::from("ring commitment derivation mismatch"));
+        }
+        inputs.push(RingSpend {
+            ring_indices: item.ring_indices,
+            nullifier: ki,
+            pseudo_commit: pc,
+            proof,
+        });
+    }
+    Ok(inputs)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ring_shielded_send_tx_with_notes(
     rng: &mut impl CryptoRngCore,
@@ -375,29 +402,7 @@ fn build_ring_shielded_send_tx_with_notes(
     let out_cms: Vec<[u8; 32]> = outputs.iter().map(|o| o.commitment_hash).collect();
     let tx_binding = compute_ring_inputs_binding(anchor_root, fee_motes, &binding_refs, &out_cms);
 
-    let mut inputs = Vec::with_capacity(prepared.len());
-    for item in prepared {
-        let (ki, pc, proof) = RingSpendProof::prove(
-            rng,
-            &item.ring,
-            item.secret_index,
-            item.spend_sk,
-            item.input_blinding,
-            item.pseudo_blinding,
-            &tx_binding,
-        )
-        .ok_or_else(|| String::from("failed generating Triptych ring spend proof"))?;
-        if ki != item.nullifier || pc != item.pseudo_commit {
-            return Err(String::from("ring commitment derivation mismatch"));
-        }
-        inputs.push(RingSpend {
-            ring_indices: item.ring_indices,
-            nullifier: ki,
-            pseudo_commit: pc,
-            proof,
-        });
-    }
-
+    let inputs = prove_prepared_ring_spends(rng, prepared, &tx_binding)?;
     let excess_proof = prove_blinding_excess(rng, out_blind_sum - pseudo_blind_sum, &tx_binding);
     Ok(VeyTx::RingShielded {
         anchor_root,
@@ -589,8 +594,43 @@ pub fn build_preferred_private_send_tx(
     }
 }
 
-/// Builds a `VeyTx::Unshield` spending shielded notes owned by `sender` into a public `vylt_t...`
-/// destination (`to_pubkey`) with optional exchange `memo_tag` and shielded change back to `sender`.
+/// Cross-lane turnstile flow requiring user privacy hygiene notices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnstileFlow {
+    Unshield,
+    ShieldFromPublic,
+}
+
+/// Returns concise privacy hygiene warnings for cross-lane unshield or public-to-private shield operations.
+pub fn turnstile_privacy_warnings(
+    flow: TurnstileFlow,
+    amount_motes: u64,
+    self_target: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match flow {
+        TurnstileFlow::Unshield => warnings.push(String::from(
+            "Turnstile exit: the destination VYLTP address and unshielded amount are publicly visible on-chain.",
+        )),
+        TurnstileFlow::ShieldFromPublic => warnings.push(String::from(
+            "Turnstile entry: the source VYLTP address and shielded amount are publicly visible on-chain.",
+        )),
+    }
+    if amount_motes > 0 && !amount_motes.is_multiple_of(MOTES_PER_VYLT / 100) {
+        warnings.push(String::from(
+            "Precision correlation risk: amounts finer than 0.01 VYLT increase cross-turnstile linkage risk.",
+        ));
+    }
+    if self_target {
+        warnings.push(String::from(
+            "Self-transfer timing risk: avoid immediate round-trips or matching amounts across lanes.",
+        ));
+    }
+    warnings
+}
+
+/// Builds a hidden-index `VeyTx::Unshield` spending shielded notes owned by `sender` into a public
+/// `VYLTP...` destination (`to_pubkey`) with optional exchange `memo_tag` and canonical 1-output shielded change.
 pub fn build_unshield_tx(
     rng: &mut impl CryptoRngCore,
     client: &RpcClient,
@@ -604,7 +644,16 @@ pub fn build_unshield_tx(
     let notes = client.fetch_notes()?;
     let anchor_root = decode_hex32(&notes.anchor_root)
         .ok_or_else(|| String::from("node returned invalid anchor_root hex"))?;
-    let local_acc = build_local_accumulator(&notes)?;
+    let _local_acc = build_local_accumulator(&notes)?;
+    if notes.outputs.len() < MIN_RING_SIZE {
+        return Err(format!(
+            "need at least {MIN_RING_SIZE} committed notes on-chain for ring unshield anonymity set (found {})",
+            notes.outputs.len()
+        ));
+    }
+
+    let max_avail = notes.outputs.len().min(MAX_RING_SIZE);
+    let ring_size = 1usize << max_avail.ilog2();
 
     let (selected, total_in) =
         select_unspent_vylt_notes(sender, &notes, needed, "private balance")?;
@@ -627,17 +676,22 @@ pub fn build_unshield_tx(
         amount_motes,
         memo_tag,
     }];
-    let prepared = prepare_merkle_spends(sender, &local_acc, selected)?;
+    let (prepared, pseudo_blind_sum) =
+        prepare_ring_inputs(rng, sender, &notes, selected, ring_size)?;
+    let binding_refs: Vec<(&[u64], [u8; 32], ValueCommitment)> = prepared
+        .iter()
+        .map(|p| (p.ring_indices.as_slice(), p.nullifier, p.pseudo_commit))
+        .collect();
     let chg_cms: Vec<[u8; 32]> = shielded_change.iter().map(|o| o.commitment_hash).collect();
-    let binding = compute_unshield_tx_binding(
+    let binding = compute_unshield_inputs_binding(
         anchor_root,
-        &prepared.spend_pairs,
+        &binding_refs,
         &chg_cms,
         &transparent_outputs,
         fee_motes,
     );
-    let inputs = finalize_merkle_spends(rng, prepared.spends, &binding)?;
-    let excess_proof = prove_blinding_excess(rng, out_blind_sum - prepared.in_blind_sum, &binding);
+    let inputs = prove_prepared_ring_spends(rng, prepared, &binding)?;
+    let excess_proof = prove_blinding_excess(rng, out_blind_sum - pseudo_blind_sum, &binding);
 
     Ok(VeyTx::Unshield {
         anchor_root,

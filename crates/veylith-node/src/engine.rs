@@ -1951,16 +1951,18 @@ impl NodeEngine {
                 )
             }
             VeyTx::Unshield {
+                inputs,
                 transparent_outputs,
                 ..
             } => {
                 let total: u64 = transparent_outputs
                     .iter()
                     .fold(0u64, |acc, o| acc.saturating_add(o.amount_motes));
+                let ring_n = inputs.first().map(|i| i.ring_indices.len()).unwrap_or(0);
                 (
                     String::from("Unshield"),
                     format!(
-                        "{} VYLT moved to {} public output(s)",
+                        "{} VYLT moved to {} public output(s) (1-of-{ring_n} ring)",
                         total / MOTES_PER_VYLT,
                         transparent_outputs.len()
                     ),

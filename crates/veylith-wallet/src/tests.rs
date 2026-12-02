@@ -882,16 +882,18 @@ fn live_wallet_ring_shielded_and_bridge_rendezvous_e2e() {
 #[test]
 fn live_wallet_unshield_transparent_transfer_and_reshield_e2e() {
     let engine = Arc::new(RwLock::new(NodeEngine::new(424242).expect("boot node")));
-    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine.clone()).expect("bind server");
     let client = RpcClient::new(addr.to_string());
 
     let mut rng = DeterministicRng::from_seed(5555);
     let mut store = WalletStore::default();
     store.create_wallet(&mut rng, "alice").unwrap();
     store.create_wallet(&mut rng, "exchange").unwrap();
+    store.create_wallet(&mut rng, "decoy").unwrap();
 
     let alice = store.get_keypair("alice").unwrap();
     let alice_stealth_addr = store.get_entry("alice").unwrap().formatted_address();
+    let decoy_stealth_addr = store.get_entry("decoy").unwrap().formatted_address();
     let alice_pub = store
         .get_entry("alice")
         .unwrap()
@@ -908,8 +910,13 @@ fn live_wallet_unshield_transparent_transfer_and_reshield_e2e() {
     client
         .request_faucet(&alice_stealth_addr, 80)
         .expect("faucet");
+    engine
+        .write()
+        .unwrap()
+        .faucet_shield("127.0.0.2", &decoy_stealth_addr, 1)
+        .expect("decoy faucet");
 
-    // 1) Alice unshields 50 VYLT to exchange deposit address with memo_tag 90001.
+    // 1) Alice unshields 50 VYLT to exchange deposit address with memo_tag 90001 using hidden-index RingSpend.
     let unshield_amt = 50 * MOTES_PER_VYLT;
     let tx_u = build_unshield_tx(
         &mut rng,
@@ -921,6 +928,17 @@ fn live_wallet_unshield_transparent_transfer_and_reshield_e2e() {
         DEFAULT_FEE_MOTES,
     )
     .expect("build_unshield_tx");
+    match &tx_u {
+        VeyTx::Unshield {
+            inputs,
+            shielded_change,
+            ..
+        } => {
+            assert!(inputs[0].ring_indices.len() >= 2);
+            assert_eq!(shielded_change.len(), 1);
+        }
+        _ => panic!("expected Unshield"),
+    }
     let resp_u = client.submit_tx(&tx_u).expect("submit unshield");
     let rec_u = client.fetch_tx(&resp_u.tx_digest).expect("fetch_tx");
     assert_eq!(rec_u.kind, "Unshield");
@@ -1070,18 +1088,21 @@ fn wallet_recency_weighted_decoy_sampling_skews_newer_notes_with_tail_coverage()
 #[test]
 fn wallet_exact_unshield_pads_dummy_change_and_submits_cleanly() {
     let engine = Arc::new(RwLock::new(NodeEngine::new(5053).expect("boot node")));
-    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine.clone()).expect("bind server");
     let client = RpcClient::new(addr.to_string());
 
     let mut rng = DeterministicRng::from_seed(5054);
     let alice = StealthKeypair::generate(&mut rng);
+    let decoy = StealthKeypair::generate(&mut rng);
     let exch = TransparentKeypair::generate(&mut rng);
-    let alice_addr = format!(
-        "{}:{}",
-        encode_hex(&alice.address().view_pk),
-        encode_hex(&alice.address().spend_pk)
-    );
+    let alice_addr = veylith_crypto::format_stealth_address(&alice.address());
+    let decoy_addr = veylith_crypto::format_stealth_address(&decoy.address());
     client.request_faucet(&alice_addr, 10).expect("faucet 10");
+    engine
+        .write()
+        .unwrap()
+        .faucet_shield("127.0.0.2", &decoy_addr, 1)
+        .expect("decoy faucet 1");
 
     let exact_unshield = 10 * MOTES_PER_VYLT - DEFAULT_FEE_MOTES;
     let tx = build_unshield_tx(
@@ -1096,8 +1117,11 @@ fn wallet_exact_unshield_pads_dummy_change_and_submits_cleanly() {
     .expect("build exact-balance unshield");
     match &tx {
         VeyTx::Unshield {
-            shielded_change, ..
+            inputs,
+            shielded_change,
+            ..
         } => {
+            assert!(inputs[0].ring_indices.len() >= 2);
             assert_eq!(
                 shielded_change.len(),
                 1,
@@ -1268,4 +1292,80 @@ fn incremental_note_sync_paginates_appends_merkle_and_recovers_on_node_reset() {
         sync.scan_for_keypair(&alice)[0].value_motes,
         20 * MOTES_PER_VYLT
     );
+}
+
+#[test]
+fn wallet_formats_native_vylt_addresses_tolerates_legacy_and_emits_turnstile_warnings() {
+    use veylith_crypto::{
+        AddressNetwork, LEGACY_TRANSPARENT_ADDR_PREFIX, PUBLIC_ADDR_PREFIX_MAINNET,
+        PUBLIC_ADDR_PREFIX_TESTNET, SHIELDED_ADDR_PREFIX_MAINNET, SHIELDED_ADDR_PREFIX_TESTNET,
+    };
+
+    let mut rng = DeterministicRng::from_seed(9191);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    let entry = store.get_entry("alice").unwrap();
+
+    let stealth_main = entry.formatted_address();
+    let stealth_test = entry.formatted_address_for_network(AddressNetwork::Testnet);
+    let pub_main = entry.public_address().unwrap();
+    let pub_test = entry
+        .public_address_for_network(AddressNetwork::Testnet)
+        .unwrap();
+
+    assert!(stealth_main.starts_with(SHIELDED_ADDR_PREFIX_MAINNET));
+    assert_eq!(stealth_main.len(), 117);
+    assert!(stealth_test.starts_with(SHIELDED_ADDR_PREFIX_TESTNET));
+    assert_eq!(stealth_test.len(), 116);
+    assert!(pub_main.starts_with(PUBLIC_ADDR_PREFIX_MAINNET));
+    assert_eq!(pub_main.len(), 66);
+    assert!(pub_test.starts_with(PUBLIC_ADDR_PREFIX_TESTNET));
+    assert_eq!(pub_test.len(), 66);
+
+    let kp = entry.to_keypair().unwrap();
+    let tkp = entry.transparent_keypair().unwrap();
+    assert_eq!(store.resolve_address(&stealth_main).unwrap(), kp.address());
+    assert_eq!(store.resolve_address(&stealth_test).unwrap(), kp.address());
+    let legacy_stealth = format!("{}:{}", entry.view_pk_hex, entry.spend_pk_hex);
+    assert_eq!(
+        store.resolve_address(&legacy_stealth).unwrap(),
+        kp.address()
+    );
+
+    assert_eq!(
+        store.resolve_transparent_pubkey(&pub_main).unwrap(),
+        tkp.public_key()
+    );
+    assert_eq!(
+        store.resolve_transparent_pubkey(&pub_test).unwrap(),
+        tkp.public_key()
+    );
+    let legacy_pub = format!(
+        "{LEGACY_TRANSPARENT_ADDR_PREFIX}{}",
+        encode_hex(&tkp.public_key())
+    );
+    assert_eq!(
+        store.resolve_transparent_pubkey(&legacy_pub).unwrap(),
+        tkp.public_key()
+    );
+
+    let round_ext_unshield =
+        turnstile_privacy_warnings(TurnstileFlow::Unshield, 25 * MOTES_PER_VYLT, false);
+    assert_eq!(round_ext_unshield.len(), 1);
+    assert!(
+        round_ext_unshield[0].contains("Unshield")
+            || round_ext_unshield[0].contains("Turnstile exit")
+    );
+
+    let non_round_self_unshield = turnstile_privacy_warnings(
+        TurnstileFlow::Unshield,
+        12 * MOTES_PER_VYLT + 1_234_567,
+        true,
+    );
+    assert_eq!(non_round_self_unshield.len(), 3);
+
+    let round_self_shield =
+        turnstile_privacy_warnings(TurnstileFlow::ShieldFromPublic, 5 * MOTES_PER_VYLT, true);
+    assert_eq!(round_self_shield.len(), 2);
+    assert!(round_self_shield[0].contains("Turnstile entry"));
 }

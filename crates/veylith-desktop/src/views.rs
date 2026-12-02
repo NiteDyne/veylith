@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, FontFamily, RichText};
+use veylith_crypto::{parse_stealth_address, parse_transparent_address};
 use veylith_desktop::WalletController;
-use veylith_wallet::{format_vylt, parse_vylt_motes, RpcClient};
+use veylith_wallet::{
+    format_vylt, parse_vylt_motes, turnstile_privacy_warnings, RpcClient, TurnstileFlow,
+};
 use zeroize::Zeroize;
 
 use crate::theme::{card_frame, nested_frame, primary_button, Palette};
@@ -513,7 +516,7 @@ impl VeylithApp {
                         ctx,
                         pal,
                         AddressBoxSpec {
-                            heading: "Your Public / Exchange Address (vylt_t...)",
+                            heading: "Your Public / Exchange Address (VYLTP...)",
                             button_label: "Copy Public Address",
                             address: &pub_addr,
                             copied_status: "Public/exchange address copied.",
@@ -677,13 +680,13 @@ impl VeylithApp {
                         "Send Private",
                     ),
                     SendMode::Unshield => (
-                        "Public / Exchange Address (vylt_t... or Account)",
-                        "Paste a vylt_t... address or pick an account below",
+                        "Public / Exchange Address (VYLTP... or Account)",
+                        "Paste a VYLTP... address or pick an account below",
                         "Unshield to Public",
                     ),
                     SendMode::Public => (
-                        "Public / Exchange Address (vylt_t... or Account)",
-                        "Paste a vylt_t... address or pick an account below",
+                        "Public / Exchange Address (VYLTP... or Account)",
+                        "Paste a VYLTP... address or pick an account below",
                         "Send Public",
                     ),
                     SendMode::ShieldFromPublic => (
@@ -752,6 +755,54 @@ impl VeylithApp {
                 });
 
                 ui.add_space(12.0);
+                if matches!(
+                    this.send_mode,
+                    SendMode::Unshield | SendMode::ShieldFromPublic
+                ) {
+                    let flow = if this.send_mode == SendMode::Unshield {
+                        TurnstileFlow::Unshield
+                    } else {
+                        TurnstileFlow::ShieldFromPublic
+                    };
+                    let parsed_motes = parse_vylt_motes(&this.send_amount_input).unwrap_or(0);
+                    let trimmed_to = this.send_to_input.trim();
+                    let active_alias_match = !trimmed_to.is_empty()
+                        && this.active_account.as_deref() == Some(trimmed_to);
+                    let is_self_target = match flow {
+                        TurnstileFlow::Unshield => {
+                            active_alias_match
+                                || (!trimmed_to.is_empty()
+                                    && !this.public_address.is_empty()
+                                    && parse_transparent_address(trimmed_to).ok()
+                                        == parse_transparent_address(&this.public_address).ok())
+                        }
+                        TurnstileFlow::ShieldFromPublic => {
+                            let active_stealth = this.active_account.as_deref().and_then(|cur| {
+                                this.accounts
+                                    .iter()
+                                    .find(|(n, _)| n == cur)
+                                    .map(|(_, a)| a.as_str())
+                            });
+                            trimmed_to.is_empty()
+                                || active_alias_match
+                                || active_stealth
+                                    .and_then(|a| {
+                                        Some(
+                                            parse_stealth_address(trimmed_to).ok()?
+                                                == parse_stealth_address(a).ok()?,
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                        }
+                    };
+                    let notices = turnstile_privacy_warnings(flow, parsed_motes, is_self_target);
+                    nested_frame(pal).show(ui, |ui| {
+                        for msg in notices {
+                            ui.label(RichText::new(msg).size(11.5).color(pal.muted));
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
                 ui.label(
                     RichText::new("Fee: 0.00001 VYLT")
                         .size(12.5)

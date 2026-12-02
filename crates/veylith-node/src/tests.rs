@@ -1410,10 +1410,13 @@ fn node_engine_enforces_dynamic_base_fee_tips_and_slash_split() {
 
 #[test]
 fn node_engine_supports_exchange_unshield_transparent_sweep_and_reshield() {
-    use veylith_crypto::{format_transparent_address, TransparentKeypair};
+    use veylith_crypto::{
+        derive_key_image, format_transparent_address, RingMember, RingSpendProof,
+        TransparentKeypair, ValueCommitment,
+    };
     use veylith_ledger::{
-        compute_shield_tx_binding, compute_transparent_tx_binding, compute_unshield_tx_binding,
-        ShieldedSpend, TransparentOutput, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
+        compute_shield_tx_binding, compute_transparent_tx_binding, compute_unshield_inputs_binding,
+        RingSpend, TransparentOutput, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
     };
 
     let engine = Arc::new(RwLock::new(NodeEngine::new(9898).expect("boot node")));
@@ -1432,26 +1435,34 @@ fn node_engine_supports_exchange_unshield_transparent_sweep_and_reshield() {
     let exch_hot = TransparentKeypair::generate(&mut rng);
     let exch_dep_addr = format_transparent_address(&exch_deposit.public_key());
 
-    // 1) Fund Alice shielded note with 100 VYLT via faucet/ops.
+    // 1) Fund Alice shielded note with 100 VYLT + 1 decoy note so ring size >= 2.
     let fund_vylt = 100u64;
     let fund_motes = fund_vylt * MOTES_PER_VYLT;
     let faucet_body = format!(r#"{{"address":"{alice_addr}","amount_vylt":{fund_vylt}}}"#);
     let (f_st, _) = http_post_raw(addr, "/api/faucet", &faucet_body);
     assert_eq!(f_st, 200);
 
-    // Locate Alice's newly shielded note & Merkle proof.
-    let (note0, leaf0, anchor0, mp0, note_val0, note_blind0, spend_sk0) = {
+    let decoy = StealthKeypair::generate(&mut rng);
+    let decoy_addr = veylith_crypto::format_stealth_address(&decoy.address());
+    engine
+        .write()
+        .unwrap()
+        .faucet_shield("127.0.0.2", &decoy_addr, 1)
+        .expect("decoy faucet succeeds");
+
+    // Locate Alice's newly shielded note & decoy ring partner.
+    let (note0, decoy_note, leaf0, anchor0, note_val0, note_blind0, spend_sk0) = {
         let g = engine.read().unwrap();
         let item = &g.ledger.committed_outputs[0];
+        let decoy_item = &g.ledger.committed_outputs[1];
         let (spend_sk, shared) = alice.recover_output(&item.output.stealth).unwrap();
         let dec = decrypt_note_memo(shared, &item.output.stealth, &item.output.memo).unwrap();
         let root = g.ledger.accumulator.root();
-        let mp = g.ledger.accumulator.prove(item.leaf_index).unwrap();
         (
             item.output.clone(),
+            decoy_item.output.clone(),
             item.leaf_index,
             root,
-            mp,
             dec.value_motes,
             dec.blinding,
             spend_sk,
@@ -1478,30 +1489,41 @@ fn node_engine_supports_exchange_unshield_transparent_sweep_and_reshield() {
         amount_motes: unshield_amt,
         memo_tag: Some(424_242),
     };
-    let prov_nf = derive_key_image_nullifier(spend_sk0, &note0.commitment_hash);
-    let bind_un = compute_unshield_tx_binding(
+    let ring_indices = vec![0u64, 1u64];
+    let ring = vec![
+        RingMember {
+            output_pubkey: note0.stealth.output_pubkey,
+            value_commit: note0.value_commit,
+        },
+        RingMember {
+            output_pubkey: decoy_note.stealth.output_pubkey,
+            value_commit: decoy_note.value_commit,
+        },
+    ];
+    let pb = random_scalar(&mut rng);
+    let prov_nf = derive_key_image(spend_sk0);
+    let pc = ValueCommitment::commit(note_val0, pb);
+    let bind_un = compute_unshield_inputs_binding(
         anchor0,
-        &[(note0.commitment_hash, prov_nf)],
+        &[(ring_indices.as_slice(), prov_nf, pc)],
         &[chg_out.commitment_hash],
         std::slice::from_ref(&t_out),
         fee,
     );
-    let (nf0, sa0) = prove_spend_auth(&mut rng, spend_sk0, &note0.commitment_hash, &bind_un);
+    let (nf0, pc0, r_proof) =
+        RingSpendProof::prove(&mut rng, &ring, 0, spend_sk0, note_blind0, pb, &bind_un).unwrap();
     let tx_unshield = VeyTx::Unshield {
         anchor_root: anchor0,
-        inputs: vec![ShieldedSpend {
-            asset_id: note0.asset_id,
-            stealth: note0.stealth,
-            value_commit: note0.value_commit,
-            memo_digest: note0.memo.digest(),
+        inputs: vec![RingSpend {
+            ring_indices,
             nullifier: nf0,
-            membership_proof: mp0,
-            spend_auth: sa0,
+            pseudo_commit: pc0,
+            proof: r_proof,
         }],
         shielded_change: vec![chg_out],
         transparent_outputs: vec![t_out],
         fee_motes: fee,
-        excess_proof: prove_blinding_excess(&mut rng, b1 - note_blind0, &bind_un),
+        excess_proof: prove_blinding_excess(&mut rng, b1 - pb, &bind_un),
     };
     let (st_u, body_u) = http_post_bytes(
         addr,
@@ -1983,9 +2005,12 @@ fn rollover_epoch_settles_live_validator_rewards() {
 
 #[test]
 fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
-    use veylith_crypto::{format_transparent_address, TransparentKeypair, TrapdoorValidatorKey};
+    use veylith_crypto::{
+        derive_key_image, format_transparent_address, RingMember, RingSpendProof,
+        TransparentKeypair, TrapdoorValidatorKey, ValueCommitment,
+    };
     use veylith_ledger::{
-        compute_transparent_tx_binding, compute_unshield_tx_binding, ShieldedSpend,
+        compute_transparent_tx_binding, compute_unshield_inputs_binding, RingSpend,
         TransparentOutput, TRANSPARENT_TX_SIG_DOMAIN,
     };
     use veylith_storage::{LedgerStore, RedbLedgerStore, StorageError};
@@ -2023,14 +2048,20 @@ fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
         .expect("testnet Shield faucet succeeds");
     assert!(!faucet_res.tx_digest.is_empty());
 
+    let decoy = StealthKeypair::generate(&mut rng);
+    let decoy_addr = veylith_crypto::format_stealth_address(&decoy.address());
+    engine
+        .faucet_shield("wal-decoy", &decoy_addr, 1)
+        .expect("decoy faucet succeeds");
+
     // Submit Unshield + Transparent exchange txs before advancing round and restarting.
     let exch_deposit = TransparentKeypair::generate(&mut rng);
     let exch_hot = TransparentKeypair::generate(&mut rng);
     let item0 = engine.ledger.committed_outputs[0].clone();
+    let item1 = engine.ledger.committed_outputs[1].clone();
     let (spend_sk0, shared0) = user.recover_output(&item0.output.stealth).unwrap();
     let dec0 = decrypt_note_memo(shared0, &item0.output.stealth, &item0.output.memo).unwrap();
     let anchor0 = engine.ledger.accumulator.root();
-    let mp0 = engine.ledger.accumulator.prove(item0.leaf_index).unwrap();
     let fee = DEFAULT_FEE_MOTES;
     let unshield_amt = 10 * MOTES_PER_VYLT;
     let chg_amt = dec0.value_motes - unshield_amt - fee;
@@ -2048,30 +2079,41 @@ fn redb_restart_preserves_epoch_exchange_history_and_blocks_equivocation() {
         amount_motes: unshield_amt,
         memo_tag: Some(111_222),
     };
-    let prov_nf = derive_key_image_nullifier(spend_sk0, &item0.output.commitment_hash);
-    let bind_un = compute_unshield_tx_binding(
+    let ring_indices = vec![0u64, 1u64];
+    let ring = vec![
+        RingMember {
+            output_pubkey: item0.output.stealth.output_pubkey,
+            value_commit: item0.output.value_commit,
+        },
+        RingMember {
+            output_pubkey: item1.output.stealth.output_pubkey,
+            value_commit: item1.output.value_commit,
+        },
+    ];
+    let pb0 = random_scalar(&mut rng);
+    let prov_nf = derive_key_image(spend_sk0);
+    let pc0 = ValueCommitment::commit(dec0.value_motes, pb0);
+    let bind_un = compute_unshield_inputs_binding(
         anchor0,
-        &[(item0.output.commitment_hash, prov_nf)],
+        &[(ring_indices.as_slice(), prov_nf, pc0)],
         &[chg_out.commitment_hash],
         std::slice::from_ref(&t_out),
         fee,
     );
-    let (nf0, sa0) = prove_spend_auth(&mut rng, spend_sk0, &item0.output.commitment_hash, &bind_un);
+    let (nf0, pc_out0, rp_u0) =
+        RingSpendProof::prove(&mut rng, &ring, 0, spend_sk0, dec0.blinding, pb0, &bind_un).unwrap();
     let unshield_vtx = VerifiedCryptoTx::verify(VeyTx::Unshield {
         anchor_root: anchor0,
-        inputs: vec![ShieldedSpend {
-            asset_id: item0.output.asset_id,
-            stealth: item0.output.stealth,
-            value_commit: item0.output.value_commit,
-            memo_digest: item0.output.memo.digest(),
+        inputs: vec![RingSpend {
+            ring_indices,
             nullifier: nf0,
-            membership_proof: mp0,
-            spend_auth: sa0,
+            pseudo_commit: pc_out0,
+            proof: rp_u0,
         }],
         shielded_change: vec![chg_out],
         transparent_outputs: vec![t_out],
         fee_motes: fee,
-        excess_proof: prove_blinding_excess(&mut rng, b_c - dec0.blinding, &bind_un),
+        excess_proof: prove_blinding_excess(&mut rng, b_c - pb0, &bind_un),
     })
     .unwrap();
     let (unshield_res, _) = engine
