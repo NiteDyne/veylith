@@ -1,0 +1,124 @@
+param(
+    [string]$Tag = "",
+    [string]$OutDir = "releases",
+    [switch]$SkipBuild,
+    [switch]$PruneOld
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ([string]::IsNullOrWhiteSpace($Tag)) {
+    $cargoToml = [System.IO.File]::ReadAllText((Join-Path $repoRoot "Cargo.toml"))
+    if ($cargoToml -match '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+        $Tag = "v$($Matches[1])-alpha"
+    } else {
+        throw "Failed to read [workspace.package].version from Cargo.toml"
+    }
+}
+
+$outPath = if ([System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir
+} else {
+    Join-Path $repoRoot $OutDir
+}
+New-Item -ItemType Directory -Force -Path $outPath | Out-Null
+
+Push-Location $repoRoot
+try {
+    if (-not $SkipBuild) {
+        cargo build --release --workspace --locked
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release --workspace --locked failed ($LASTEXITCODE)"
+        }
+
+        $simExe = Join-Path $repoRoot "target\release\veylith-sim.exe"
+        foreach ($scenario in @("all", "stark", "fcmp", "fuzz")) {
+            & $simExe --scenario $scenario
+            if ($LASTEXITCODE -ne 0) {
+                throw "veylith-sim --scenario $scenario failed ($LASTEXITCODE)"
+            }
+        }
+
+        $forensicsExe = Join-Path $repoRoot "target\release\bsc-forensics.exe"
+        & $forensicsExe --demo
+        if ($LASTEXITCODE -ne 0) {
+            throw "bsc-forensics --demo failed ($LASTEXITCODE)"
+        }
+    }
+
+    if ($PruneOld) {
+        Get-ChildItem -Path $outPath -Filter "veylith-*-win64.zip*" -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+    }
+
+    $stagePath = Join-Path $outPath "stage"
+    if (Test-Path $stagePath) {
+        Remove-Item -Recurse -Force $stagePath
+    }
+    New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
+
+    $bins = @(
+        "veylith-node.exe",
+        "veylith-explorer.exe",
+        "veylith-desktop.exe",
+        "veylith-wallet.exe",
+        "veylith-sim.exe",
+        "bsc-forensics.exe"
+    )
+    foreach ($bin in $bins) {
+        $srcBin = Join-Path $repoRoot "target\release\$bin"
+        if (-not (Test-Path $srcBin)) {
+            throw "Missing release binary '$srcBin'. Run without -SkipBuild first."
+        }
+        Copy-Item -Force $srcBin (Join-Path $stagePath $bin)
+    }
+
+    Copy-Item -Force (Join-Path $repoRoot "scripts\start-alpha-testnet.bat") (Join-Path $stagePath "start-alpha-testnet.bat")
+    Copy-Item -Force (Join-Path $repoRoot "scripts\stop-alpha-testnet.bat") (Join-Path $stagePath "stop-alpha-testnet.bat")
+
+    $quickstart = @'
+Veylith Alpha Testnet (Windows Prebuilt Bundle)
+=================================================
+
+NOTICE: Experimental / Unaudited Prototype
+Building from source (`cargo build --workspace --release`) is strongly recommended.
+Inspect the repository source code before running any prebuilt binary.
+Testnet VYLT has zero monetary value; never reuse real passwords or keys.
+
+Included Files
+--------------
+- veylith-node.exe       : Validator node (VeyDAG + VeilStake + HTTP/WS/P2P)
+- veylith-explorer.exe   : Local read-only block explorer (http://127.0.0.1:8080)
+- veylith-desktop.exe    : Native desktop GUI wallet (Dual-lane Private + Public/Exchange)
+- veylith-wallet.exe     : CLI wallet and transaction builder
+- veylith-sim.exe        : Deterministic protocol and proof simulator
+- bsc-forensics.exe      : Read-only BSC snapshot forensics and proof builder
+- start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop local 2-node testnet
+
+Quickstart
+----------
+1. Verify SHA-256 of this archive against its .sha256 file.
+2. Run start-alpha-testnet.bat to launch 2 local validators, explorer, and wallet GUI.
+3. Run stop-alpha-testnet.bat when finished.
+'@
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText((Join-Path $stagePath "QUICKSTART.txt"), ($quickstart + "`n"), $utf8NoBom)
+
+    $archiveName = "veylith-$Tag-win64.zip"
+    $archivePath = Join-Path $outPath $archiveName
+    Compress-Archive -Path "$stagePath\*" -DestinationPath $archivePath -Force
+
+    $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText("$archivePath.sha256", "$hash  $archiveName`n", $utf8NoBom)
+
+    Remove-Item -Recurse -Force $stagePath
+
+    $sizeBytes = (Get-Item $archivePath).Length
+    Write-Host "Archive : $archivePath"
+    Write-Host "Bytes   : $sizeBytes"
+    Write-Host "SHA-256 : $hash"
+}
+finally {
+    Pop-Location
+}
