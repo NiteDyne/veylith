@@ -8,11 +8,9 @@ use curve25519_dalek::{
 };
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::{
-    decompress_non_identity, hash32, hash_to_scalar, hash_wide, random_nonzero_scalar,
-    random_scalar,
+    decompress_non_identity, hash32, hash_to_scalar, hash_wide, hedged_nonzero_scalar,
     stealth::{derive_stealth_output, OneTimeOutput, StealthAddress, StealthKeypair},
 };
 
@@ -121,7 +119,18 @@ fn prove_disclosure_value_opening(
     shared_point: &[u8; 32],
     auditor_context: &[u8],
 ) -> ([u8; 32], [u8; 32]) {
-    let k_v = Zeroizing::new(random_scalar(rng));
+    let k_v = hedged_nonzero_scalar(
+        rng,
+        b"veylith.disclosure.val.nonce.v1",
+        &blinding,
+        &[
+            &asset_id.0,
+            &value_commit.0,
+            &amount_motes.to_le_bytes(),
+            shared_point,
+            auditor_context,
+        ],
+    );
     let r_v = RistrettoPoint::mul_base(&k_v).compress().to_bytes();
     let c_v = hash_to_scalar(
         b"veylith.disclosure.val.v3",
@@ -165,7 +174,19 @@ pub fn prove_asset_payment_disclosure_as_recipient(
     let r_pt = decompress_non_identity(&stealth.tx_pubkey)?;
     let shared_point = (recipient_keys.view_sk * r_pt).compress().to_bytes();
 
-    let k = Zeroizing::new(random_scalar(rng));
+    let k = hedged_nonzero_scalar(
+        rng,
+        b"veylith.disclosure.recipient.nonce.v1",
+        &recipient_keys.view_sk,
+        &[
+            &recipient.view_pk,
+            &recipient.spend_pk,
+            &stealth.tx_pubkey,
+            &stealth.output_pubkey,
+            &shared_point,
+            auditor_context,
+        ],
+    );
     let r1 = RistrettoPoint::mul_base(&k).compress().to_bytes();
     let r2 = (*k * r_pt).compress().to_bytes();
     let c = hash_to_scalar(
@@ -254,7 +275,19 @@ pub fn prove_asset_payment_disclosure_as_sender(
     let _ = decompress_non_identity(&recipient.spend_pk)?;
     let shared_point = (tx_secret * v_pt).compress().to_bytes();
 
-    let k = Zeroizing::new(random_scalar(rng));
+    let k = hedged_nonzero_scalar(
+        rng,
+        b"veylith.disclosure.sender.nonce.v1",
+        &tx_secret,
+        &[
+            &stealth.tx_pubkey,
+            &stealth.output_pubkey,
+            &recipient.view_pk,
+            &recipient.spend_pk,
+            &shared_point,
+            auditor_context,
+        ],
+    );
     let r1 = RistrettoPoint::mul_base(&k).compress().to_bytes();
     let r2 = (*k * v_pt).compress().to_bytes();
     let c = hash_to_scalar(
@@ -520,7 +553,12 @@ pub fn prove_spend_auth(
     let u = key_image_generator();
     let nullifier = (one_time_spend_sk * u).compress().to_bytes();
 
-    let k = Zeroizing::new(random_nonzero_scalar(rng));
+    let k = hedged_nonzero_scalar(
+        rng,
+        b"veylith.spend_auth.nonce.v1",
+        &one_time_spend_sk,
+        &[&pk, &nullifier, commitment_hash, tx_binding],
+    );
     let r_g = RistrettoPoint::mul_base(&k).compress().to_bytes();
     let r_h = (*k * u).compress().to_bytes();
     let c = hash_to_scalar(
@@ -619,7 +657,12 @@ pub fn prove_blinding_excess(
     let excess_pk = RistrettoPoint::mul_base(&blinding_excess)
         .compress()
         .to_bytes();
-    let nonce = Zeroizing::new(random_nonzero_scalar(rng));
+    let nonce = hedged_nonzero_scalar(
+        rng,
+        b"veylith.pedersen.excess.nonce.v1",
+        &blinding_excess,
+        &[&excess_pk, tx_binding],
+    );
     let r_point = RistrettoPoint::mul_base(&nonce).compress().to_bytes();
     let c = hash_to_scalar(
         b"veylith.pedersen.excess.v1",
@@ -671,6 +714,32 @@ pub fn verify_mixed_pedersen_balance(
     let c = hash_to_scalar(
         b"veylith.pedersen.excess.v1",
         &[&excess_pk, &proof.r_point, tx_binding],
+    );
+    RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c), &excess_pt, &s) == r_pt
+}
+
+/// Verifies a Schnorr opening proof that `value_commit` commits to exact `amount_units` of `asset_id`.
+pub fn verify_asset_pedersen_opening(
+    asset_id: AssetId,
+    value_commit: &ValueCommitment,
+    amount_units: u64,
+    binding: &[u8],
+    proof: &ExcessSchnorrProof,
+) -> bool {
+    let Some(c_pt) = value_commit.to_point() else {
+        return false;
+    };
+    let Some(r_pt) = CompressedRistretto(proof.r_point).decompress() else {
+        return false;
+    };
+    let Some(s) = Scalar::from_canonical_bytes(proof.s_scalar).into_option() else {
+        return false;
+    };
+    let excess_pt = c_pt - Scalar::from(amount_units) * generator_for_asset(asset_id);
+    let excess_pk = excess_pt.compress().to_bytes();
+    let c = hash_to_scalar(
+        b"veylith.pedersen.excess.v1",
+        &[&excess_pk, &proof.r_point, binding],
     );
     RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c), &excess_pt, &s) == r_pt
 }

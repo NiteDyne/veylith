@@ -1201,8 +1201,13 @@ fn run_attacks(rng: &mut DeterministicRng) {
         btc_rp,
         encrypt_asset_note_memo(btc_sh, &btc_st, btc_asset, btc_amt, btc_b, "btc"),
     );
+    let btc_open = prove_blinding_excess(
+        rng,
+        btc_b,
+        &LedgerState::compute_bridge_mint_binding(&btc_note, btc_amt),
+    );
     let btc_leaf = ledger
-        .mint_bridged_asset_note(btc_note.clone(), btc_amt)
+        .mint_bridged_asset_note(btc_note.clone(), btc_amt, &btc_open)
         .unwrap();
     let (btc_sk, _) = btc_owner.recover_output(&btc_note.stealth).unwrap();
     let btc_ring_idx = vec![0u64, btc_leaf as u64];
@@ -2132,10 +2137,10 @@ fn verify_attack_check_22_wave_stark(rng: &mut DeterministicRng) {
         nullifier_hash: [0x11; 32],
         output_commitment: [0x22; 32],
     };
-    let proof = prove_batch(&[row], 500_000, 0, 0, 0).expect("prove single wave batch");
+    let proof = prove_batch(&[row], 500_000, 0, [0; 4]).expect("prove single wave batch");
     verify_batch(&proof).expect("valid wave proof verifies");
     let mut bad_proof = proof;
-    bad_proof.public_inputs.final_acc1 ^= 1;
+    bad_proof.public_inputs.final_digest[0] ^= 1;
     let err_tamper = verify_batch(&bad_proof).unwrap_err();
     println!(
         "  [BLOCKED] 22. Live {}-bit VeyBatchAir wave tamper -> verified={} tx_count={} rejected={err_tamper}",
@@ -2986,7 +2991,7 @@ fn run_stark_benchmark(seed: u64) {
     for &n in &batch_sizes {
         let slice = &rows[..n];
         let t_prove = Instant::now();
-        let (raw_proof, pis) = prove_batch_raw(slice, init_pool, init_burned, 11, 29)
+        let (raw_proof, pis) = prove_batch_raw(slice, init_pool, init_burned, [11, 29, 0, 0])
             .expect("Plonky3 STARK prove_batch_raw");
         let prove_dt = t_prove.elapsed();
         let proof_bytes = serde_json::to_vec(&raw_proof)
@@ -2998,7 +3003,7 @@ fn run_stark_benchmark(seed: u64) {
         let verify_dt = t_verify.elapsed();
 
         let mut bad_pis = pis.clone();
-        bad_pis.final_acc1 ^= 1;
+        bad_pis.final_digest[0] ^= 1;
         assert!(verify_batch_raw(&raw_proof, &bad_pis).is_err());
 
         let prove_tps = n as f64 / prove_dt.as_secs_f64();
@@ -3013,7 +3018,7 @@ fn run_stark_benchmark(seed: u64) {
             proof_bytes
         );
     }
-    println!("  [BLOCKED] Tampered batch final_acc1 rejected by STARK verifier");
+    println!("  [BLOCKED] Tampered batch final_digest rejected by STARK verifier");
 }
 
 fn run_fcmp_benchmark(seed: u64) {

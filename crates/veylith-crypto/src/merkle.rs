@@ -1,8 +1,16 @@
 //! Append-only BLAKE3 binary Merkle accumulator over committed note hashes.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::hash32;
+
+static EMPTY_MERKLE_NODE: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn empty_merkle_node() -> [u8; 32] {
+    *EMPTY_MERKLE_NODE.get_or_init(|| hash32(b"veylith.merkle.empty.v1", &[]))
+}
 
 /// Cryptographic Merkle proof for membership in the global note accumulator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +47,7 @@ impl MerkleAccumulator {
             let right = self.levels[depth]
                 .get(left_idx + 1)
                 .copied()
-                .unwrap_or(left);
+                .unwrap_or_else(empty_merkle_node);
             let parent = hash32(b"veylith.merkle.node.v1", &[&left, &right]);
             let parent_idx = left_idx >> 1;
             if depth + 1 == self.levels.len() {
@@ -85,7 +93,10 @@ impl MerkleAccumulator {
         for level in &self.levels[..depth_count] {
             let is_right = (idx & 1) == 1;
             let sib_idx = if is_right { idx - 1 } else { idx + 1 };
-            let sib = level.get(sib_idx).copied().unwrap_or(level[idx]);
+            let sib = level
+                .get(sib_idx)
+                .copied()
+                .unwrap_or_else(empty_merkle_node);
             siblings.push((sib, is_right));
             idx >>= 1;
         }

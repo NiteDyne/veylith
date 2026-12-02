@@ -350,6 +350,8 @@ pub fn compute_pq_recovery_commitment(
 pub struct ValidatorBondRecord {
     pub validator_id: [u8; 32],
     pub burn_commitment: [u8; 32],
+    #[serde(default)]
+    pub vrf_pubkey: [u8; 32],
     pub self_bond_motes: u64,
     #[serde(default)]
     pub ecosystem_grant_bond_motes: u64,

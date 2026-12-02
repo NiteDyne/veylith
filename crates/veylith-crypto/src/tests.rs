@@ -681,10 +681,11 @@ fn incremental_merkle_accumulator_matches_naive_across_sizes() {
             .iter()
             .map(|c| hash32(b"veylith.merkle.leaf.v1", &[c]))
             .collect();
+        let empty = hash32(b"veylith.merkle.empty.v1", &[]);
         while lvl.len() > 1 {
             let mut next = Vec::new();
             for pair in lvl.chunks(2) {
-                let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+                let right = if pair.len() == 2 { pair[1] } else { empty };
                 next.push(hash32(b"veylith.merkle.node.v1", &[&pair[0], &right]));
             }
             lvl = next;
@@ -721,10 +722,11 @@ fn incremental_poseidon2_accumulator_matches_naive_across_sizes() {
             .iter()
             .map(|c| poseidon2_hash_bytes(b"veylith.poseidon2.leaf.v1", &[c]))
             .collect();
+        let empty = poseidon2_hash_bytes(b"veylith.poseidon2.empty.v1", &[]);
         while lvl.len() > 1 {
             let mut next = Vec::new();
             for pair in lvl.chunks(2) {
-                let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+                let right = if pair.len() == 2 { pair[1] } else { empty };
                 next.push(poseidon2_hash_bytes(
                     b"veylith.poseidon2.node.v1",
                     &[&pair[0], &right],
@@ -1465,4 +1467,150 @@ fn pq_hybrid_stealth_derivation_recovery_memo_and_domain_separation() {
         .unwrap_err(),
         PqKemError::InvalidStealthSecret
     );
+}
+
+#[test]
+fn merkle_and_poseidon2_accumulators_reject_odd_leaf_duplication_cve_2012_2459() {
+    let leaves = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
+
+    let mut blake_acc = MerkleAccumulator::default();
+    for leaf in leaves {
+        blake_acc.append(leaf);
+    }
+    let blake_root = blake_acc.root();
+    let proof_2 = blake_acc.prove(2).expect("proof for leaf 2");
+    assert!(MerkleAccumulator::verify(blake_root, leaves[2], &proof_2));
+    // Under odd-node duplication, leaf_index=3 with leaf 2's value and proof_2's siblings would verify.
+    let mut forged_blake = proof_2.clone();
+    forged_blake.leaf_index = 3;
+    assert!(
+        !MerkleAccumulator::verify(blake_root, leaves[2], &forged_blake),
+        "MerkleAccumulator must reject CVE-2012-2459 duplicated trailing leaf forgery"
+    );
+
+    let mut p2_acc = Poseidon2Accumulator::default();
+    for leaf in leaves {
+        p2_acc.append(leaf);
+    }
+    let p2_root = p2_acc.root();
+    let p2_proof_2 = p2_acc.prove(2).expect("poseidon2 proof for leaf 2");
+    assert!(Poseidon2Accumulator::verify(
+        p2_root,
+        leaves[2],
+        &p2_proof_2
+    ));
+    let mut forged_p2 = p2_proof_2.clone();
+    forged_p2.leaf_index = 3;
+    assert!(
+        !Poseidon2Accumulator::verify(p2_root, leaves[2], &forged_p2),
+        "Poseidon2Accumulator must reject CVE-2012-2459 duplicated trailing leaf forgery"
+    );
+}
+
+#[test]
+fn hedged_schnorr_nonces_resist_reused_rng_state() {
+    let mut key_rng = DeterministicRng::from_seed(9901);
+    let tkp = TransparentKeypair::generate(&mut key_rng);
+    let mut rng_a = DeterministicRng::from_seed(42);
+    let mut rng_b = DeterministicRng::from_seed(42);
+    let (r1, s1) = tkp.sign(&mut rng_a, b"veylith.test.hedged.v1", b"msg-one");
+    let (r2, s2) = tkp.sign(&mut rng_b, b"veylith.test.hedged.v1", b"msg-two");
+    assert_ne!(
+        r1, r2,
+        "reused RNG across messages must not reuse Schnorr nonce"
+    );
+    assert!(verify_transparent_sig(
+        &tkp.public_key(),
+        b"veylith.test.hedged.v1",
+        b"msg-one",
+        &r1,
+        &s1,
+    ));
+    assert!(verify_transparent_sig(
+        &tkp.public_key(),
+        b"veylith.test.hedged.v1",
+        b"msg-two",
+        &r2,
+        &s2,
+    ));
+
+    let okp = crate::onion::OnionKeypair::generate(&mut key_rng);
+    let mut rng_c = DeterministicRng::from_seed(77);
+    let mut rng_d = DeterministicRng::from_seed(77);
+    let (or1, os1) = okp.sign_schnorr(&mut rng_c, b"veylith.onion.hedged.v1", b"ticket-a");
+    let (or2, os2) = okp.sign_schnorr(&mut rng_d, b"veylith.onion.hedged.v1", b"ticket-b");
+    assert_ne!(
+        or1, or2,
+        "OnionKeypair must hedge Schnorr nonces against RNG reuse"
+    );
+    assert!(crate::onion::verify_schnorr(
+        &okp.public(),
+        b"veylith.onion.hedged.v1",
+        b"ticket-a",
+        &or1,
+        &os1,
+    ));
+    assert!(crate::onion::verify_schnorr(
+        &okp.public(),
+        b"veylith.onion.hedged.v1",
+        b"ticket-b",
+        &or2,
+        &os2,
+    ));
+}
+
+#[test]
+fn asset_pedersen_opening_and_checkpoint_sig_verify_and_reject_forgeries() {
+    let mut rng = DeterministicRng::from_seed(9902);
+    let asset_id = AssetId::derive(b"test-bridge-usdc");
+    let amount = 1_250_000u64;
+    let blinding = random_scalar(&mut rng);
+    let commit = ValueCommitment::commit_asset(asset_id, amount, blinding);
+    let binding = hash32(b"veylith.test.bridge_open.v1", &[&asset_id.0, &commit.0]);
+    let proof = prove_blinding_excess(&mut rng, blinding, &binding);
+    assert!(verify_asset_pedersen_opening(
+        asset_id, &commit, amount, &binding, &proof,
+    ));
+    assert!(!verify_asset_pedersen_opening(
+        asset_id,
+        &commit,
+        amount + 1,
+        &binding,
+        &proof,
+    ));
+    assert!(!verify_asset_pedersen_opening(
+        AssetId::NATIVE_VYLT,
+        &commit,
+        amount,
+        &binding,
+        &proof,
+    ));
+    assert!(!verify_asset_pedersen_opening(
+        asset_id,
+        &commit,
+        amount,
+        &[0xAA; 32],
+        &proof,
+    ));
+
+    let v1 = TrapdoorValidatorKey::generate(&mut rng);
+    let v2 = TrapdoorValidatorKey::generate(&mut rng);
+    let digest = hash32(b"veylith.test.checkpoint.v1", &[b"state-root"]);
+    let (r, s) = v1.sign_checkpoint(&mut rng, &digest);
+    assert!(verify_checkpoint_sig(&v1.burn_commitment, &digest, &r, &s));
+    assert!(!verify_checkpoint_sig(&v2.burn_commitment, &digest, &r, &s));
+    assert!(!verify_checkpoint_sig(
+        &v1.burn_commitment,
+        &[0xFF; 32],
+        &r,
+        &s
+    ));
+    let mut bad_s = s;
+    bad_s[0] ^= 1;
+    assert!(!verify_checkpoint_sig(
+        &v1.burn_commitment,
+        &digest,
+        &r,
+        &bad_s,
+    ));
 }

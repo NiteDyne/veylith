@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use veylith_crypto::poseidon2::Poseidon2Accumulator;
 use veylith_crypto::{
-    extract_burn_secret, is_valid_non_identity_point, verify_mixed_pedersen_balance,
-    verify_transparent_sig, AssetId, MerkleAccumulator, RangeProof64, RingBatchItem, RingMember,
-    RingSpendProof, ValueCommitment,
+    extract_burn_secret, hash32, is_valid_non_identity_point, verify_asset_pedersen_opening,
+    verify_mixed_pedersen_balance, verify_transparent_sig, AssetId, ExcessSchnorrProof,
+    MerkleAccumulator, RangeProof64, RingBatchItem, RingMember, RingSpendProof, ValueCommitment,
 };
 
 pub mod codec;
@@ -418,17 +418,41 @@ impl LedgerState {
         Ok(leaf_index)
     }
 
-    /// Mints a shielded non-native MASP asset note (e.g., bridged `vBTC` / `vUSD`) and updates its pool tracker.
+    /// Computes the canonical binding digest for a bridged non-native MASP mint opening proof.
+    pub fn compute_bridge_mint_binding(output: &ShieldedOutput, amount_units: u64) -> [u8; 32] {
+        hash32(
+            b"veylith.ledger.bridge_mint.v1",
+            &[
+                &output.asset_id.0,
+                &output.commitment_hash,
+                &amount_units.to_le_bytes(),
+            ],
+        )
+    }
+
+    /// Mints a shielded non-native MASP asset note (e.g., bridged `vBTC` / `vUSD`) after verifying
+    /// `opening_proof` binds `output.value_commit` to `amount_units * H_asset`, and updates its pool tracker.
     pub fn mint_bridged_asset_note(
         &mut self,
         output: ShieldedOutput,
         amount_units: u64,
+        opening_proof: &ExcessSchnorrProof,
     ) -> Result<usize, LedgerError> {
         if output.asset_id == AssetId::NATIVE_VYLT {
             return Err(LedgerError::InvalidAssetId);
         }
         if amount_units == 0 {
             return Err(LedgerError::ZeroAmount);
+        }
+        let binding = Self::compute_bridge_mint_binding(&output, amount_units);
+        if !verify_asset_pedersen_opening(
+            output.asset_id,
+            &output.value_commit,
+            amount_units,
+            &binding,
+            opening_proof,
+        ) {
+            return Err(LedgerError::InvalidBalanceProof);
         }
         let current = self
             .shielded_asset_pools
@@ -535,6 +559,7 @@ impl LedgerState {
             ValidatorBondRecord {
                 validator_id,
                 burn_commitment,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes,
                 ecosystem_grant_bond_motes: 0,
                 vested_ecosystem_motes: 0,
@@ -615,6 +640,7 @@ impl LedgerState {
             ValidatorBondRecord {
                 validator_id,
                 burn_commitment,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 0,
                 ecosystem_grant_bond_motes: grant_motes,
                 vested_ecosystem_motes: 0,
@@ -782,6 +808,33 @@ impl LedgerState {
         self.ecosystem_infra_remaining_motes = next_eco_remaining;
         self.ecosystem_infra_vested_released_motes = next_eco_released;
         Ok(outcome)
+    }
+
+    /// Binds a canonical non-identity ECVRF public key to an active unslashed validator bond.
+    pub fn set_validator_vrf_pubkey(
+        &mut self,
+        validator_id: [u8; 32],
+        vrf_pubkey: [u8; 32],
+    ) -> Result<(), LedgerError> {
+        if !is_valid_non_identity_point(&vrf_pubkey) {
+            return Err(LedgerError::InvalidBurnCommitment);
+        }
+        if self
+            .validator_bonds
+            .iter()
+            .any(|(id, b)| *id != validator_id && b.vrf_pubkey == vrf_pubkey)
+        {
+            return Err(LedgerError::ValidatorAlreadyRegistered);
+        }
+        let bond = self
+            .validator_bonds
+            .get_mut(&validator_id)
+            .ok_or(LedgerError::UnknownValidatorBond)?;
+        if bond.slashed {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        bond.vrf_pubkey = vrf_pubkey;
+        Ok(())
     }
 
     /// Registers an epoch `ConfidentialStake` snapshot backed by an active, unslashed `ValidatorBondRecord`.
@@ -2405,6 +2458,7 @@ fn validate_snapshot_bonds(
 ) -> Result<RebuiltValidatorBonds, LedgerError> {
     let mut map = BTreeMap::new();
     let mut burn_map = BTreeMap::new();
+    let mut vrf_keys = HashSet::new();
     let mut slashed_burns = HashSet::new();
     let mut active_user_bonded = 0u128;
     let mut active_eco_bonded = 0u128;
@@ -2418,6 +2472,18 @@ fn validate_snapshot_bonds(
             return Err(LedgerError::CorruptSnapshot(
                 "validator bond has invalid or identity key",
             ));
+        }
+        if bond.vrf_pubkey != [0u8; 32] {
+            if !is_valid_non_identity_point(&bond.vrf_pubkey) {
+                return Err(LedgerError::CorruptSnapshot(
+                    "validator bond has invalid or identity vrf_pubkey",
+                ));
+            }
+            if !vrf_keys.insert(bond.vrf_pubkey) {
+                return Err(LedgerError::CorruptSnapshot(
+                    "duplicate vrf_pubkey in validator_bonds",
+                ));
+            }
         }
         if map.insert(bond.validator_id, bond.clone()).is_some() {
             return Err(LedgerError::CorruptSnapshot(

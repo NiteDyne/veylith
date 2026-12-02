@@ -42,7 +42,7 @@ use curve25519_dalek::{
     scalar::Scalar,
 };
 use rand_core::{CryptoRng, CryptoRngCore, RngCore};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Encodes arbitrary bytes as lowercase hexadecimal.
 pub fn encode_hex(bytes: &[u8]) -> String {
@@ -237,6 +237,35 @@ pub fn random_nonzero_scalar(rng: &mut impl CryptoRngCore) -> Scalar {
         if s != Scalar::ZERO {
             return s;
         }
+    }
+}
+
+/// Derives a hedged non-zero Schnorr/DLEQ nonce from `(secret, context, rng)` so weak or reused
+/// RNG state cannot repeat nonces across distinct messages and recover `secret`.
+pub(crate) fn hedged_nonzero_scalar(
+    rng: &mut impl CryptoRngCore,
+    domain: &[u8],
+    secret: &Scalar,
+    context: &[&[u8]],
+) -> Zeroizing<Scalar> {
+    let secret_bytes = Zeroizing::new(secret.to_bytes());
+    let mut rand_bytes = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(&mut *rand_bytes);
+    let mut ctr = 0u32;
+    loop {
+        let ctr_le = ctr.to_le_bytes();
+        let mut hasher = DomainHasher::new(domain, context.len() + 3);
+        hasher.update_part(secret_bytes.as_slice());
+        hasher.update_part(rand_bytes.as_slice());
+        hasher.update_part(&ctr_le);
+        for part in context {
+            hasher.update_part(part);
+        }
+        let s = hasher.finalize_scalar();
+        if s != Scalar::ZERO {
+            return Zeroizing::new(s);
+        }
+        ctr = ctr.wrapping_add(1);
     }
 }
 

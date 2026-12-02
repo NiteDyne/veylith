@@ -354,10 +354,19 @@ impl OutboundSender {
         }
     }
 
+    pub(crate) fn relay_wire(&self, target: &SocketAddr, msg: &WireMessage) {
+        match self {
+            Self::Quic(q) => q.send_wire_nonblocking(*target, msg),
+            Self::Tcp | Self::ObfsBridge { .. } => {
+                let _ = self.send_wire(target, msg);
+            }
+        }
+    }
+
     pub(crate) fn broadcast_fluff(&self, peers: &[SocketAddr], tx: &VeyTx) {
         let msg = WireMessage::TxFluff(Box::new(tx.clone()));
         for peer in peers {
-            let _ = self.send_wire(peer, &msg);
+            self.relay_wire(peer, &msg);
         }
     }
 }
@@ -972,7 +981,7 @@ fn dispatch_origin_tx(
             }
         }
     };
-    forward_stem_or_fluff(digest, &tx, decision, inner, sender);
+    forward_stem_or_fluff(digest, &tx, decision, inner, sender, false);
     Ok(())
 }
 
@@ -982,10 +991,15 @@ fn forward_stem_or_fluff(
     decision: (RouteAction, Vec<SocketAddr>),
     inner: &Mutex<NodeInner>,
     sender: &OutboundSender,
+    nonblocking_quic: bool,
 ) {
     match decision.0 {
         RouteAction::Stem(target) => {
             let msg = WireMessage::TxStem(Box::new(tx.clone()));
+            if nonblocking_quic && matches!(sender, OutboundSender::Quic(_)) {
+                sender.relay_wire(&target, &msg);
+                return;
+            }
             if sender.send_wire(&target, &msg).is_err() {
                 let peers = if let Ok(mut guard) = inner.lock() {
                     guard.router.clear_embargo(&digest);
@@ -1057,7 +1071,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     }
                 }
             };
-            forward_stem_or_fluff(verified_digest, &tx, forward, inner, sender);
+            forward_stem_or_fluff(verified_digest, &tx, forward, inner, sender, true);
         }
         WireMessage::TxFluff(tx_box) => {
             let tx = *tx_box;
@@ -1130,7 +1144,7 @@ pub(crate) fn dispatch_inbound_wire_message(
             if let Some(peers) = relay_peers {
                 let out = WireMessage::DagHeaderBroadcast(Box::new(hdr));
                 for peer in peers {
-                    let _ = sender.send_wire(&peer, &out);
+                    sender.relay_wire(&peer, &out);
                 }
             }
         }
@@ -1178,7 +1192,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     tx_digests,
                 };
                 for peer in peers {
-                    let _ = sender.send_wire(&peer, &out);
+                    sender.relay_wire(&peer, &out);
                 }
             }
         }

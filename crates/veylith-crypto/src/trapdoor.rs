@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    decompress_non_identity, hash32, hash_to_scalar,
+    decompress_non_identity, hash32, hash_to_scalar, hedged_nonzero_scalar,
     merkle::{MerkleAccumulator, MerkleProof},
-    random_nonzero_scalar,
+    onion, random_nonzero_scalar,
 };
+
+/// Domain separation tag for validator quorum checkpoint Schnorr attestations.
+pub const CHECKPOINT_SIG_DOMAIN: &[u8] = b"veylith.node.checkpoint.sig.v1";
 
 /// Computes the deterministic Merkle leaf binding a VeilStake validator's `(epoch, round)` slope commitment.
 pub fn slope_commitment_leaf(epoch: u64, round: u64, slope_commitment: &[u8; 32]) -> [u8; 32] {
@@ -143,6 +146,46 @@ impl TrapdoorValidatorKey {
             response: y.to_bytes(),
         })
     }
+
+    /// Produces a hedged-nonce Schnorr attestation over `bundle_digest` under `CHECKPOINT_SIG_DOMAIN`.
+    ///
+    /// Uses an independent hedged ephemeral nonce rather than `round_slope`, so checkpoint
+    /// attestations cannot interact algebraically with round-header trapdoors.
+    pub fn sign_checkpoint(
+        &self,
+        rng: &mut impl CryptoRngCore,
+        bundle_digest: &[u8; 32],
+    ) -> ([u8; 32], [u8; 32]) {
+        let k = hedged_nonzero_scalar(
+            rng,
+            b"veylith.node.checkpoint.nonce.v1",
+            &self.nf_burn_secret,
+            &[&self.burn_commitment, bundle_digest],
+        );
+        let r_bytes = RistrettoPoint::mul_base(&k).compress().to_bytes();
+        let c = hash_to_scalar(
+            CHECKPOINT_SIG_DOMAIN,
+            &[&self.burn_commitment, &r_bytes, bundle_digest],
+        );
+        let s = (*k) + c * self.nf_burn_secret;
+        (r_bytes, s.to_bytes())
+    }
+}
+
+/// Verifies a validator checkpoint attestation produced by `TrapdoorValidatorKey::sign_checkpoint`.
+pub fn verify_checkpoint_sig(
+    burn_commitment: &[u8; 32],
+    bundle_digest: &[u8; 32],
+    sig_r: &[u8; 32],
+    sig_s: &[u8; 32],
+) -> bool {
+    onion::verify_schnorr(
+        burn_commitment,
+        CHECKPOINT_SIG_DOMAIN,
+        bundle_digest,
+        sig_r,
+        sig_s,
+    )
 }
 
 /// Verifies a round header signature against the validator's anonymous `burn_commitment` and `epoch_slope_root`.

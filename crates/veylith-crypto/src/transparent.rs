@@ -5,8 +5,8 @@ use rand_core::CryptoRngCore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    format_transparent_address, format_transparent_address_for_network, hash_to_scalar, onion,
-    random_nonzero_scalar, AddressNetwork,
+    format_transparent_address, format_transparent_address_for_network, hash_to_scalar,
+    hedged_nonzero_scalar, onion, random_nonzero_scalar, AddressNetwork,
 };
 
 /// Canonical prefix for public / exchange transparent addresses (`VYLTP...`).
@@ -93,14 +93,19 @@ impl TransparentKeypair {
         format_transparent_address_for_network(&self.pk, network)
     }
 
-    /// Signs `message` under `domain` using domain-separated Ristretto255 Schnorr.
+    /// Signs `message` under `domain` using hedged-nonce domain-separated Ristretto255 Schnorr.
     pub fn sign(
         &self,
         rng: &mut impl CryptoRngCore,
         domain: &[u8],
         message: &[u8],
     ) -> ([u8; 32], [u8; 32]) {
-        let k = Zeroizing::new(random_nonzero_scalar(rng));
+        let k = hedged_nonzero_scalar(
+            rng,
+            b"veylith.transparent.nonce.v1",
+            &self.sk,
+            &[domain, &self.pk, message],
+        );
         let r_bytes = RistrettoPoint::mul_base(&k).compress().to_bytes();
         let c = hash_to_scalar(domain, &[&self.pk, &r_bytes, message]);
         let s = (*k) + c * self.sk;

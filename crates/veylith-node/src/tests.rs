@@ -262,11 +262,14 @@ fn wallet_scan_rejects_fake_memo_spoofing_and_non_native_masp_mixing() {
     let blind_btc = random_scalar(&mut rng);
     let (commit_btc, range_btc) = RangeProof64::prove_asset(&mut rng, btc, 500, blind_btc);
     let memo_btc = encrypt_asset_note_memo(shared_btc, &stealth_btc, btc, 500, blind_btc, "btc");
+    let btc_note = ShieldedOutput::new_asset(btc, stealth_btc, commit_btc, range_btc, memo_btc);
+    let btc_open = veylith_crypto::prove_blinding_excess(
+        &mut rng,
+        blind_btc,
+        &LedgerState::compute_bridge_mint_binding(&btc_note, 500),
+    );
     node.ledger
-        .mint_bridged_asset_note(
-            ShieldedOutput::new_asset(btc, stealth_btc, commit_btc, range_btc, memo_btc),
-            500,
-        )
+        .mint_bridged_asset_note(btc_note, 500, &btc_open)
         .unwrap();
 
     // 2. Insert a 0-mote VYLT commitment whose encrypted memo falsely claims 999 VYLT.
@@ -1324,6 +1327,41 @@ fn bridge_directory_announce_fetch_and_rate_limiting_over_rpc() {
         );
         // Independent IP remains unthrottled.
         assert!(g.check_onion_rate_limit("203.0.113.6").is_ok());
+
+        // Per-IP active bridge cap (MAX_BRIDGES_PER_IP = 4) blocks single-IP directory flooding.
+        for i in 0..MAX_BRIDGES_PER_IP {
+            let bkp = BridgeKeypair::generate(&mut rng);
+            let okp = OnionKeypair::generate(&mut rng);
+            let t = BridgeTicket::sign(
+                &mut rng,
+                &bkp,
+                okp.public(),
+                format!("cap-{i}.example.net:443"),
+                String::from("wss"),
+                now,
+                600,
+            )
+            .unwrap();
+            assert!(g.announce_bridge_with_limit("198.51.100.9", t).is_ok());
+        }
+        let extra_bkp = BridgeKeypair::generate(&mut rng);
+        let extra_okp = OnionKeypair::generate(&mut rng);
+        let extra_t = BridgeTicket::sign(
+            &mut rng,
+            &extra_bkp,
+            extra_okp.public(),
+            String::from("cap-overflow.example.net:443"),
+            String::from("wss"),
+            now,
+            600,
+        )
+        .unwrap();
+        assert_eq!(
+            g.announce_bridge_with_limit("198.51.100.9", extra_t)
+                .unwrap_err()
+                .0,
+            "429 Too Many Requests"
+        );
     }
 }
 
@@ -3383,12 +3421,49 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
     assert_eq!(st, 200);
     let bundle: CheckpointSyncBundle = serde_json::from_str(&body).expect("parse checkpoint json");
     assert_eq!(bundle.summary.committed_output_count, 1);
+    assert_eq!(bundle.attestations.len(), 4);
     assert_eq!(
         bundle.summary.last_wave_cert.as_ref().map(|c| c.verified),
         Some(true)
     );
 
     let mut target = NodeEngine::new(9702).expect("boot target node");
+
+    // Case 0: Missing quorum, forged signature, duplicate signer, and unknown validator must fail.
+    let mut no_quorum = bundle.clone();
+    no_quorum.attestations.truncate(2);
+    assert!(target
+        .import_verified_checkpoint(no_quorum)
+        .unwrap_err()
+        .contains("insufficient checkpoint quorum"));
+
+    let mut bad_sig = bundle.clone();
+    bad_sig.attestations[0].sig_s[0] ^= 0x01;
+    assert!(target
+        .import_verified_checkpoint(bad_sig)
+        .unwrap_err()
+        .contains("invalid validator Schnorr attestation"));
+
+    let mut dup_signer = bundle.clone();
+    dup_signer.attestations[1] = dup_signer.attestations[0].clone();
+    assert!(target
+        .import_verified_checkpoint(dup_signer)
+        .unwrap_err()
+        .contains("duplicate validator attestation"));
+
+    let mut rogue_signer = bundle.clone();
+    let rogue_val = veylith_crypto::TrapdoorValidatorKey::generate(&mut rng);
+    let (rr, rs) = rogue_val.sign_checkpoint(&mut rng, &rogue_signer.bundle_digest);
+    rogue_signer.attestations[0] = CheckpointAttestation {
+        validator_burn_commitment: rogue_val.burn_commitment,
+        sig_r: rr,
+        sig_s: rs,
+    };
+    assert!(target
+        .import_verified_checkpoint(rogue_signer)
+        .unwrap_err()
+        .contains("unknown or slashed validator"));
+
     target
         .import_verified_checkpoint(bundle.clone())
         .expect("import verified checkpoint");
@@ -3407,6 +3482,14 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
             .collect::<Vec<_>>(),
         target.dag.committed_rounds
     );
+
+    // Rate-limit enforcement on GET /api/checkpoint (12 reqs/min; 1 already used above).
+    for _ in 0..11 {
+        let (code, _) = http_get_raw(addr, "/api/checkpoint");
+        assert_eq!(code, 200);
+    }
+    let (limited_code, _) = http_get_raw(addr, "/api/checkpoint");
+    assert_eq!(limited_code, 429);
 
     // Case 1: Tampering summary or dag_headers invalidates bundle_digest.
     let mut bad_digest = bundle.clone();

@@ -156,13 +156,15 @@ fn dispatch_node_rpc(
     }
 
     match req.method.as_str() {
-        "GET" => dispatch_get_rpc(&req.path, &req.query, engine),
+        "GET" => dispatch_get_rpc(req, engine),
         "POST" => dispatch_post_rpc(req, engine),
         _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),
     }
 }
 
-fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
+fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
+    let path = req.path.as_str();
+    let query = req.query.as_str();
     match path {
         "/" => {
             let mode = engine.read().map(|g| g.mode()).unwrap_or(NodeMode::Testnet);
@@ -275,12 +277,13 @@ fn dispatch_get_rpc(path: &str, query: &str, engine: &Arc<RwLock<NodeEngine>>) -
             RpcReply::json_ok(&guard.list_bridges())
         }
         "/api/checkpoint" => {
-            let Ok(guard) = engine.read() else {
+            let requester_ip = requester_ip_key(req);
+            let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
-            match guard.export_checkpoint_bundle() {
+            match guard.export_checkpoint_bundle_for_rpc(&requester_ip) {
                 Ok(bundle) => RpcReply::json_ok(&bundle),
-                Err(e) => RpcReply::json_err(500, "500 Internal Server Error", &e),
+                Err((status_line, msg)) => RpcReply::from_engine_err(status_line, msg),
             }
         }
         _ => RpcReply::json_err(404, "404 Not Found", "unknown route"),

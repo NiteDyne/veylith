@@ -12,7 +12,7 @@ Experimental Layer-1 blockchain prototype in Rust pairing stealth-address privat
 Requires Rust (`rustc 1.96.0` verified in workspace):
 
 ```powershell
-# Workspace tests (206 passing) and strict clippy checks (0 warnings)
+# Workspace tests (216 passing) and strict clippy checks (0 warnings)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -62,7 +62,7 @@ cargo run -p veylith-wallet -- unshield --from alice --to <VYLTP_ADDRESS> --amou
 cargo run -p veylith-wallet -- public-balance --name alice
 cargo run -p veylith-wallet -- send-public --from alice --to <VYLTP_ADDRESS> --amount 5 --memo-tag 77
 cargo run -p veylith-wallet -- shield-public --from alice --amount 10 --memo "back-to-stealth"
-cargo run -p veylith-wallet -- payment-uri --to alice --public --amount 5 --memo-tag 77
+cargo run -p veylith-wallet -- payment-uri --name alice --public --amount 5 --memo-tag 77
 ```
 
 ### Formal Specifications (Optional)
@@ -78,13 +78,13 @@ quint verify specs/veil_stake.qnt --max-steps=6
 
 | Crate / Directory | Role |
 | :--- | :--- |
-| `crates/veylith-crypto` | Ristretto255 DKSAP-v2 stealth keys, opt-in hybrid `X25519 + ML-KEM-768` KEM, Crockford Base32 `VYLTP`/`VYLTZ` addresses and `VYLT:` POS URIs, Pedersen commitments, 672B Bulletproofs, 1-of-64 Triptych rings, ECVRF, Sphinx onions, incremental BLAKE3/Poseidon2 accumulators, and blind round trapdoors |
-| `crates/veylith-ledger` | Dual-lane `VeyTx` verification and state transitions, hidden-index `RingSpend` unshielding, MASP turnstile accounting, dynamic `VeilStake` bond registry (`10,000 VYLT` self-bond, `10x` delegation cap, `14`-epoch unbonding), `PoolFreezeState` emergency PQ recovery, monetary policy, and canonical binary codecs |
-| `crates/veylith-prover` | `Plonky3` (`0.9.0-rc.2`) Goldilocks FRI-STARK provers at `128`-bit conjectured PQ soundness (`VeyBatchAir` wave accounting and `VeyFcmpAir` depth-32 Poseidon2 membership) |
-| `crates/veylith-consensus` | Uncertified 3-round causal DAG-BFT (`VeyDag` with suite-versioned headers and equivocation convergence) and pure-integer ECVRF stake-weighted committee sortition (`VeilStake`) |
+| `crates/veylith-crypto` | Ristretto255 DKSAP-v2 stealth keys, opt-in hybrid `X25519 + ML-KEM-768` KEM, Crockford Base32 `VYLTP`/`VYLTZ` addresses and `VYLT:` POS URIs, Pedersen commitments, 672B Bulletproofs, 1-of-64 Triptych rings, hedged-nonce ECVRF/Schnorr, Sphinx onions, empty-sentinel incremental BLAKE3/Poseidon2 accumulators, and blind round trapdoors |
+| `crates/veylith-ledger` | Dual-lane `VeyTx` verification and state transitions, hidden-index `RingSpend` unshielding, MASP turnstile accounting with Pedersen-verified bridge mints, dynamic `VeilStake` bond registry (`10,000 VYLT` self-bond, `10x` delegation cap, `14`-epoch unbonding, `vrf_pubkey` binding), `PoolFreezeState` emergency PQ recovery, monetary policy, and canonical binary codecs |
+| `crates/veylith-prover` | `Plonky3` (`0.9.0-rc.2`) Goldilocks FRI-STARK provers at `128`-bit conjectured PQ soundness (`VeyBatchAir` 256-bit in-circuit Poseidon2-12 wave sponge and `VeyFcmpAir` depth-32 Poseidon2 membership) |
+| `crates/veylith-consensus` | Uncertified 3-round wave causal DAG-BFT (`VeyDag` with deterministic indirect anchor commits, suite-versioned headers, and equivocation convergence) and pure-integer ECVRF stake-weighted committee sortition (`VeilStake`) |
 | `crates/veylith-storage` | ACID embedded storage (`RedbLedgerStore` with MAC-authenticated headers, accounts, bonds, and freeze state) plus atomic checkpoint and WAL persistence (`FileLedgerStore`) |
-| `crates/veylith-net` | Dandelion++ relay, atomic `peers.json` persistence, bounded DNS seed resolution, SSRF-separated PEX, mTLS QUIC with LRU TOFU cache, `ObfsBridge`, and suite-checked `PreVerifyGate` |
-| `crates/veylith-node` | Validator RPC/P2P engine, live `128`-bit `VeyBatchAir` wave certification, automated `VeyTx::Slash` relay, crash-safe epoch rollover, `/api/checkpoint`, `/api/notes`, `/api/account`, `/api/tx`, `/api/verify_disclosure`, CSPRNG faucet secrets, and strict CRLF/streaming HTTPS/WSS transport |
+| `crates/veylith-net` | Dandelion++ relay, atomic `peers.json` persistence, bounded DNS seed resolution, SSRF-separated PEX, non-blocking mTLS QUIC with LRU TOFU cache, `shared_static`-authenticated `ObfsBridge`, anti-hijack `BridgeDirectory`, and suite-checked `PreVerifyGate` |
+| `crates/veylith-node` | Validator RPC/P2P engine, live `128`-bit `VeyBatchAir` wave certification, automated `VeyTx::Slash` relay, crash-safe epoch rollover, `2f+1` quorum-signed `/api/checkpoint` (cached and rate-limited), `/api/notes`, `/api/account`, `/api/tx`, `/api/verify_disclosure`, CSPRNG faucet secrets, and strict CRLF/streaming HTTPS/WSS transport |
 | `crates/veylith-wallet` | Encrypted Balloon-BLAKE3 wallet stores, incremental note syncing and Merkle verification, dual-lane tx builders with turnstile privacy warnings, `payment-uri` CLI, and HTTPS/WSS/SOCKS5 RPC client |
 | `crates/veylith-desktop` | Native `eframe`/`egui` GUI wallet with Private (`VYLTZ`) and Public/Exchange (`VYLTP`) balances, 4-mode transfers, turnstile warnings, and payment disclosure verification |
 | `crates/veylith-explorer` | Read-only TTL-cached block explorer proxying chain state, paginated notes, `/api/account`, `/api/tx`, and full-recipient disclosure verification |
@@ -100,6 +100,14 @@ quint verify specs/veil_stake.qnt --max-steps=6
 - **Unit:** `1 VYLT = 1,000,000,000 motes` (checked integer arithmetic throughout).
 - **Genesis Split (`100,000,000 VYLT`):** `75%` fair-launch auction + protocol-owned liquidity (`50M` auction, `25M` POL), `10%` 365-day `RestitutionVault` (`10%` liquid + `90%` linear over `540` days, `100%` stakeable, unclaimed burned after Day 365), `8%` core dev (`12m` cliff + `36m` linear), `4%` ecosystem/relay grants, `2.5%` external security audits, `0.5%` transparent `OpsGasFloat`.
 - **Emission & Fees:** Decaying staking emission (`4M -> 3M -> 2.25M -> 1.5M -> 1M VYLT/yr` tail) gated at `>= 80%` round participation; EIP-1559 dynamic base-fee burn (`10,000`-mote floor) + validator tips; `90%` burn / `10%` whistleblower bounty on equivocation.
+
+### Security Boundaries & Known Limitations
+
+- **P2P Transport Authentication:** Plain TCP P2P (`P2pTransport::Tcp`) uses unauthenticated ephemeral ECDH; untrusted network deployments must use mTLS QUIC (`--quic-peer` pinned) or `ObfsBridge` (static `bridge_pk` authentication).
+- **Poseidon2 Parameter Separation:** `veylith-crypto::poseidon2` (BLAKE3-derived round constants) and `veylith-prover` (`Plonky3` Grain-LFSR constants in `VeyBatchAir` / `VeyFcmpAir`) use distinct, domain-separated parameter sets and are not cross-interchangeable.
+- **Demo-Only Mixed Pool:** `VeyTx::Mixed` is restricted to `NodeMode::Demo` and rejected on all `NodeMode::Testnet` RPC and P2P paths.
+- **Equivocation Retention Bound:** `VeyDag` retains up to `MAX_HEADERS_PER_AUTHOR_ROUND = 4` conflicting headers per `(round, author)` to prevent 3-way partition halts on 4-validator committees while bounding state; larger committees rely on `VeyTx::Slash` ejection.
+- **Emergency PQ Recovery API:** `LedgerState::register_pq_recovery_commitment` is a governance-gated library API and is not exposed on public RPC endpoints.
 
 ---
 

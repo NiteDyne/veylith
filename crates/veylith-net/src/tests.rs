@@ -1747,3 +1747,143 @@ fn ipv6_slash64_conn_bucket_and_discovered_peer_isolation() {
     assert!(!node.is_known_relay_peer(&pex_peer));
     node.shutdown();
 }
+
+#[test]
+fn obfs_bridge_rejects_mitm_server_hello_without_static_secret() {
+    let victim_key = BridgeKeypair::from_seed(7771);
+    let victim_pk = victim_key.public();
+    let mitm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mitm_addr = mitm_listener.local_addr().unwrap();
+
+    // MITM knows victim_pk (public) but NOT victim_key's secret scalar.
+    let mitm_thread = std::thread::spawn(move || {
+        let (mut sock, _) = mitm_listener.accept().unwrap();
+        let mut client_hdr = [0u8; 65];
+        sock.read_exact(&mut client_hdr).unwrap();
+        let mut client_nonce = [0u8; 16];
+        client_nonce.copy_from_slice(&client_hdr[0..16]);
+
+        let mut h = blake3::Hasher::new_keyed(&victim_pk);
+        h.update(b"veylith.obfs.client_mask.v1");
+        h.update(&client_nonce);
+        let mut mask_out = [0u8; 33];
+        h.finalize_xof().fill(&mut mask_out);
+        let mut e_pub = [0u8; 32];
+        for i in 0..32 {
+            e_pub[i] = client_hdr[16 + i] ^ mask_out[i];
+        }
+        let pad_len = usize::from(client_hdr[64] ^ mask_out[32]);
+        if pad_len > 0 {
+            let mut drain = vec![0u8; pad_len];
+            sock.read_exact(&mut drain).unwrap();
+        }
+
+        // Forge server hello with a tag keyed on public victim_pk (old v2 behavior) instead of shared_static.
+        let srv_nonce = [0x42u8; 16];
+        let fake_srv_kp = BridgeKeypair::from_seed(8882);
+        let s_pub = fake_srv_kp.public();
+        let mut sh = blake3::Hasher::new_keyed(&victim_pk);
+        sh.update(b"veylith.obfs.srv_mask.v1");
+        sh.update(&srv_nonce);
+        let mut srv_mask = [0u8; 33];
+        sh.finalize_xof().fill(&mut srv_mask);
+        let mut masked_s = [0u8; 32];
+        for i in 0..32 {
+            masked_s[i] = s_pub[i] ^ srv_mask[i];
+        }
+        let masked_pad_len = srv_mask[32];
+
+        let mut th = blake3::Hasher::new_keyed(&victim_pk);
+        th.update(b"veylith.obfs.srv_auth.v3");
+        th.update(&client_nonce);
+        th.update(&e_pub);
+        th.update(&srv_nonce);
+        th.update(&s_pub);
+        th.update(&[masked_pad_len]);
+        let forged_tag = th.finalize();
+
+        let mut reply = Vec::with_capacity(65);
+        reply.extend_from_slice(&srv_nonce);
+        reply.extend_from_slice(&masked_s);
+        reply.extend_from_slice(&forged_tag.as_bytes()[..16]);
+        reply.push(masked_pad_len);
+        let _ = sock.write_all(&reply);
+    });
+
+    let err = ObfsBridgeStream::connect(&mitm_addr, &victim_pk)
+        .err()
+        .expect("MITM without static secret must fail server auth during handshake");
+    assert!(
+        format!("{err}").contains("bridge server authentication failed"),
+        "unexpected error: {err}"
+    );
+    mitm_thread.join().unwrap();
+}
+
+#[test]
+fn quic_nonblocking_relay_does_not_stall_on_blackholed_peer() {
+    // Bind a UDP socket that never answers QUIC handshakes to simulate a blackholed peer.
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+
+    let mut sender_node = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::Quic,
+        9301,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut relay_node = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::Quic,
+        9302,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut sink_node = P2pNode::spawn_with_transport(
+        "127.0.0.1:0",
+        P2pTransport::Quic,
+        9303,
+        1,
+        DandelionConfig::default(),
+        Vec::new(),
+    )
+    .unwrap();
+
+    // Put the blackholed peer FIRST before sink_node in relay_node's peer list.
+    relay_node.set_peers(vec![blackhole_addr, sink_node.local_addr()]);
+    sender_node.set_peers(vec![relay_node.local_addr()]);
+
+    let tx = sample_shielded_tx(9304);
+    let started = Instant::now();
+    sender_node
+        .sender
+        .send_wire(
+            &relay_node.local_addr(),
+            &WireMessage::TxFluff(Box::new(tx.clone())),
+        )
+        .unwrap();
+
+    // Because relay_wire is non-blocking on QUIC, sink_node receives the tx well under the 800ms blackhole timeout.
+    let deadline = Instant::now() + Duration::from_millis(650);
+    while Instant::now() < deadline {
+        if sink_node.received_txs().contains(&tx) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sink_node.received_txs().contains(&tx),
+        "blackholed peer stalled QUIC relay dispatch (elapsed={:?})",
+        started.elapsed()
+    );
+
+    sender_node.shutdown();
+    relay_node.shutdown();
+    sink_node.shutdown();
+    drop(blackhole);
+}

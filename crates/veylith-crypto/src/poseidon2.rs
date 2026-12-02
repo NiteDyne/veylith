@@ -267,6 +267,12 @@ pub fn poseidon2_hash_bytes(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+static EMPTY_POSEIDON2_NODE: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn empty_poseidon2_node() -> [u8; 32] {
+    *EMPTY_POSEIDON2_NODE.get_or_init(|| poseidon2_hash_bytes(b"veylith.poseidon2.empty.v1", &[]))
+}
+
 /// Append-only Poseidon2 binary Merkle accumulator for Plonky3 Curve-Tree FCMP proofs.
 ///
 /// Updates branches incrementally in `O(log N)` per `append`, providing `O(1)` `root()` and
@@ -295,7 +301,7 @@ impl Poseidon2Accumulator {
             let right = self.levels[depth]
                 .get(left_idx + 1)
                 .copied()
-                .unwrap_or(left);
+                .unwrap_or_else(empty_poseidon2_node);
             let parent = poseidon2_hash_bytes(b"veylith.poseidon2.node.v1", &[&left, &right]);
             let parent_idx = left_idx >> 1;
             if depth + 1 == self.levels.len() {
@@ -341,7 +347,10 @@ impl Poseidon2Accumulator {
         for level in &self.levels[..depth_count] {
             let is_right = (idx & 1) == 1;
             let sib_idx = if is_right { idx - 1 } else { idx + 1 };
-            let sib = level.get(sib_idx).copied().unwrap_or(level[idx]);
+            let sib = level
+                .get(sib_idx)
+                .copied()
+                .unwrap_or_else(empty_poseidon2_node);
             siblings.push((sib, is_right));
             idx >>= 1;
         }

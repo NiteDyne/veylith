@@ -204,6 +204,8 @@ pub struct WaveCertSummary {
     pub soundness_bits: usize,
     pub final_acc1: u64,
     pub final_acc2: u64,
+    #[serde(default)]
+    pub final_digest: [u64; 4],
     pub proof_bytes: usize,
     pub proof_digest: String,
     pub verified: bool,
@@ -231,6 +233,14 @@ pub struct CheckpointStateSummary {
     pub last_wave_cert: Option<WaveCertSummary>,
 }
 
+/// Validator Schnorr attestation binding a `CheckpointSyncBundle` digest to a committee member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointAttestation {
+    pub validator_burn_commitment: [u8; 32],
+    pub sig_r: [u8; 32],
+    pub sig_s: [u8; 32],
+}
+
 /// Authenticated state snapshot bundle served by `GET /api/checkpoint` for bounded catch-up sync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointSyncBundle {
@@ -240,6 +250,8 @@ pub struct CheckpointSyncBundle {
     #[serde(default)]
     pub dag_headers: Vec<DagHeader>,
     pub bundle_digest: [u8; 32],
+    #[serde(default)]
+    pub attestations: Vec<CheckpointAttestation>,
 }
 
 /// Public and demo-scanned representation of a committed shielded note.

@@ -21,9 +21,9 @@ use veylith_crypto::{
     decode_hex32, decrypt_note_memo, derive_key_image_nullifier, derive_stealth_output, encode_hex,
     encrypt_note_memo, format_stealth_address, format_transparent_address, hash32, hash_to_scalar,
     prove_asset_payment_disclosure_as_recipient, prove_blinding_excess, prove_spend_auth,
-    random_nonzero_scalar, random_scalar, verify_payment_disclosure_details, AssetId,
-    DeterministicRng, EpochTrapdoorSchedule, MerkleAccumulator, RangeProof64, StealthKeypair,
-    TransparentKeypair, TrapdoorValidatorKey, ValueCommitment,
+    random_nonzero_scalar, random_scalar, verify_checkpoint_sig, verify_payment_disclosure_details,
+    AssetId, DeterministicRng, EpochTrapdoorSchedule, MerkleAccumulator, RangeProof64,
+    StealthKeypair, TransparentKeypair, TrapdoorValidatorKey, ValueCommitment,
 };
 use veylith_ledger::{
     compute_shield_tx_binding, compute_tx_binding, LedgerError, LedgerSnapshot, LedgerState,
@@ -42,8 +42,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::*;
 use crate::{
-    BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, DEFAULT_FEE_MOTES,
-    DEFAULT_NOTES_PAGE_LIMIT, MAX_APPLIED_TX_DIGESTS, MAX_BATCH_MANIFESTS, MAX_BATCH_TXS,
+    BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, CHECKPOINT_RATE_MAX_REQS,
+    CHECKPOINT_RATE_WINDOW_SECS, DEFAULT_FEE_MOTES, DEFAULT_NOTES_PAGE_LIMIT,
+    MAX_APPLIED_TX_DIGESTS, MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_BRIDGES_PER_IP,
     MAX_FAUCET_ENTRIES, MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS,
     MAX_RATE_LIMIT_IPS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP, ONION_RATE_MAX_REQS,
     ONION_RATE_WINDOW_SECS, VALIDATOR_STAKE_VYLT,
@@ -683,7 +684,10 @@ pub struct NodeEngine {
     onion_tags: HashSet<[u8; 32]>,
     onion_limiter: IpRateLimiter,
     bridge_limiter: IpRateLimiter,
+    bridge_owners: HashMap<[u8; 32], String>,
     bridge_dir: BridgeDirectory,
+    checkpoint_limiter: IpRateLimiter,
+    checkpoint_cache: Option<(CheckpointCacheKey, CheckpointSyncBundle)>,
     round_log: Vec<RoundRecord>,
     pub(crate) store: Option<Arc<dyn LedgerStore>>,
     p2p: Option<Arc<P2pNode>>,
@@ -727,6 +731,7 @@ pub type DeferredBatchOutcome =
     Result<(BatchSubmitResponse, PendingGossipBatch), (&'static str, String)>;
 type RoundHeaderProposal = (u64, Vec<DagHeader>, Option<BatchManifestEntry>);
 type RemoteHeadersOutcome = (usize, Vec<DagHeader>, Vec<BatchManifestEntry>, Vec<VeyTx>);
+type CheckpointCacheKey = (u64, u64, [u8; 32], usize, usize);
 
 impl NodeEngine {
     /// Boots a 4-validator offline devnet from `seed` in memory (`NodeMode::Demo`).
@@ -955,7 +960,13 @@ impl NodeEngine {
                 Duration::from_secs(BRIDGE_ANNOUNCE_WINDOW_SECS),
                 BRIDGE_ANNOUNCE_MAX_REQS,
             ),
+            bridge_owners: HashMap::new(),
             bridge_dir: BridgeDirectory::default(),
+            checkpoint_limiter: IpRateLimiter::new(
+                Duration::from_secs(CHECKPOINT_RATE_WINDOW_SECS),
+                CHECKPOINT_RATE_MAX_REQS,
+            ),
+            checkpoint_cache: None,
             round_log: Vec::new(),
             store,
             p2p: None,
@@ -1127,12 +1138,27 @@ impl NodeEngine {
             &snapshot,
             &dag_headers,
         )?;
+        let committee_burns: HashSet<[u8; 32]> = self.dag.committee.keys().copied().collect();
+        let mut attestations = Vec::new();
+        for idx in self.local_signer_indices() {
+            if let Some(v) = self.validators.get(idx) {
+                if committee_burns.contains(&v.burn_commitment) {
+                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &bundle_digest);
+                    attestations.push(CheckpointAttestation {
+                        validator_burn_commitment: v.burn_commitment,
+                        sig_r,
+                        sig_s,
+                    });
+                }
+            }
+        }
         let bundle = CheckpointSyncBundle {
             version: CHECKPOINT_BUNDLE_VERSION,
             summary,
             snapshot,
             dag_headers,
             bundle_digest,
+            attestations,
         };
         let encoded_len = serde_json::to_vec(&bundle)
             .map_err(|e| format!("failed sizing checkpoint bundle: {e}"))?
@@ -1142,6 +1168,38 @@ impl NodeEngine {
                 "checkpoint bundle size {encoded_len} exceeds maximum {MAX_CHECKPOINT_BUNDLE_BYTES}"
             ));
         }
+        Ok(bundle)
+    }
+
+    /// Exports a rate-limited, cached `CheckpointSyncBundle` for `GET /api/checkpoint`.
+    pub fn export_checkpoint_bundle_for_rpc(
+        &mut self,
+        requester_key: &str,
+    ) -> Result<CheckpointSyncBundle, (&'static str, String)> {
+        self.checkpoint_limiter
+            .check_and_record(requester_key)
+            .map_err(|wait| {
+                (
+                    "429 Too Many Requests",
+                    format!("checkpoint rate limit exceeded; retry in {wait}s"),
+                )
+            })?;
+        let cache_key: CheckpointCacheKey = (
+            self.epoch,
+            self.next_round,
+            self.ledger.accumulator.root(),
+            self.dag.all_headers().count(),
+            self.local_signer_indices().len(),
+        );
+        if let Some((cached_key, cached_bundle)) = &self.checkpoint_cache {
+            if *cached_key == cache_key {
+                return Ok(cached_bundle.clone());
+            }
+        }
+        let bundle = self
+            .export_checkpoint_bundle()
+            .map_err(|e| ("500 Internal Server Error", e))?;
+        self.checkpoint_cache = Some((cache_key, bundle.clone()));
         Ok(bundle)
     }
 
@@ -1245,6 +1303,59 @@ impl NodeEngine {
         )?;
         let mut dag = VeyDag::new(bundle.summary.epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("checkpoint DAG init failed: {e}"))?;
+        if bundle.attestations.len() > dag.committee.len() {
+            return Err(format!(
+                "checkpoint attestation count {} exceeds committee size {}",
+                bundle.attestations.len(),
+                dag.committee.len()
+            ));
+        }
+        let active_committee_burns: HashSet<[u8; 32]> = dag
+            .committee
+            .keys()
+            .copied()
+            .filter(|burn| {
+                !verified_ledger
+                    .stakes
+                    .iter()
+                    .any(|s| s.burn_commitment == *burn && s.slashed)
+                    && !self
+                        .ledger
+                        .stakes
+                        .iter()
+                        .any(|s| s.burn_commitment == *burn && s.slashed)
+            })
+            .collect();
+        let mut seen_attestation_signers = HashSet::with_capacity(bundle.attestations.len());
+        for att in &bundle.attestations {
+            if !active_committee_burns.contains(&att.validator_burn_commitment) {
+                return Err(String::from(
+                    "checkpoint attestation from unknown or slashed validator",
+                ));
+            }
+            if !seen_attestation_signers.insert(att.validator_burn_commitment) {
+                return Err(String::from(
+                    "duplicate validator attestation in checkpoint bundle",
+                ));
+            }
+            if !verify_checkpoint_sig(
+                &att.validator_burn_commitment,
+                &bundle.bundle_digest,
+                &att.sig_r,
+                &att.sig_s,
+            ) {
+                return Err(String::from(
+                    "invalid validator Schnorr attestation in checkpoint bundle",
+                ));
+            }
+        }
+        if seen_attestation_signers.len() < dag.quorum() {
+            return Err(format!(
+                "insufficient checkpoint quorum attestations: got {}, need {}",
+                seen_attestation_signers.len(),
+                dag.quorum()
+            ));
+        }
         let max_dag_headers = (self.epoch_rounds as usize)
             .saturating_mul(dag.committee.len())
             .saturating_mul(MAX_HEADERS_PER_AUTHOR_ROUND);
@@ -1294,6 +1405,7 @@ impl NodeEngine {
         self.mempool_digests.clear();
         self.mempool_set.clear();
         self.last_wave_cert = None;
+        self.checkpoint_cache = None;
         self.needs_state_sync = false;
         self.p2p_sync_gaps = 0;
         if let Some(ref p2p) = self.p2p {
@@ -1388,7 +1500,8 @@ impl NodeEngine {
         }
     }
 
-    /// Verifies and registers a signed `BridgeTicket`, enforcing per-IP announcement rate limits.
+    /// Verifies and registers a signed `BridgeTicket`, enforcing per-IP announcement rate limits
+    /// and a per-IP active-bridge cap (`MAX_BRIDGES_PER_IP`).
     pub fn announce_bridge_with_limit(
         &mut self,
         requester_key: &str,
@@ -1402,10 +1515,49 @@ impl NodeEngine {
                     format!("bridge announcement rate limit exceeded; retry in {wait}s"),
                 )
             })?;
+        let now_secs = current_unix_secs();
+        let active_now = self.bridge_dir.active_tickets_snapshot(now_secs);
+        let active_pks: HashSet<[u8; 32]> = active_now.iter().map(|t| t.bridge_pubkey).collect();
+        self.bridge_owners.retain(|pk, _| active_pks.contains(pk));
+
+        let ticket_pk = ticket.bridge_pubkey;
+        if let Some(existing_owner) = self.bridge_owners.get(&ticket_pk) {
+            if existing_owner != requester_key {
+                let ip_count = self
+                    .bridge_owners
+                    .values()
+                    .filter(|owner| owner.as_str() == requester_key)
+                    .count();
+                if ip_count >= MAX_BRIDGES_PER_IP {
+                    return Err((
+                        "429 Too Many Requests",
+                        format!(
+                            "per-IP active bridge limit ({MAX_BRIDGES_PER_IP}) reached for {requester_key}"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            let ip_count = self
+                .bridge_owners
+                .values()
+                .filter(|owner| owner.as_str() == requester_key)
+                .count();
+            if ip_count >= MAX_BRIDGES_PER_IP {
+                return Err((
+                    "429 Too Many Requests",
+                    format!(
+                        "per-IP active bridge limit ({MAX_BRIDGES_PER_IP}) reached for {requester_key}"
+                    ),
+                ));
+            }
+        }
         let active_bridges = self
             .bridge_dir
-            .announce(ticket, current_unix_secs())
+            .announce(ticket, now_secs)
             .map_err(|e| ("400 Bad Request", format!("bridge ticket rejected: {e}")))?;
+        self.bridge_owners
+            .insert(ticket_pk, requester_key.to_owned());
         Ok(BridgeAnnounceResponse {
             accepted: true,
             active_bridges,
@@ -2086,19 +2238,13 @@ impl NodeEngine {
                         "wave cert final_burned {final_burned_check} exceeds MAX_OUT_MOTES ({MAX_OUT_MOTES})"
                     ));
                 }
-                let (init_acc1, init_acc2) = self
+                let init_digest = self
                     .last_wave_cert
                     .as_ref()
-                    .map(|c| (c.final_acc1, c.final_acc2))
-                    .unwrap_or((0, 0));
-                let proof = prove_batch(
-                    &wave_cert_rows,
-                    init_pool,
-                    init_burned,
-                    init_acc1,
-                    init_acc2,
-                )
-                .map_err(|e| format!("wave STARK proving failed: {e}"))?;
+                    .map(|c| c.final_digest)
+                    .unwrap_or([0; 4]);
+                let proof = prove_batch(&wave_cert_rows, init_pool, init_burned, init_digest)
+                    .map_err(|e| format!("wave STARK proving failed: {e}"))?;
                 verify_batch(&proof)
                     .map_err(|e| format!("wave STARK self-verification failed: {e}"))?;
                 let proof_digest =
@@ -2107,8 +2253,9 @@ impl NodeEngine {
                     committed_round: anchor.round,
                     tx_count: wave_applied_txs.len(),
                     soundness_bits: CONJECTURED_SOUNDNESS_BITS,
-                    final_acc1: proof.public_inputs.final_acc1,
-                    final_acc2: proof.public_inputs.final_acc2,
+                    final_acc1: proof.public_inputs.final_digest[0],
+                    final_acc2: proof.public_inputs.final_digest[1],
+                    final_digest: proof.public_inputs.final_digest,
                     proof_bytes: proof.proof_bytes_len(),
                     proof_digest,
                     verified: true,

@@ -14,7 +14,7 @@ use rand_core::CryptoRngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{hash_to_scalar, is_valid_non_identity_point, random_nonzero_scalar, DeterministicRng};
+use crate::{hash_to_scalar, hedged_nonzero_scalar, is_valid_non_identity_point, DeterministicRng};
 
 /// Current wire version for Veylith Sphinx onion packets.
 pub const ONION_VERSION: u8 = 1;
@@ -118,18 +118,22 @@ impl OnionKeypair {
         (self.secret * peer_point).compress().to_bytes()
     }
 
-    /// Signs `message` under `domain` with Ristretto255 Schnorr using this identity scalar.
+    /// Signs `message` under `domain` with hedged-nonce Ristretto255 Schnorr using this identity scalar.
     pub fn sign_schnorr(
         &self,
         rng: &mut impl CryptoRngCore,
         domain: &[u8],
         message: &[u8],
     ) -> ([u8; 32], [u8; 32]) {
-        let mut k = Zeroizing::new(random_nonzero_scalar(rng));
+        let k = hedged_nonzero_scalar(
+            rng,
+            b"veylith.schnorr.nonce.v1",
+            &self.secret,
+            &[domain, &self.public, message],
+        );
         let r_bytes = RistrettoPoint::mul_base(&k).compress().to_bytes();
         let c = hash_to_scalar(domain, &[&self.public, &r_bytes, message]);
         let s = (*k) + c * self.secret;
-        k.zeroize();
         (r_bytes, s.to_bytes())
     }
 }

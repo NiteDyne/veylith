@@ -23,17 +23,16 @@
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
-use p3_goldilocks::{
-    default_goldilocks_poseidon2_12, Goldilocks, GOLDILOCKS_POSEIDON2_RC_12_EXTERNAL_FINAL,
-    GOLDILOCKS_POSEIDON2_RC_12_EXTERNAL_INITIAL, GOLDILOCKS_POSEIDON2_RC_12_INTERNAL,
-    MATRIX_DIAG_12_GOLDILOCKS,
-};
+use p3_goldilocks::Goldilocks;
 use p3_matrix::dense::RowMajorMatrix;
-use p3_poseidon2::{mds_light_permutation, MDSMat4};
-use p3_symmetric::Permutation;
 use p3_uni_stark::{prove, verify};
 use serde::{Deserialize, Serialize};
 
+use crate::poseidon2_air::{
+    eval_poseidon2_in_circuit as eval_poseidon2_gadget,
+    fill_poseidon2_witness_row as fill_poseidon2_gadget, poseidon2_12_block, POSEIDON_TOTAL_COLS,
+    POSEIDON_WIDTH,
+};
 use crate::{default_stark_config, ProverError, RawStarkProof, GOLDILOCKS_MODULUS};
 
 /// 256-bit algebraic digest represented as 4 canonical Goldilocks field elements.
@@ -59,10 +58,6 @@ pub const DOMAIN_NF: u64 = 0x5659_4C54_5F4E_4603;
 /// Domain tag for internal Merkle compression (`Poseidon2(left, right, DOMAIN_NODE)`).
 pub const DOMAIN_NODE: u64 = 0x5659_4C54_5F4E_4404;
 
-const POSEIDON_WIDTH: usize = 12;
-const POSEIDON_EXT_HALF: usize = 4;
-const POSEIDON_INTERNAL: usize = 22;
-
 const COL_IS_PK: usize = 0;
 const COL_IS_CM: usize = 1;
 const COL_IS_NF: usize = 2;
@@ -86,11 +81,8 @@ const COL_ACC2_BEFORE: usize = 34;
 const COL_ACC2_AFTER: usize = 35;
 const COL_COUNT_BEFORE: usize = 36;
 const COL_COUNT_AFTER: usize = 37;
-const COL_PIN_0: usize = 38; // 38..50 (12 Poseidon2 inputs)
-const COL_EXT_INIT_SBOX: usize = COL_PIN_0 + POSEIDON_WIDTH; // 50..146 (4*12*2 = 96)
-const COL_INT_SBOX: usize = COL_EXT_INIT_SBOX + POSEIDON_EXT_HALF * POSEIDON_WIDTH * 2; // 146..190 (22*2 = 44)
-const COL_EXT_TERM_SBOX: usize = COL_INT_SBOX + POSEIDON_INTERNAL * 2; // 190..286 (4*12*2 = 96)
-const NUM_FCMP_COLS: usize = COL_EXT_TERM_SBOX + POSEIDON_EXT_HALF * POSEIDON_WIDTH * 2; // 286
+const COL_PIN_0: usize = 38; // 38..286 (248 Poseidon2 columns)
+const NUM_FCMP_COLS: usize = COL_PIN_0 + POSEIDON_TOTAL_COLS; // 286
 const NUM_FCMP_PUBLIC_VALUES: usize = 15;
 
 /// Canonicalize an arbitrary `u64` into `[0, GOLDILOCKS_MODULUS)`.
@@ -112,12 +104,6 @@ fn validate_digest(label: &str, d: &FcmpDigest) -> Result<(), ProverError> {
         }
     }
     Ok(())
-}
-
-fn poseidon2_12_block(inputs: [Goldilocks; POSEIDON_WIDTH]) -> [Goldilocks; POSEIDON_WIDTH] {
-    let mut state = inputs;
-    default_goldilocks_poseidon2_12().permute_mut(&mut state);
-    state
 }
 
 /// Compress two 256-bit `FcmpDigest` nodes into a parent digest via width-12 Poseidon2.
@@ -502,66 +488,7 @@ fn eval_poseidon2_in_circuit<AB: AirBuilder>(
     builder: &mut AB,
     local: &[AB::Var],
 ) -> [AB::Expr; POSEIDON_WIDTH] {
-    let mut state: [AB::Expr; POSEIDON_WIDTH] =
-        core::array::from_fn(|i| local[COL_PIN_0 + i].into());
-
-    mds_light_permutation::<AB::Expr, MDSMat4, POSEIDON_WIDTH>(&mut state, &MDSMat4);
-
-    // 4 initial external rounds.
-    for (r, round_rcs) in GOLDILOCKS_POSEIDON2_RC_12_EXTERNAL_INITIAL
-        .iter()
-        .enumerate()
-    {
-        let base = COL_EXT_INIT_SBOX + r * POSEIDON_WIDTH * 2;
-        for (i, &rc_fe) in round_rcs.iter().enumerate() {
-            let rc = AB::Expr::from_u64(rc_fe.as_canonical_u64());
-            let y = state[i].clone() + rc;
-            let s3: AB::Expr = local[base + i * 2].into();
-            let s7: AB::Expr = local[base + i * 2 + 1].into();
-            builder.assert_zero(s3.clone() - y.clone() * y.clone() * y.clone());
-            builder.assert_zero(s7.clone() - s3.clone() * s3 * y);
-            state[i] = s7;
-        }
-        mds_light_permutation::<AB::Expr, MDSMat4, POSEIDON_WIDTH>(&mut state, &MDSMat4);
-    }
-
-    // 22 internal partial rounds (S-box on lane 0, diagonal + full sum matrix multiplication).
-    for (r, &rc_fe) in GOLDILOCKS_POSEIDON2_RC_12_INTERNAL.iter().enumerate() {
-        let base = COL_INT_SBOX + r * 2;
-        let rc = AB::Expr::from_u64(rc_fe.as_canonical_u64());
-        let y0 = state[0].clone() + rc;
-        let s3: AB::Expr = local[base].into();
-        let s7: AB::Expr = local[base + 1].into();
-        builder.assert_zero(s3.clone() - y0.clone() * y0.clone() * y0.clone());
-        builder.assert_zero(s7.clone() - s3.clone() * s3 * y0);
-        state[0] = s7;
-
-        let mut sum = AB::Expr::ZERO;
-        for lane in &state {
-            sum += lane.clone();
-        }
-        for (i, lane) in state.iter_mut().enumerate() {
-            let diag = AB::Expr::from_u64(MATRIX_DIAG_12_GOLDILOCKS[i].as_canonical_u64());
-            *lane = lane.clone() * diag + sum.clone();
-        }
-    }
-
-    // 4 terminal external rounds.
-    for (r, round_rcs) in GOLDILOCKS_POSEIDON2_RC_12_EXTERNAL_FINAL.iter().enumerate() {
-        let base = COL_EXT_TERM_SBOX + r * POSEIDON_WIDTH * 2;
-        for (i, &rc_fe) in round_rcs.iter().enumerate() {
-            let rc = AB::Expr::from_u64(rc_fe.as_canonical_u64());
-            let y = state[i].clone() + rc;
-            let s3: AB::Expr = local[base + i * 2].into();
-            let s7: AB::Expr = local[base + i * 2 + 1].into();
-            builder.assert_zero(s3.clone() - y.clone() * y.clone() * y.clone());
-            builder.assert_zero(s7.clone() - s3.clone() * s3 * y);
-            state[i] = s7;
-        }
-        mds_light_permutation::<AB::Expr, MDSMat4, POSEIDON_WIDTH>(&mut state, &MDSMat4);
-    }
-
-    state
+    eval_poseidon2_gadget(builder, local, COL_PIN_0)
 }
 
 impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
@@ -782,64 +709,7 @@ fn fill_poseidon2_witness_row(
     row_slice: &mut [Goldilocks],
     pin: [Goldilocks; POSEIDON_WIDTH],
 ) -> [Goldilocks; 4] {
-    for (i, &val) in pin.iter().enumerate() {
-        row_slice[COL_PIN_0 + i] = val;
-    }
-
-    let mut state = pin;
-    mds_light_permutation::<Goldilocks, MDSMat4, POSEIDON_WIDTH>(&mut state, &MDSMat4);
-
-    // 4 initial external rounds.
-    for (r, round_rcs) in GOLDILOCKS_POSEIDON2_RC_12_EXTERNAL_INITIAL
-        .iter()
-        .enumerate()
-    {
-        let base = COL_EXT_INIT_SBOX + r * POSEIDON_WIDTH * 2;
-        for (i, &rc) in round_rcs.iter().enumerate() {
-            let y = state[i] + rc;
-            let s3 = y * y * y;
-            let s7 = s3 * s3 * y;
-            row_slice[base + i * 2] = s3;
-            row_slice[base + i * 2 + 1] = s7;
-            state[i] = s7;
-        }
-        mds_light_permutation::<Goldilocks, MDSMat4, POSEIDON_WIDTH>(&mut state, &MDSMat4);
-    }
-
-    // 22 internal rounds.
-    for (r, &rc) in GOLDILOCKS_POSEIDON2_RC_12_INTERNAL.iter().enumerate() {
-        let base = COL_INT_SBOX + r * 2;
-        let y0 = state[0] + rc;
-        let s3 = y0 * y0 * y0;
-        let s7 = s3 * s3 * y0;
-        row_slice[base] = s3;
-        row_slice[base + 1] = s7;
-        state[0] = s7;
-
-        let mut sum = Goldilocks::ZERO;
-        for &lane in &state {
-            sum += lane;
-        }
-        for (i, lane) in state.iter_mut().enumerate() {
-            *lane = *lane * MATRIX_DIAG_12_GOLDILOCKS[i] + sum;
-        }
-    }
-
-    // 4 terminal external rounds.
-    for (r, round_rcs) in GOLDILOCKS_POSEIDON2_RC_12_EXTERNAL_FINAL.iter().enumerate() {
-        let base = COL_EXT_TERM_SBOX + r * POSEIDON_WIDTH * 2;
-        for (i, &rc) in round_rcs.iter().enumerate() {
-            let y = state[i] + rc;
-            let s3 = y * y * y;
-            let s7 = s3 * s3 * y;
-            row_slice[base + i * 2] = s3;
-            row_slice[base + i * 2 + 1] = s7;
-            state[i] = s7;
-        }
-        mds_light_permutation::<Goldilocks, MDSMat4, POSEIDON_WIDTH>(&mut state, &MDSMat4);
-    }
-
-    [state[0], state[1], state[2], state[3]]
+    fill_poseidon2_gadget(row_slice, COL_PIN_0, pin)
 }
 
 /// Convert and validate `FcmpPublicInputs` + `nullifiers` before FRI verification.

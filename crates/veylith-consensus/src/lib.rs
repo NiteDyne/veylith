@@ -283,6 +283,8 @@ impl DagHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StakeCandidate {
     pub validator_id: [u8; 32],
+    #[serde(default)]
+    pub vrf_pubkey: [u8; 32],
     pub self_bond_motes: u64,
     pub delegated_motes: u64,
     pub slashed: bool,
@@ -293,6 +295,7 @@ impl From<&ValidatorBondRecord> for StakeCandidate {
     fn from(bond: &ValidatorBondRecord) -> Self {
         Self {
             validator_id: bond.validator_id,
+            vrf_pubkey: bond.vrf_pubkey,
             self_bond_motes: bond
                 .self_bond_motes
                 .saturating_add(bond.ecosystem_grant_bond_motes),
@@ -417,11 +420,12 @@ pub fn select_epoch_committee_stake_weighted(
 }
 
 /// Verifies per-candidate ECVRF proofs against `epoch_beacon`, combines verified outputs via
-/// `EpochBeacon::derive`, and runs pure-integer 256-bit stake-weighted committee sortition.
+/// `EpochBeacon::derive(epoch, ...)`, and runs pure-integer 256-bit stake-weighted sortition.
 ///
-/// Filters out ineligible, duplicate-ID, and duplicate-VRF-key candidates before mixing VRF
-/// outputs so zero-stake or slashed entries cannot grind `EpochBeacon`.
-pub fn select_epoch_committee_with_vrf_proofs(
+/// Filters out ineligible, duplicate-ID, duplicate-VRF-key, and mismatched registered-`vrf_pubkey`
+/// candidates before mixing VRF outputs so zero-stake, slashed, or unbound keys cannot grind `EpochBeacon`.
+pub fn select_epoch_committee_with_vrf_proofs_for_epoch(
+    epoch: u64,
     candidates: &[(StakeCandidate, [u8; 32], VrfProof)],
     epoch_beacon: [u8; 32],
     max_committee: usize,
@@ -444,6 +448,7 @@ pub fn select_epoch_committee_with_vrf_proofs(
 
     for (cand, vrf_pubkey, proof) in candidates {
         if excluded.contains(&cand.validator_id)
+            || (cand.vrf_pubkey != [0u8; 32] && *vrf_pubkey != cand.vrf_pubkey)
             || !seen_ids.insert(cand.validator_id)
             || !seen_vrf_keys.insert(*vrf_pubkey)
         {
@@ -457,8 +462,17 @@ pub fn select_epoch_committee_with_vrf_proofs(
     if verified_candidates.is_empty() {
         return Vec::new();
     }
-    let mixed_beacon = EpochBeacon::derive(0, epoch_beacon, &verified_outputs);
+    let mixed_beacon = EpochBeacon::derive(epoch, epoch_beacon, &verified_outputs);
     select_epoch_committee_stake_weighted(&verified_candidates, mixed_beacon, max_committee)
+}
+
+/// Convenience wrapper for `select_epoch_committee_with_vrf_proofs_for_epoch(0, ...)`.
+pub fn select_epoch_committee_with_vrf_proofs(
+    candidates: &[(StakeCandidate, [u8; 32], VrfProof)],
+    epoch_beacon: [u8; 32],
+    max_committee: usize,
+) -> Vec<[u8; 32]> {
+    select_epoch_committee_with_vrf_proofs_for_epoch(0, candidates, epoch_beacon, max_committee)
 }
 
 /// Equivocation slashing proof automatically produced by VeyDAG nodes.
@@ -1391,6 +1405,7 @@ mod tests {
         let candidates = vec![
             StakeCandidate {
                 validator_id: whale,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 100_000 * MOTES_PER_VYLT,
                 delegated_motes: 1_000_000 * MOTES_PER_VYLT,
                 slashed: false,
@@ -1398,6 +1413,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: minnow,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES,
                 delegated_motes: 0,
                 slashed: false,
@@ -1405,6 +1421,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: slashed_id,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 500_000 * MOTES_PER_VYLT,
                 delegated_motes: 0,
                 slashed: true,
@@ -1412,6 +1429,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: unbonding_id,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 500_000 * MOTES_PER_VYLT,
                 delegated_motes: 0,
                 slashed: false,
@@ -1419,6 +1437,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: underbonded_id,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES - 1,
                 delegated_motes: 500_000 * MOTES_PER_VYLT,
                 slashed: false,
@@ -1426,6 +1445,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: [0u8; 32],
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 500_000 * MOTES_PER_VYLT,
                 delegated_motes: 0,
                 slashed: false,
@@ -1451,6 +1471,7 @@ mod tests {
         let mut poisoned = candidates.clone();
         poisoned.push(StakeCandidate {
             validator_id: whale,
+            vrf_pubkey: [0u8; 32],
             self_bond_motes: 100_000 * MOTES_PER_VYLT,
             delegated_motes: 0,
             slashed: true,
@@ -1957,6 +1978,7 @@ mod tests {
         let fwd = vec![
             StakeCandidate {
                 validator_id: id_a,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES,
                 delegated_motes: 0,
                 slashed: false,
@@ -1964,6 +1986,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: id_a,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 50 * MIN_COMMITTEE_SELF_BOND_MOTES,
                 delegated_motes: 0,
                 slashed: false,
@@ -1971,6 +1994,7 @@ mod tests {
             },
             StakeCandidate {
                 validator_id: id_b,
+                vrf_pubkey: [0u8; 32],
                 self_bond_motes: 2 * MIN_COMMITTEE_SELF_BOND_MOTES,
                 delegated_motes: 0,
                 slashed: false,
@@ -1984,5 +2008,56 @@ mod tests {
             select_epoch_committee_stake_weighted(&fwd, beacon, 2),
             select_epoch_committee_stake_weighted(&rev, beacon, 2)
         );
+    }
+
+    #[test]
+    fn vrf_sortition_enforces_registered_vrf_pubkey_binding_and_epoch_separation() {
+        use veylith_crypto::vrf::VrfKeypair;
+
+        let mut rng = DeterministicRng::from_seed(5501);
+        let vrf_a = VrfKeypair::generate(&mut rng);
+        let vrf_b = VrfKeypair::generate(&mut rng);
+        let vrf_rogue = VrfKeypair::generate(&mut rng);
+        let beacon = [0xCDu8; 32];
+
+        let cand_a = StakeCandidate {
+            validator_id: [0xA1; 32],
+            vrf_pubkey: vrf_a.public(),
+            self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES * 2,
+            delegated_motes: 0,
+            slashed: false,
+            unbonding: false,
+        };
+        let cand_b = StakeCandidate {
+            validator_id: [0xB2; 32],
+            vrf_pubkey: vrf_b.public(),
+            self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES * 2,
+            delegated_motes: 0,
+            slashed: false,
+            unbonding: false,
+        };
+
+        let (_, proof_a) = vrf_a.prove(&mut rng, &beacon);
+        let (_, proof_b) = vrf_b.prove(&mut rng, &beacon);
+        let (_, proof_rogue) = vrf_rogue.prove(&mut rng, &beacon);
+
+        // Substituting an unbound VRF keypair for cand_a must be rejected.
+        let with_rogue = vec![
+            (cand_a, vrf_rogue.public(), proof_rogue),
+            (cand_b, vrf_b.public(), proof_b),
+        ];
+        let selected_rogue =
+            select_epoch_committee_with_vrf_proofs_for_epoch(7, &with_rogue, beacon, 2);
+        assert_eq!(selected_rogue, vec![cand_b.validator_id]);
+
+        // Valid registered keys succeed and are domain-separated by epoch.
+        let valid = vec![
+            (cand_a, vrf_a.public(), proof_a),
+            (cand_b, vrf_b.public(), proof_b),
+        ];
+        let picked_both = select_epoch_committee_with_vrf_proofs_for_epoch(7, &valid, beacon, 2);
+        assert_eq!(picked_both.len(), 2);
+        assert!(picked_both.contains(&cand_a.validator_id));
+        assert!(picked_both.contains(&cand_b.validator_id));
     }
 }

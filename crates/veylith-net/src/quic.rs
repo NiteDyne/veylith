@@ -413,6 +413,9 @@ async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<
     .map_err(|_| NetError::Timeout)?
 }
 
+/// Maximum concurrent non-blocking outbound QUIC relay tasks spawned by `veylith-quic-dispatch`.
+const QUIC_MAX_INFLIGHT_OUTBOUND: usize = 64;
+
 /// Asynchronous `quinn` QUIC transport exposed synchronously to `P2pNode`.
 pub struct QuicTransport {
     local_peer_id: [u8; 32],
@@ -422,6 +425,7 @@ pub struct QuicTransport {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     endpoint: quinn::Endpoint,
     conns: Mutex<HashMap<SocketAddr, quinn::Connection>>,
+    outbound_permits: Arc<tokio::sync::Semaphore>,
     worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -498,6 +502,7 @@ impl QuicTransport {
             runtime: Mutex::new(Some(runtime)),
             endpoint: endpoint.clone(),
             conns: Mutex::new(HashMap::new()),
+            outbound_permits: Arc::new(tokio::sync::Semaphore::new(QUIC_MAX_INFLIGHT_OUTBOUND)),
             worker_handle: Mutex::new(None),
         });
 
@@ -697,6 +702,34 @@ impl QuicTransport {
 
         let target = *target;
         handle.block_on(self.send_wire_async(target, &payload))
+    }
+
+    /// Spawns a bounded non-blocking outbound QUIC relay onto the tokio runtime so a single
+    /// blackholed peer cannot stall `veylith-quic-dispatch`.
+    pub(crate) fn send_wire_nonblocking(self: &Arc<Self>, target: SocketAddr, msg: &WireMessage) {
+        let Ok(payload) = encode_wire_message(msg) else {
+            return;
+        };
+        if payload.is_empty() || payload.len() > MAX_P2P_FRAME_BYTES {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.outbound_permits).try_acquire_owned() else {
+            return;
+        };
+        let handle = {
+            let Ok(rt_guard) = self.runtime.lock() else {
+                return;
+            };
+            let Some(rt) = rt_guard.as_ref() else {
+                return;
+            };
+            rt.handle().clone()
+        };
+        let transport = Arc::clone(self);
+        handle.spawn(async move {
+            let _permit = permit;
+            let _ = transport.send_wire_async(target, &payload).await;
+        });
     }
 
     async fn send_wire_async(&self, target: SocketAddr, payload: &[u8]) -> Result<(), NetError> {

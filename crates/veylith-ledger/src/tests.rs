@@ -229,8 +229,23 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
     let (c_btc, r_btc) = RangeProof64::prove_asset(&mut rng, btc, 10, b_btc);
     let m_btc = encrypt_asset_note_memo(sh_btc, &out_btc, btc, 10, b_btc, "alice-btc");
     let note_btc = ShieldedOutput::new_asset(btc, out_btc, c_btc, r_btc, m_btc);
+    let bad_open_btc = prove_blinding_excess(
+        &mut rng,
+        b_btc,
+        &LedgerState::compute_bridge_mint_binding(&note_btc, 999),
+    );
+    assert_eq!(
+        ledger.mint_bridged_asset_note(note_btc.clone(), 999, &bad_open_btc),
+        Err(LedgerError::InvalidBalanceProof),
+        "forged bridge mint amount_units must fail Pedersen opening proof"
+    );
+    let open_btc = prove_blinding_excess(
+        &mut rng,
+        b_btc,
+        &LedgerState::compute_bridge_mint_binding(&note_btc, 10),
+    );
     ledger
-        .mint_bridged_asset_note(note_btc.clone(), 10)
+        .mint_bridged_asset_note(note_btc.clone(), 10, &open_btc)
         .unwrap();
 
     let (out_usd, sh_usd) =
@@ -239,8 +254,13 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
     let (c_usd, r_usd) = RangeProof64::prove_asset(&mut rng, usd, 500_000, b_usd);
     let m_usd = encrypt_asset_note_memo(sh_usd, &out_usd, usd, 500_000, b_usd, "bob-usd");
     let note_usd = ShieldedOutput::new_asset(usd, out_usd, c_usd, r_usd, m_usd);
+    let open_usd = prove_blinding_excess(
+        &mut rng,
+        b_usd,
+        &LedgerState::compute_bridge_mint_binding(&note_usd, 500_000),
+    );
     ledger
-        .mint_bridged_asset_note(note_usd.clone(), 500_000)
+        .mint_bridged_asset_note(note_usd.clone(), 500_000, &open_usd)
         .unwrap();
 
     // 3. Atomic multi-asset swap: Alice trades 2 vBTC to Bob for 100_000 vUSD + pays VYLT fee.
@@ -399,8 +419,13 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
         fr_in,
         encrypt_asset_note_memo(f_sh_in, &f_out_in, usd, 100, fb_in, "usd"),
     );
+    let f_open = prove_blinding_excess(
+        &mut rng,
+        fb_in,
+        &LedgerState::compute_bridge_mint_binding(&f_note_in, 100),
+    );
     fake_ledger
-        .mint_bridged_asset_note(f_note_in.clone(), 100)
+        .mint_bridged_asset_note(f_note_in.clone(), 100, &f_open)
         .unwrap();
 
     let (f_out_bad, f_sh_bad) =
@@ -1276,8 +1301,13 @@ fn ring_shielded_hides_leaf_index_preserves_masp_and_blocks_cross_mode_double_sp
             let (cm_pt, rp) = RangeProof64::prove_asset(&mut rng, btc, 500_000, blind);
             let memo = encrypt_asset_note_memo(sh, &st, btc, 500_000, blind, "alice-btc");
             let note = ShieldedOutput::new_asset(btc, st, cm_pt, rp, memo);
+            let open = prove_blinding_excess(
+                &mut rng,
+                blind,
+                &LedgerState::compute_bridge_mint_binding(&note, 500_000),
+            );
             ledger
-                .mint_bridged_asset_note(note.clone(), 500_000)
+                .mint_bridged_asset_note(note.clone(), 500_000, &open)
                 .unwrap();
             alice_btc_note = Some(note);
             alice_btc_blind = blind;
@@ -2437,8 +2467,13 @@ fn ring_unshield_enforces_cross_mode_nullifiers_binding_masp_isolation_and_turns
         btc_rp,
         encrypt_asset_note_memo(btc_sh, &btc_st, btc, btc_amt, btc_b, "btc-masp"),
     );
+    let btc_open = prove_blinding_excess(
+        &mut rng,
+        btc_b,
+        &LedgerState::compute_bridge_mint_binding(&btc_note, btc_amt),
+    );
     ledger
-        .mint_bridged_asset_note(btc_note.clone(), btc_amt)
+        .mint_bridged_asset_note(btc_note.clone(), btc_amt, &btc_open)
         .unwrap();
 
     // 1. Bob constructs a valid hidden-index Unshield spending leaf #1 and verifies tamper rejection.

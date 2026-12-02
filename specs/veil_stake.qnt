@@ -54,7 +54,8 @@ module veil_stake {
     }
   }
 
-  // Anyone observing extracted_secrets can submit a SlashTx to burn the cheater's stake once.
+  // Anyone observing extracted_secrets can submit a SlashTx to slash the cheater's stake once.
+  // In veylith-ledger, total_slashed is split 90% permanent burn + 10% whistleblower bounty.
   action apply_slash(v: str): bool = all {
     VALIDATORS.contains(v),
     extracted_secrets.contains(v),

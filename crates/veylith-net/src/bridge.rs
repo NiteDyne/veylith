@@ -199,6 +199,13 @@ impl BridgeDirectory {
             )));
         }
         self.purge_expired(now_unix);
+        if self.entries.iter().any(|(pk, existing)| {
+            *pk != ticket.bridge_pubkey && existing.endpoint.eq_ignore_ascii_case(&ticket.endpoint)
+        }) {
+            return Err(NetError::InvalidTransaction(String::from(
+                "bridge endpoint already registered by another key",
+            )));
+        }
         if let Some(existing) = self.entries.get(&ticket.bridge_pubkey) {
             if ticket.issued_at_unix <= existing.issued_at_unix {
                 return Err(NetError::InvalidTransaction(String::from(
@@ -319,6 +326,20 @@ mod tests {
         assert_eq!(dir.announce(t2, now).unwrap(), 1);
         assert!(dir.announce(t1, now).is_err());
         assert_eq!(dir.active_tickets(now)[0].endpoint, "b1-new.example:443");
+
+        // Another bridge key cannot hijack an already-registered active endpoint (case-insensitive).
+        let rogue_kp = BridgeKeypair::generate(&mut rng);
+        let hijack = BridgeTicket::sign(
+            &mut rng,
+            &rogue_kp,
+            onion_kp.public(),
+            String::from("B1-NEW.EXAMPLE:443"),
+            String::from("wss"),
+            now,
+            600,
+        )
+        .unwrap();
+        assert!(dir.announce(hijack, now).is_err());
 
         // Fill beyond MAX_BRIDGE_TICKETS and ensure directory never grows unbounded.
         for i in 0..(MAX_BRIDGE_TICKETS + 20) {

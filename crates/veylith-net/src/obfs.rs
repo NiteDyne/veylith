@@ -104,15 +104,15 @@ fn client_auth_tag(
 }
 
 fn server_auth_tag(
-    bridge_pk: &[u8; 32],
+    shared_static: &[u8; 32],
     client_nonce: &[u8; 16],
     client_ephem: &[u8; 32],
     srv_nonce: &[u8; 16],
     srv_ephem: &[u8; 32],
     masked_srv_pad_len: u8,
 ) -> [u8; 16] {
-    let mut h = blake3::Hasher::new_keyed(bridge_pk);
-    h.update(b"veylith.obfs.srv_auth.v2");
+    let mut h = blake3::Hasher::new_keyed(shared_static);
+    h.update(b"veylith.obfs.srv_auth.v3");
     h.update(client_nonce);
     h.update(client_ephem);
     h.update(srv_nonce);
@@ -307,8 +307,9 @@ impl ObfsBridgeStream {
         let masked_srv_pad_len = srv_hdr[64];
         let srv_pad_len = usize::from(masked_srv_pad_len ^ srv_pad_mask);
 
+        let shared_static = Zeroizing::new((*e_sk * bridge_pt).compress().to_bytes());
         let exp_srv_tag = server_auth_tag(
-            bridge_pk,
+            &shared_static,
             &nonce,
             &e_pub,
             &srv_nonce,
@@ -334,7 +335,6 @@ impl ObfsBridgeStream {
         }
 
         let shared_ephem = Zeroizing::new((*e_sk * s_pt).compress().to_bytes());
-        let shared_static = Zeroizing::new((*e_sk * bridge_pt).compress().to_bytes());
         let mut transcript = Vec::with_capacity(96);
         transcript.extend_from_slice(&nonce);
         transcript.extend_from_slice(&e_pub);
@@ -418,8 +418,9 @@ impl ObfsBridgeStream {
         OsRng.fill_bytes(&mut rand_byte);
         let srv_pad_len = usize::from(rand_byte[0] % (MAX_HANDSHAKE_PAD as u8));
         let masked_srv_pad_len = (srv_pad_len as u8) ^ srv_pad_mask;
+        let shared_static = Zeroizing::new(bridge_key.ecdh_shared(&e_pt));
         let srv_tag = server_auth_tag(
-            &bridge_pk,
+            &shared_static,
             &nonce,
             &e_pub,
             &srv_nonce,
@@ -441,7 +442,6 @@ impl ObfsBridgeStream {
             .map_err(|e| NetError::Io(e.to_string()))?;
 
         let shared_ephem = Zeroizing::new((*s_sk * e_pt).compress().to_bytes());
-        let shared_static = Zeroizing::new(bridge_key.ecdh_shared(&e_pt));
         let mut transcript = Vec::with_capacity(96);
         transcript.extend_from_slice(&nonce);
         transcript.extend_from_slice(&e_pub);
