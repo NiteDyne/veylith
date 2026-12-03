@@ -236,8 +236,36 @@ impl Serialize for OnionPacket {
 
 impl<'de> Deserialize<'de> for OnionPacket {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Self::decode_bytes(&bytes).map_err(serde::de::Error::custom)
+        struct FixedOnionVisitor;
+        impl<'de> serde::de::Visitor<'de> for FixedOnionVisitor {
+            type Value = OnionPacket;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "an exact {ONION_PACKET_BYTES}-byte OnionPacket")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() != ONION_PACKET_BYTES {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                OnionPacket::decode_bytes(v).map_err(E::custom)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::with_capacity(ONION_PACKET_BYTES);
+                while let Some(b) = seq.next_element::<u8>()? {
+                    if bytes.len() >= ONION_PACKET_BYTES {
+                        return Err(serde::de::Error::invalid_length(bytes.len() + 1, &self));
+                    }
+                    bytes.push(b);
+                }
+                if bytes.len() != ONION_PACKET_BYTES {
+                    return Err(serde::de::Error::invalid_length(bytes.len(), &self));
+                }
+                OnionPacket::decode_bytes(&bytes).map_err(serde::de::Error::custom)
+            }
+        }
+        deserializer.deserialize_any(FixedOnionVisitor)
     }
 }
 

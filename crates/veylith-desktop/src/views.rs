@@ -160,7 +160,8 @@ impl VeylithApp {
                 );
                 return;
             }
-            let pass = Zeroizing::new(self.password_input.clone());
+            let pass = Zeroizing::new(std::mem::take(&mut self.password_input));
+            self.confirm_password_input.zeroize();
             let node = self.node_input.trim().to_owned();
             let socks5 = self.socks5_input.trim().to_owned();
             let front = self.front_domain_input.trim().to_owned();
@@ -238,7 +239,8 @@ impl VeylithApp {
                 self.set_status("Choose a wallet save location in options below.", true);
                 return;
             }
-            let pass = Zeroizing::new(self.password_input.clone());
+            let pass = Zeroizing::new(std::mem::take(&mut self.password_input));
+            self.confirm_password_input.zeroize();
             let acct = self.initial_account_input.trim().to_owned();
             let node = self.node_input.trim().to_owned();
             let socks5 = self.socks5_input.trim().to_owned();

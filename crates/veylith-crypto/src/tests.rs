@@ -34,10 +34,23 @@ fn goldilocks_field_axioms_randomized() {
 
 #[test]
 fn poseidon2_sponge_and_accumulator_determinism_and_avalanche() {
-    let d1 = poseidon2_hash(1, &[Goldilocks(42), Goldilocks(99)]);
-    let d2 = poseidon2_hash(1, &[Goldilocks(42), Goldilocks(100)]);
+    use serde::de::value::{Error as DeError, U64Deserializer};
+    use serde::Deserialize;
+
+    let d1 = poseidon2_hash(1, &[Goldilocks::new(42), Goldilocks::new(99)]);
+    let d2 = poseidon2_hash(1, &[Goldilocks::new(42), Goldilocks::new(100)]);
     assert_ne!(d1, d2);
-    assert_eq!(d1, poseidon2_hash(1, &[Goldilocks(42), Goldilocks(99)]));
+    assert_eq!(
+        d1,
+        poseidon2_hash(1, &[Goldilocks::new(42), Goldilocks::new(99)])
+    );
+
+    // Non-canonical Goldilocks (>= P) must be rejected on deserialize.
+    let non_canon: Result<Goldilocks, DeError> =
+        Goldilocks::deserialize(U64Deserializer::new(crate::poseidon2::GOLDILOCKS_MODULUS));
+    assert!(non_canon.is_err());
+    assert_eq!(epoch_slope_tree_depth(u64::MAX), None);
+    assert!(decode_crockford_base32("0", usize::MAX).is_err());
 
     let mut acc = Poseidon2Accumulator::default();
     let leaves: Vec<[u8; 32]> = (1..=6u8).map(|i| [i; 32]).collect();

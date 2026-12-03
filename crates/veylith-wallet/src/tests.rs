@@ -1539,3 +1539,24 @@ fn transport_rejects_oversized_response_headers_signed_chunk_and_ws_ping_flood()
     );
     let _ = ws_srv.join();
 }
+
+#[test]
+fn is_transport_encrypted_requires_tls_or_onion_service() {
+    let clear_socks = RpcClient::with_socks5_proxy(
+        "http://198.51.100.10:8787",
+        Some(String::from("127.0.0.1:9050")),
+    );
+    assert!(
+        !clear_socks.is_transport_encrypted(),
+        "plaintext HTTP over SOCKS5 to clearnet IP is not end-to-end encrypted"
+    );
+
+    let onion_socks = RpcClient::with_socks5_proxy(
+        "http://veylithnodeexamplev3address.onion:8787",
+        Some(String::from("127.0.0.1:9050")),
+    );
+    assert!(onion_socks.is_transport_encrypted());
+
+    let tls_direct = RpcClient::new("https://198.51.100.10:8787");
+    assert!(tls_direct.is_transport_encrypted());
+}

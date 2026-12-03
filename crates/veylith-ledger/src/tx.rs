@@ -177,6 +177,8 @@ pub struct ConfidentialStake {
     pub epoch_slope_root: [u8; 32],
     pub staked_motes: u64,
     pub slashed: bool,
+    #[serde(default)]
+    pub retired: bool,
 }
 
 /// Hidden-leaf-index MASP spend using a logarithmic 1-of-`2^m` Triptych ring proof.

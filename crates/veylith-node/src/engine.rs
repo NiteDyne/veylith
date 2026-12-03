@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,8 @@ use veylith_net::{
     P2pCheckpointAttestation, P2pNode,
 };
 use veylith_prover::{
-    prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS, MAX_BATCH_ROWS,
-    MAX_FEE_MOTES, MAX_OUT_MOTES,
+    prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS,
+    MAX_BATCH_TRANSITIONS, MAX_FEE_MOTES, MAX_OUT_MOTES,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore};
 use zeroize::{Zeroize, Zeroizing};
@@ -86,12 +86,14 @@ pub fn parse_faucet_secret_hex(raw: &str) -> Result<TransparentKeypair, String> 
 }
 
 fn write_secret_file_0600(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed creating key directory '{}': {e}", dir.display()))?;
     let key_path = dir.join(filename);
-    let tmp_path = dir.join(format!("{filename}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -99,10 +101,10 @@ fn write_secret_file_0600(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()
     }
     let mut f = opts
         .open(&tmp_path)
-        .map_err(|e| format!("failed creating {filename}.tmp: {e}"))?;
+        .map_err(|e| format!("failed creating {filename} temp file: {e}"))?;
     if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed writing {filename}.tmp: {e}"));
+        return Err(format!("failed writing {filename} temp file: {e}"));
     }
     drop(f);
     #[cfg(unix)]
@@ -110,10 +112,14 @@ fn write_secret_file_0600(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed securing {filename}.tmp permissions: {e}"));
+            return Err(format!("failed securing {filename} temp permissions: {e}"));
         }
     }
-    fs::rename(&tmp_path, &key_path).map_err(|e| format!("failed committing {filename}: {e}"))
+    if let Err(e) = fs::rename(&tmp_path, &key_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed committing {filename}: {e}"));
+    }
+    Ok(())
 }
 
 /// Loads persisted CSPRNG faucet secret from `<data_dir>/faucet_key.secret.hex` or generates a fresh `OsRng` key with `0o600` permissions.
@@ -172,7 +178,7 @@ struct PersistedConsensusState {
 
 struct RestoredConsensusData {
     state: PersistedConsensusState,
-    signed_rounds: HashMap<(u64, [u8; 32]), [u8; 32]>,
+    signed_rounds: HashMap<(u64, u64, [u8; 32]), [u8; 32]>,
     reconciled_rollover: bool,
 }
 
@@ -312,7 +318,7 @@ impl BootstrappedChain {
                 .map_err(|e| format!("failed loading anti-equivocation WAL: {e}"))?;
             let mut signed_rounds = HashMap::with_capacity(loaded_rounds.len());
             for (round, author, digest) in loaded_rounds {
-                signed_rounds.insert((round, author), digest);
+                signed_rounds.insert((persisted_epoch, round, author), digest);
             }
             return Ok(Self {
                 ledger: persisted_ledger,
@@ -386,7 +392,7 @@ impl BootstrappedChain {
             .map_err(|e| format!("failed loading anti-equivocation WAL: {e}"))?;
         let mut signed_rounds = HashMap::with_capacity(loaded_rounds.len());
         for (round, author, digest) in loaded_rounds {
-            signed_rounds.insert((round, author), digest);
+            signed_rounds.insert((state.epoch, round, author), digest);
         }
 
         let epoch = state.epoch;
@@ -693,7 +699,7 @@ pub struct NodeEngine {
     pub(crate) pending_next_epoch_headers: VecDeque<DagHeader>,
     pub(crate) validators: Vec<TrapdoorValidatorKey>,
     schedules: Vec<Option<EpochTrapdoorSchedule>>,
-    signed_rounds: HashMap<(u64, [u8; 32]), [u8; 32]>,
+    signed_rounds: HashMap<(u64, u64, [u8; 32]), [u8; 32]>,
     demo_wallets: Vec<(String, StealthKeypair)>,
     tx_log: VecDeque<FinalizedTxRecord>,
     tx_by_digest: HashMap<[u8; 32], FinalizedTxRecord>,
@@ -771,7 +777,7 @@ pub type DeferredBatchOutcome =
     Result<(BatchSubmitResponse, PendingGossipBatch), (&'static str, String)>;
 type RoundHeaderProposal = (u64, Vec<DagHeader>, Option<BatchManifestEntry>);
 type RemoteHeadersOutcome = (usize, Vec<DagHeader>, Vec<BatchManifestEntry>, Vec<VeyTx>);
-type CheckpointCacheKey = (u64, u64, [u8; 32], usize, usize);
+type CheckpointCacheKey = (u64, u64, [u8; 32], usize, usize, usize, u64);
 
 impl NodeEngine {
     /// Boots a 4-validator offline devnet from `seed` in memory (`NodeMode::Demo`).
@@ -1216,6 +1222,7 @@ impl NodeEngine {
             transparent_pool_motes: snapshot.transparent_pool_motes,
             burned_fees_motes: snapshot.burned_fees_motes,
             executed_headers_root: Self::compute_executed_headers_root(&self.executed_headers),
+            executed_anchor_count: self.executed_anchor_count,
             last_wave_cert: self.last_wave_cert.clone(),
         };
         let mut dag_headers: Vec<DagHeader> = self.dag.all_headers().cloned().collect();
@@ -1375,6 +1382,8 @@ impl NodeEngine {
         &mut self,
         incoming: Vec<P2pCheckpointAttestation>,
     ) -> usize {
+        const MAX_REMOTE_DIGESTS_PER_SIGNER: usize = 4;
+        let local_digest = self.last_signed_checkpoint.as_ref().map(|(d, _)| *d);
         let mut accepted = 0usize;
         for att in incoming {
             if att.epoch != self.epoch || att.next_round > self.epoch_rounds {
@@ -1382,6 +1391,20 @@ impl NodeEngine {
             }
             if !self.is_active_committee_signer(&att.validator_burn_commitment) {
                 continue;
+            }
+            if let Some(existing) = self.remote_checkpoint_attestations.get(&att.bundle_digest) {
+                if existing.contains_key(&att.validator_burn_commitment) {
+                    continue;
+                }
+            } else {
+                let signer_digest_count = self
+                    .remote_checkpoint_attestations
+                    .values()
+                    .filter(|signers| signers.contains_key(&att.validator_burn_commitment))
+                    .count();
+                if signer_digest_count >= MAX_REMOTE_DIGESTS_PER_SIGNER {
+                    continue;
+                }
             }
             if !verify_checkpoint_sig(
                 &att.validator_burn_commitment,
@@ -1395,12 +1418,36 @@ impl NodeEngine {
                 .remote_checkpoint_attestations
                 .contains_key(&att.bundle_digest)
             {
-                while self.remote_checkpoint_attestations.len() >= MAX_REMOTE_CHECKPOINT_DIGESTS {
-                    let Some(evicted) = self.remote_checkpoint_order.pop_front() else {
-                        self.remote_checkpoint_attestations.clear();
-                        break;
+                if self.remote_checkpoint_attestations.len() >= MAX_REMOTE_CHECKPOINT_DIGESTS {
+                    // Evict the oldest lowest-quorum digest that is not the local state_digest;
+                    // never allow a single Byzantine signer to evict a multi-signer or local digest.
+                    let victim_pos = self
+                        .remote_checkpoint_order
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| Some(**d) != local_digest)
+                        .min_by_key(|(idx, d)| {
+                            let count = self
+                                .remote_checkpoint_attestations
+                                .get(*d)
+                                .map(HashMap::len)
+                                .unwrap_or(0);
+                            (count, *idx)
+                        })
+                        .filter(|(_, d)| {
+                            self.remote_checkpoint_attestations
+                                .get(*d)
+                                .map(HashMap::len)
+                                .unwrap_or(0)
+                                <= 1
+                        })
+                        .map(|(idx, _)| idx);
+                    let Some(pos) = victim_pos else {
+                        continue;
                     };
-                    self.remote_checkpoint_attestations.remove(&evicted);
+                    if let Some(evicted) = self.remote_checkpoint_order.remove(pos) {
+                        self.remote_checkpoint_attestations.remove(&evicted);
+                    }
                 }
                 self.remote_checkpoint_order.push_back(att.bundle_digest);
             }
@@ -1451,6 +1498,8 @@ impl NodeEngine {
             self.local_signer_indices()
                 .len()
                 .saturating_add(remote_att_total),
+            self.executed_headers.len(),
+            self.ledger.burned_fees_motes,
         );
         if let Some((cached_key, cached_bundle)) = &self.checkpoint_cache {
             if *cached_key == cache_key {
@@ -1633,13 +1682,17 @@ impl NodeEngine {
         }
         let mut dag_headers = bundle.dag_headers;
         dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
-        if let Some(max_hdr_round) = dag_headers.iter().map(|h| h.round).max() {
-            if bundle.summary.next_round <= max_hdr_round {
-                return Err(format!(
-                    "checkpoint next_round {} does not exceed max imported header round {max_hdr_round}",
-                    bundle.summary.next_round
-                ));
-            }
+        let derived_next_round = dag_headers
+            .iter()
+            .map(|h| h.round)
+            .max()
+            .and_then(|r| r.checked_add(1))
+            .unwrap_or(0);
+        if bundle.summary.next_round != derived_next_round {
+            return Err(format!(
+                "checkpoint next_round {} mismatches verified DAG frontier {derived_next_round}",
+                bundle.summary.next_round
+            ));
         }
         for hdr in dag_headers {
             if hdr.epoch != bundle.summary.epoch || hdr.round >= self.epoch_rounds {
@@ -1668,12 +1721,38 @@ impl NodeEngine {
             ));
         }
         let imported_anchor_count = imported_executed_rounds.len();
+        if imported_anchor_count != bundle.summary.executed_anchor_count {
+            return Err(format!(
+                "checkpoint executed_anchor_count {} mismatches verified DAG anchor count {imported_anchor_count}",
+                bundle.summary.executed_anchor_count
+            ));
+        }
+
+        let reloaded_signed_rounds = if bundle.summary.epoch != self.epoch {
+            if let Some(s) = &self.store {
+                let loaded = s.load_signed_rounds(bundle.summary.epoch).map_err(|e| {
+                    format!("failed loading anti-equivocation WAL for imported epoch: {e}")
+                })?;
+                let mut map = HashMap::with_capacity(loaded.len());
+                for (round, author, digest) in loaded {
+                    map.insert((bundle.summary.epoch, round, author), digest);
+                }
+                Some(map)
+            } else {
+                Some(HashMap::new())
+            }
+        } else {
+            None
+        };
 
         self.ledger = verified_ledger;
         self.dag = dag;
         self.epoch = bundle.summary.epoch;
-        self.next_round = bundle.summary.next_round;
-        self.confirm_until_round = bundle.summary.next_round;
+        self.next_round = derived_next_round;
+        self.confirm_until_round = derived_next_round;
+        if let Some(map) = reloaded_signed_rounds {
+            self.signed_rounds = map;
+        }
         self.round_wait_started = None;
         self.schedules = schedules;
         self.pending_remote_headers.clear();
@@ -2668,7 +2747,7 @@ impl NodeEngine {
                             continue;
                         };
                         let next_wave_fees = wave_applied_fees.checked_add(row.fee_motes);
-                        let bounds_ok = wave_cert_rows.len() < MAX_BATCH_ROWS
+                        let bounds_ok = wave_cert_rows.len() < MAX_BATCH_TRANSITIONS
                             && next_wave_fees.is_some_and(|fees| {
                                 self.ledger
                                     .shielded_pool_motes
@@ -2789,9 +2868,14 @@ impl NodeEngine {
                 executed_tx_total = executed_tx_total.saturating_add(wave_applied_txs.len());
             } else {
                 self.ledger.fee_market.update_after_block(0);
+                if let Some(s) = &self.store {
+                    s.persist_batch(&self.ledger, &[])
+                        .map_err(|e| format!("failed persisting empty-wave fee update: {e}"))?;
+                }
             }
             self.executed_anchor_rounds.insert(anchor.round);
             self.executed_anchor_count = self.executed_anchor_rounds.len();
+            self.checkpoint_cache = None;
         }
         if self.validator_slots.is_some() && !self.pending_verified_txs.is_empty() {
             let recent_cutoff = self.next_round.saturating_sub(4);
@@ -2860,22 +2944,13 @@ impl NodeEngine {
     }
 
     fn reset_epoch_dag_and_rotate(&mut self) -> Result<(), String> {
-        self.epoch += 1;
-        self.next_round = 0;
-        self.confirm_until_round = 0;
-        self.round_wait_started = None;
-        self.pending_remote_headers.clear();
-        self.executed_headers.clear();
-        self.executed_anchor_rounds.clear();
-        self.executed_anchor_count = 0;
-        self.signed_rounds.clear();
-        self.checkpoint_cache = None;
-        self.remote_checkpoint_attestations.clear();
-        self.remote_checkpoint_order.clear();
-        self.last_signed_checkpoint = None;
+        let next_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| String::from("epoch counter overflow"))?;
         let mut committee = Vec::new();
         let mut next_schedules = Vec::with_capacity(self.validators.len());
-        let active: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
+        let mut active: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
             self.active_validator_indices().into_iter().collect()
         } else {
             let known_burns: HashSet<[u8; 32]> =
@@ -2889,7 +2964,7 @@ impl NodeEngine {
                 .collect();
             let epoch_beacon = hash32(
                 b"veylith.node.epoch_beacon.v1",
-                &[&self.epoch.to_le_bytes(), &self.ledger.accumulator.root()],
+                &[&next_epoch.to_le_bytes(), &self.ledger.accumulator.root()],
             );
             let elected_burns: HashSet<[u8; 32]> = select_epoch_committee_stake_weighted(
                 &candidates,
@@ -2909,26 +2984,22 @@ impl NodeEngine {
                 .filter(|idx| elected_burns.contains(&self.validators[*idx].burn_commitment))
                 .collect()
         };
+        if active.is_empty() {
+            active = self.active_validator_indices().into_iter().collect();
+        }
 
+        let mut pending_stakes: Vec<([u8; 32], [u8; 32], u64)> = Vec::new();
         for (idx, v) in self.validators.iter().enumerate() {
             if active.contains(&idx) {
                 let sched = v
-                    .prepare_epoch(self.epoch, self.epoch_rounds)
+                    .prepare_epoch(next_epoch, self.epoch_rounds)
                     .ok_or_else(|| String::from("failed to prepare rollover epoch"))?;
                 let stake_motes = self
                     .validator_bond_for_burn(&v.burn_commitment)
                     .and_then(|b| b.total_self_bond_motes().ok())
                     .filter(|&m| m >= MIN_VALIDATOR_SELF_BOND_MOTES)
                     .unwrap_or(VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT);
-                self.ledger
-                    .register_stake(
-                        self.epoch,
-                        self.epoch_rounds,
-                        v.burn_commitment,
-                        sched.epoch_slope_root,
-                        stake_motes,
-                    )
-                    .map_err(|e| format!("rollover stake registration failed: {e}"))?;
+                pending_stakes.push((v.burn_commitment, sched.epoch_slope_root, stake_motes));
                 committee.push(EpochValidator {
                     burn_commitment: v.burn_commitment,
                     epoch_slope_root: sched.epoch_slope_root,
@@ -2939,9 +3010,45 @@ impl NodeEngine {
             }
         }
 
-        self.schedules = next_schedules;
-        self.dag = VeyDag::new(self.epoch, self.epoch_rounds, committee)
+        // Validate DAG initialization and stake registration preconditions before mutating `self`.
+        let next_dag = VeyDag::new(next_epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("rollover dag init failed: {e}"))?;
+        let mut staged_ledger = self.ledger.clone();
+        for &(burn, slope_root, stake_motes) in &pending_stakes {
+            staged_ledger
+                .register_stake(next_epoch, self.epoch_rounds, burn, slope_root, stake_motes)
+                .map_err(|e| format!("rollover stake registration failed: {e}"))?;
+        }
+        let reloaded_signed_rounds = if let Some(s) = &self.store {
+            let loaded = s.load_signed_rounds(next_epoch).map_err(|e| {
+                format!("failed loading anti-equivocation WAL for rollover epoch: {e}")
+            })?;
+            let mut map = HashMap::with_capacity(loaded.len());
+            for (round, author, digest) in loaded {
+                map.insert((next_epoch, round, author), digest);
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
+        // Atomic commit of the validated rollover state.
+        self.ledger = staged_ledger;
+        self.epoch = next_epoch;
+        self.next_round = 0;
+        self.confirm_until_round = 0;
+        self.round_wait_started = None;
+        self.pending_remote_headers.clear();
+        self.executed_headers.clear();
+        self.executed_anchor_rounds.clear();
+        self.executed_anchor_count = 0;
+        self.signed_rounds = reloaded_signed_rounds;
+        self.checkpoint_cache = None;
+        self.remote_checkpoint_attestations.clear();
+        self.remote_checkpoint_order.clear();
+        self.last_signed_checkpoint = None;
+        self.schedules = next_schedules;
+        self.dag = next_dag;
         let buffered_next = std::mem::take(&mut self.pending_next_epoch_headers);
         for hdr in buffered_next {
             if hdr.epoch == self.epoch {
@@ -3048,7 +3155,10 @@ impl NodeEngine {
                 &parents,
                 &batch_root,
             );
-            if let Some(prev) = self.signed_rounds.get(&(round, v.burn_commitment)) {
+            if let Some(prev) = self
+                .signed_rounds
+                .get(&(self.epoch, round, v.burn_commitment))
+            {
                 if *prev != d {
                     return Err(format!(
                         "anti-equivocation guard blocked conflicting signature at epoch {} round {round}",
@@ -3060,7 +3170,8 @@ impl NodeEngine {
                 s.record_signed_round(self.epoch, round, v.burn_commitment, d)
                     .map_err(|e| format!("anti-equivocation WAL blocked header: {e}"))?;
             }
-            self.signed_rounds.insert((round, v.burn_commitment), d);
+            self.signed_rounds
+                .insert((self.epoch, round, v.burn_commitment), d);
             let round_sig = v
                 .sign_round_header(sched, round, d)
                 .ok_or_else(|| String::from("header sign failed"))?;
@@ -4110,7 +4221,7 @@ impl NodeEngine {
                 item.output.clone(),
                 plain.value_motes,
                 plain.blinding,
-                plain.note_text,
+                plain.note_text.clone(),
             ));
         }
         owned
@@ -4465,6 +4576,7 @@ impl NodeEngine {
         self.ledger
             .apply_tx(&evidence.slash_tx)
             .map_err(|e| format!("ledger failed slash apply: {e}"))?;
+        self.checkpoint_cache = None;
         let slashed_motes = self.ledger.total_slashed_motes - before_slashed;
         let burned_motes = self.ledger.slash_burned_motes - before_burned;
         let bounty_motes = self.ledger.slash_bounty_motes - before_bounty;
@@ -4655,7 +4767,7 @@ impl NodeEngine {
                                 if valid_commit && plain.value_motes > 0 {
                                     demo_owner = Some(name.clone());
                                     demo_value_motes = Some(plain.value_motes);
-                                    demo_memo = Some(plain.note_text);
+                                    demo_memo = Some(plain.note_text.clone());
                                 }
                             }
                             break;
@@ -4734,161 +4846,171 @@ fn persist_peer_book_if_changed(
 }
 
 /// Spawns a background polling loop that verifies P2P txs in parallel outside locks and syncs multi-operator DAG headers.
+pub fn try_spawn_p2p_sync_loop(
+    engine: Arc<RwLock<NodeEngine>>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(String::from("veylith-p2p-sync"))
+        .spawn(move || p2p_sync_loop_body(engine, shutdown))
+}
+
+/// Spawns a background P2P sync loop (convenience wrapper over `try_spawn_p2p_sync_loop`).
 pub fn spawn_p2p_sync_loop(
     engine: Arc<RwLock<NodeEngine>>,
     shutdown: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut tx_cursor = 0usize;
-        let mut manifest_cursor = 0usize;
-        let mut hdr_cursor = 0usize;
-        let mut ckpt_cursor = 0usize;
-        let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
-        let mut last_peer_check = Instant::now() - Duration::from_secs(5);
-        let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
-        while !shutdown.load(Ordering::Acquire) {
-            let (p2p_opt, book_path_opt) = engine
-                .read()
-                .ok()
-                .map(|e| (e.p2p_node(), e.peer_book_path().map(Path::to_path_buf)))
-                .unwrap_or((None, None));
-            if let Some(p2p) = p2p_opt {
-                let (raw_txs, next_tx_cursor, tx_dropped) =
-                    p2p.received_txs_since_with_cursor(tx_cursor);
-                let (raw_manifests, next_manifest_cursor, manifest_dropped) =
-                    p2p.received_manifests_since_with_cursor(manifest_cursor);
-                let (raw_hdrs, next_hdr_cursor, hdr_dropped) =
-                    p2p.received_headers_since_with_cursor(hdr_cursor);
-                let (raw_atts, next_ckpt_cursor, _ckpt_dropped) =
-                    p2p.received_checkpoint_attestations_since_with_cursor(ckpt_cursor);
-                tx_cursor = next_tx_cursor;
-                manifest_cursor = next_manifest_cursor;
-                hdr_cursor = next_hdr_cursor;
-                ckpt_cursor = next_ckpt_cursor;
-                let gap_detected = tx_dropped || manifest_dropped || hdr_dropped;
-                if gap_detected {
-                    eprintln!(
+    std::thread::spawn(move || p2p_sync_loop_body(engine, shutdown))
+}
+
+fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>) {
+    let mut tx_cursor = 0usize;
+    let mut manifest_cursor = 0usize;
+    let mut hdr_cursor = 0usize;
+    let mut ckpt_cursor = 0usize;
+    let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
+    let mut last_peer_check = Instant::now() - Duration::from_secs(5);
+    let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
+    while !shutdown.load(Ordering::Acquire) {
+        let (p2p_opt, book_path_opt) = engine
+            .read()
+            .ok()
+            .map(|e| (e.p2p_node(), e.peer_book_path().map(Path::to_path_buf)))
+            .unwrap_or((None, None));
+        if let Some(p2p) = p2p_opt {
+            let (raw_txs, next_tx_cursor, tx_dropped) =
+                p2p.received_txs_since_with_cursor(tx_cursor);
+            let (raw_manifests, next_manifest_cursor, manifest_dropped) =
+                p2p.received_manifests_since_with_cursor(manifest_cursor);
+            let (raw_hdrs, next_hdr_cursor, hdr_dropped) =
+                p2p.received_headers_since_with_cursor(hdr_cursor);
+            let (raw_atts, next_ckpt_cursor, _ckpt_dropped) =
+                p2p.received_checkpoint_attestations_since_with_cursor(ckpt_cursor);
+            tx_cursor = next_tx_cursor;
+            manifest_cursor = next_manifest_cursor;
+            hdr_cursor = next_hdr_cursor;
+            ckpt_cursor = next_ckpt_cursor;
+            let gap_detected = tx_dropped || manifest_dropped || hdr_dropped;
+            if gap_detected {
+                eprintln!(
                         "p2p sync cursor eviction gap detected (tx_dropped={tx_dropped}, manifest_dropped={manifest_dropped}, hdr_dropped={hdr_dropped}); checkpoint sync required to recover missed history"
                     );
-                }
+            }
 
-                let pending_raw = if raw_txs.is_empty() {
-                    Vec::new()
-                } else if let Ok(guard) = engine.read() {
-                    guard.filter_unseen_raw_txs(raw_txs)
-                } else {
-                    raw_txs
-                };
-                let verified_txs: Vec<VerifiedCryptoTx> = if pending_raw.is_empty() {
-                    Vec::new()
-                } else {
-                    VerifiedCryptoTx::verify_batch_parallel(pending_raw)
-                        .into_iter()
-                        .filter_map(Result::ok)
-                        .collect()
-                };
+            let pending_raw = if raw_txs.is_empty() {
+                Vec::new()
+            } else if let Ok(guard) = engine.read() {
+                guard.filter_unseen_raw_txs(raw_txs)
+            } else {
+                raw_txs
+            };
+            let verified_txs: Vec<VerifiedCryptoTx> = if pending_raw.is_empty() {
+                Vec::new()
+            } else {
+                VerifiedCryptoTx::verify_batch_parallel(pending_raw)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .collect()
+            };
 
-                let should_rebroadcast =
-                    gap_detected || last_rebroadcast.elapsed() >= Duration::from_millis(250);
-                let mut rebroadcast_hdrs = Vec::new();
-                let mut rebroadcast_manifests = Vec::new();
-                let mut rebroadcast_txs = Vec::new();
-                let mut rebroadcast_atts = Vec::new();
-                let mut outgoing_txs = Vec::new();
-                let mut outgoing_manifests = Vec::new();
-                let mut outgoing_hdrs = Vec::new();
-                let mut outgoing_atts = Vec::new();
+            let should_rebroadcast =
+                gap_detected || last_rebroadcast.elapsed() >= Duration::from_millis(250);
+            let mut rebroadcast_hdrs = Vec::new();
+            let mut rebroadcast_manifests = Vec::new();
+            let mut rebroadcast_txs = Vec::new();
+            let mut rebroadcast_atts = Vec::new();
+            let mut outgoing_txs = Vec::new();
+            let mut outgoing_manifests = Vec::new();
+            let mut outgoing_hdrs = Vec::new();
+            let mut outgoing_atts = Vec::new();
 
-                if !verified_txs.is_empty()
-                    || !raw_manifests.is_empty()
-                    || !raw_hdrs.is_empty()
-                    || !raw_atts.is_empty()
-                    || should_rebroadcast
-                {
-                    if let Ok(mut guard) = engine.write() {
-                        if gap_detected {
-                            guard.record_p2p_sync_gap(tx_dropped, manifest_dropped, hdr_dropped);
-                        }
-                        if !raw_manifests.is_empty() {
-                            guard.apply_remote_manifests(raw_manifests);
-                        }
-                        if !verified_txs.is_empty() {
-                            let (_, gossip) = guard.apply_external_verified_batch(verified_txs);
-                            outgoing_manifests.extend(gossip.manifests);
-                            outgoing_hdrs.extend(gossip.headers);
-                        }
-                        if !raw_hdrs.is_empty() {
-                            let (_, hdrs, manifests, slash_txs) =
-                                guard.apply_remote_headers(raw_hdrs);
-                            outgoing_manifests.extend(manifests);
-                            outgoing_hdrs.extend(hdrs);
-                            outgoing_txs.extend(slash_txs);
-                        }
-                        if !raw_atts.is_empty() {
-                            guard.ingest_remote_checkpoint_attestations(raw_atts);
-                        }
-                        if let Ok((local_atts, changed)) =
-                            guard.collect_local_checkpoint_attestations()
-                        {
-                            if changed {
-                                outgoing_atts = local_atts;
-                            } else if should_rebroadcast {
-                                rebroadcast_atts = local_atts;
-                            }
-                        }
-                        if should_rebroadcast {
-                            rebroadcast_hdrs = guard.uncertified_local_headers();
-                            let (uncommitted_manifests, uncommitted_txs) =
-                                guard.uncommitted_manifests_and_txs();
-                            rebroadcast_manifests = uncommitted_manifests;
-                            rebroadcast_txs = uncommitted_txs;
-                            last_rebroadcast = Instant::now();
+            if !verified_txs.is_empty()
+                || !raw_manifests.is_empty()
+                || !raw_hdrs.is_empty()
+                || !raw_atts.is_empty()
+                || should_rebroadcast
+            {
+                if let Ok(mut guard) = engine.write() {
+                    if gap_detected {
+                        guard.record_p2p_sync_gap(tx_dropped, manifest_dropped, hdr_dropped);
+                    }
+                    if !raw_manifests.is_empty() {
+                        guard.apply_remote_manifests(raw_manifests);
+                    }
+                    if !verified_txs.is_empty() {
+                        let (_, gossip) = guard.apply_external_verified_batch(verified_txs);
+                        outgoing_manifests.extend(gossip.manifests);
+                        outgoing_hdrs.extend(gossip.headers);
+                    }
+                    if !raw_hdrs.is_empty() {
+                        let (_, hdrs, manifests, slash_txs) = guard.apply_remote_headers(raw_hdrs);
+                        outgoing_manifests.extend(manifests);
+                        outgoing_hdrs.extend(hdrs);
+                        outgoing_txs.extend(slash_txs);
+                    }
+                    if !raw_atts.is_empty() {
+                        guard.ingest_remote_checkpoint_attestations(raw_atts);
+                    }
+                    if let Ok((local_atts, changed)) = guard.collect_local_checkpoint_attestations()
+                    {
+                        if changed {
+                            outgoing_atts = local_atts;
+                        } else if should_rebroadcast {
+                            rebroadcast_atts = local_atts;
                         }
                     }
-                }
-
-                if !rebroadcast_hdrs.is_empty() {
-                    p2p.rebroadcast_headers(&rebroadcast_hdrs);
-                }
-                if !rebroadcast_manifests.is_empty() {
-                    p2p.rebroadcast_manifests(&rebroadcast_manifests);
-                }
-                if !rebroadcast_txs.is_empty() {
-                    p2p.rebroadcast_txs(&rebroadcast_txs);
-                }
-                if !rebroadcast_atts.is_empty() {
-                    p2p.rebroadcast_checkpoint_attestations(&rebroadcast_atts);
-                }
-                if !outgoing_txs.is_empty() {
-                    // Broadcast slash proofs directly as well as registering them locally so
-                    // Dandelion stem embargo cannot delay equivocation punishment.
-                    p2p.rebroadcast_txs(&outgoing_txs);
-                    for tx in outgoing_txs {
-                        let _ = p2p.submit_local_tx(tx);
-                    }
-                }
-                for (batch_root, tx_digests) in outgoing_manifests {
-                    let _ = p2p.broadcast_manifest(batch_root, tx_digests);
-                }
-                for hdr in outgoing_hdrs {
-                    let _ = p2p.broadcast_header(hdr);
-                }
-                for att in outgoing_atts {
-                    let _ = p2p.broadcast_checkpoint_attestation(att);
-                }
-                if let Some(ref book_path) = book_path_opt {
-                    if last_peer_check.elapsed() >= Duration::from_millis(500) {
-                        persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);
-                        last_peer_check = Instant::now();
+                    if should_rebroadcast {
+                        rebroadcast_hdrs = guard.uncertified_local_headers();
+                        let (uncommitted_manifests, uncommitted_txs) =
+                            guard.uncommitted_manifests_and_txs();
+                        rebroadcast_manifests = uncommitted_manifests;
+                        rebroadcast_txs = uncommitted_txs;
+                        last_rebroadcast = Instant::now();
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if let Ok(guard) = engine.read() {
-            if let (Some(p2p), Some(book_path)) = (guard.p2p_node(), guard.peer_book_path()) {
-                persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);
+
+            if !rebroadcast_hdrs.is_empty() {
+                p2p.rebroadcast_headers(&rebroadcast_hdrs);
+            }
+            if !rebroadcast_manifests.is_empty() {
+                p2p.rebroadcast_manifests(&rebroadcast_manifests);
+            }
+            if !rebroadcast_txs.is_empty() {
+                p2p.rebroadcast_txs(&rebroadcast_txs);
+            }
+            if !rebroadcast_atts.is_empty() {
+                p2p.rebroadcast_checkpoint_attestations(&rebroadcast_atts);
+            }
+            if !outgoing_txs.is_empty() {
+                // Broadcast slash proofs directly as well as registering them locally so
+                // Dandelion stem embargo cannot delay equivocation punishment.
+                p2p.rebroadcast_txs(&outgoing_txs);
+                for tx in outgoing_txs {
+                    let _ = p2p.submit_local_tx(tx);
+                }
+            }
+            for (batch_root, tx_digests) in outgoing_manifests {
+                let _ = p2p.broadcast_manifest(batch_root, tx_digests);
+            }
+            for hdr in outgoing_hdrs {
+                let _ = p2p.broadcast_header(hdr);
+            }
+            for att in outgoing_atts {
+                let _ = p2p.broadcast_checkpoint_attestation(att);
+            }
+            if let Some(ref book_path) = book_path_opt {
+                if last_peer_check.elapsed() >= Duration::from_millis(500) {
+                    persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);
+                    last_peer_check = Instant::now();
+                }
             }
         }
-    })
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Ok(guard) = engine.read() {
+        if let (Some(p2p), Some(book_path)) = (guard.p2p_node(), guard.peer_book_path()) {
+            persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);
+        }
+    }
 }

@@ -75,6 +75,14 @@ impl<'a> BinReader<'a> {
         Self { bytes, pos: 0 }
     }
 
+    pub fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    pub(crate) fn bounded_cap(&self, count: usize, min_elem_bytes: usize) -> usize {
+        count.min(self.remaining() / min_elem_bytes.max(1))
+    }
+
     pub fn read_u8(&mut self) -> Result<u8, LedgerError> {
         let b = *self
             .bytes
@@ -625,12 +633,12 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
         0 => {
             let anchor_root = r.read_bytes32()?;
             let in_len = r.read_len(MAX_TX_INPUTS)?;
-            let mut inputs = Vec::with_capacity(in_len);
+            let mut inputs = Vec::with_capacity(r.bounded_cap(in_len, 160));
             for _ in 0..in_len {
                 inputs.push(read_spend(r)?);
             }
             let out_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut outputs = Vec::with_capacity(out_len);
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 800));
             for _ in 0..out_len {
                 outputs.push(read_output(r)?);
             }
@@ -650,12 +658,12 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
             let transparent_in_motes = r.read_u64()?;
             let transparent_out_motes = r.read_u64()?;
             let in_len = r.read_len(MAX_TX_INPUTS)?;
-            let mut shielded_inputs = Vec::with_capacity(in_len);
+            let mut shielded_inputs = Vec::with_capacity(r.bounded_cap(in_len, 160));
             for _ in 0..in_len {
                 shielded_inputs.push(read_spend(r)?);
             }
             let out_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut shielded_outputs = Vec::with_capacity(out_len);
+            let mut shielded_outputs = Vec::with_capacity(r.bounded_cap(out_len, 800));
             for _ in 0..out_len {
                 shielded_outputs.push(read_output(r)?);
             }
@@ -682,12 +690,12 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
         3 => {
             let anchor_root = r.read_bytes32()?;
             let in_len = r.read_len(MAX_TX_INPUTS)?;
-            let mut inputs = Vec::with_capacity(in_len);
+            let mut inputs = Vec::with_capacity(r.bounded_cap(in_len, 512));
             for _ in 0..in_len {
                 inputs.push(read_ring_spend(r)?);
             }
             let out_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut outputs = Vec::with_capacity(out_len);
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 800));
             for _ in 0..out_len {
                 outputs.push(read_output(r)?);
             }
@@ -706,7 +714,7 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
             let from_pubkey = r.read_bytes32()?;
             let nonce = r.read_u64()?;
             let out_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut outputs = Vec::with_capacity(out_len);
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 41));
             for _ in 0..out_len {
                 outputs.push(read_transparent_output(r)?);
             }
@@ -725,17 +733,17 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
         5 => {
             let anchor_root = r.read_bytes32()?;
             let in_len = r.read_len(MAX_TX_INPUTS)?;
-            let mut inputs = Vec::with_capacity(in_len);
+            let mut inputs = Vec::with_capacity(r.bounded_cap(in_len, 512));
             for _ in 0..in_len {
                 inputs.push(read_ring_spend(r)?);
             }
             let chg_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut shielded_change = Vec::with_capacity(chg_len);
+            let mut shielded_change = Vec::with_capacity(r.bounded_cap(chg_len, 800));
             for _ in 0..chg_len {
                 shielded_change.push(read_output(r)?);
             }
             let out_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut transparent_outputs = Vec::with_capacity(out_len);
+            let mut transparent_outputs = Vec::with_capacity(r.bounded_cap(out_len, 41));
             for _ in 0..out_len {
                 transparent_outputs.push(read_transparent_output(r)?);
             }
@@ -757,7 +765,7 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
             let nonce = r.read_u64()?;
             let transparent_in_motes = r.read_u64()?;
             let out_len = r.read_len(MAX_TX_OUTPUTS)?;
-            let mut outputs = Vec::with_capacity(out_len);
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 800));
             for _ in 0..out_len {
                 outputs.push(read_output(r)?);
             }

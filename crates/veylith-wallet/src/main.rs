@@ -136,10 +136,7 @@ fn load_store_with_password(path: &Path, password: Option<&str>) -> Result<Walle
         })?;
         return WalletStore::load_encrypted(path, pass);
     }
-    if path.exists() {
-        return WalletStore::load(path);
-    }
-    Ok(WalletStore::default())
+    WalletStore::load(path)
 }
 
 fn save_store_with_password(

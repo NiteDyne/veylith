@@ -151,7 +151,7 @@ pub fn scan_outputs(
             output: item.output.clone(),
             value_motes: plain.value_motes,
             blinding: plain.blinding,
-            memo_text: plain.note_text,
+            memo_text: plain.note_text.clone(),
             nullifier: nf,
             spent,
         });

@@ -83,7 +83,7 @@ const COL_COUNT_BEFORE: usize = 36;
 const COL_COUNT_AFTER: usize = 37;
 const COL_PIN_0: usize = 38; // 38..286 (248 Poseidon2 columns)
 const NUM_FCMP_COLS: usize = COL_PIN_0 + POSEIDON_TOTAL_COLS; // 286
-const NUM_FCMP_PUBLIC_VALUES: usize = 15;
+const NUM_FCMP_PUBLIC_VALUES: usize = 19;
 
 /// Canonicalize an arbitrary `u64` into `[0, GOLDILOCKS_MODULUS)`.
 #[must_use]
@@ -335,8 +335,8 @@ impl FcmpTree {
     }
 }
 
-/// Complete private witness for one shielded FCMP spend inside the depth-32 tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Complete private witness for one shielded FCMP spend inside the depth-32 tree (zeroized on drop).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FcmpSpendWitness {
     pub spend_sk: FcmpDigest,
     pub value: u64,
@@ -344,6 +344,43 @@ pub struct FcmpSpendWitness {
     pub rho: u64,
     pub rcm: u64,
     pub path: FcmpMerklePath,
+}
+
+impl std::fmt::Debug for FcmpSpendWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FcmpSpendWitness")
+            .field("spend_sk", &"<redacted>")
+            .field("value", &self.value)
+            .field("asset_tag", &self.asset_tag)
+            .field("rho", &"<redacted>")
+            .field("rcm", &"<redacted>")
+            .field("leaf_index", &self.path.leaf_index)
+            .finish()
+    }
+}
+
+impl Drop for FcmpSpendWitness {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.spend_sk.zeroize();
+        self.value.zeroize();
+        self.rho.zeroize();
+        self.rcm.zeroize();
+    }
+}
+
+/// Independent Fiat-Shamir mixing challenges derived for the dual 64-bit Goldilocks accumulators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcmpMixParams {
+    pub alpha: u64,
+    pub alpha2: u64,
+    pub alpha3: u64,
+    pub rho1: u64,
+    pub delta: u64,
+    pub delta2: u64,
+    pub delta3: u64,
+    pub rho2: u64,
+    pub beta: u64,
 }
 
 /// Public statement proved by a `FcmpBatchProof`.
@@ -357,8 +394,12 @@ pub struct FcmpPublicInputs {
     pub mix_alpha: u64,
     pub mix_alpha2: u64,
     pub mix_alpha3: u64,
+    pub mix_rho1: u64,
+    pub mix_delta: u64,
+    pub mix_delta2: u64,
+    pub mix_delta3: u64,
+    pub mix_rho2: u64,
     pub mix_beta: u64,
-    pub mix_gamma: u64,
     pub spend_count: u64,
     pub trace_rows: usize,
 }
@@ -390,8 +431,10 @@ fn non_zero_fe_from_xof(xof: &mut blake3::OutputReader) -> u64 {
     }
 }
 
-/// Derive canonical `(alpha, alpha^2, alpha^3, beta, gamma)` over Goldilocks bound to all public
-/// statement inputs including the full `nullifiers` sequence.
+/// Derive independent canonical Goldilocks mixing challenges `(alpha, rho1, delta, rho2, beta)`
+/// bound to all public statement inputs including the full `nullifiers` sequence.
+/// Independent per-accumulator limb (`alpha` vs `delta`) and rolling (`rho1` vs `rho2`)
+/// challenges prevent both palindromic collapse and cross-spend algebraic cancellation.
 #[must_use]
 pub fn derive_fcmp_mix(
     fcmp_root: FcmpDigest,
@@ -400,9 +443,9 @@ pub fn derive_fcmp_mix(
     spend_count: u64,
     trace_rows: usize,
     nullifiers: &[FcmpDigest],
-) -> (u64, u64, u64, u64, u64) {
+) -> FcmpMixParams {
     let mut h = blake3::Hasher::new();
-    h.update(b"veylith-fcmp-stark-mix-v2");
+    h.update(b"veylith-fcmp-stark-mix-v3");
     for limb in fcmp_root {
         h.update(&limb.to_le_bytes());
     }
@@ -419,18 +462,27 @@ pub fn derive_fcmp_mix(
     let mut xof = h.finalize_xof();
 
     let alpha = non_zero_fe_from_xof(&mut xof);
+    let rho1 = non_zero_fe_from_xof(&mut xof);
+    let delta = non_zero_fe_from_xof(&mut xof);
+    let rho2 = non_zero_fe_from_xof(&mut xof);
     let beta = non_zero_fe_from_xof(&mut xof);
-    let gamma = non_zero_fe_from_xof(&mut xof);
     let a = Goldilocks::new(alpha);
     let a2 = a * a;
     let a3 = a2 * a;
-    (
+    let d = Goldilocks::new(delta);
+    let d2 = d * d;
+    let d3 = d2 * d;
+    FcmpMixParams {
         alpha,
-        a2.as_canonical_u64(),
-        a3.as_canonical_u64(),
+        alpha2: a2.as_canonical_u64(),
+        alpha3: a3.as_canonical_u64(),
+        rho1,
+        delta,
+        delta2: d2.as_canonical_u64(),
+        delta3: d3.as_canonical_u64(),
+        rho2,
         beta,
-        gamma,
-    )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -438,8 +490,12 @@ struct MixChallenges {
     alpha: Goldilocks,
     alpha2: Goldilocks,
     alpha3: Goldilocks,
+    rho1: Goldilocks,
+    delta: Goldilocks,
+    delta2: Goldilocks,
+    delta3: Goldilocks,
+    rho2: Goldilocks,
     beta: Goldilocks,
-    gamma: Goldilocks,
 }
 
 fn fold_nullifier_step(
@@ -453,9 +509,9 @@ fn fold_nullifier_step(
     let n2 = Goldilocks::new(nf[2]);
     let n3 = Goldilocks::new(nf[3]);
     let comb1 = n0 + n1 * mix.alpha + n2 * mix.alpha2 + n3 * mix.alpha3;
-    let comb2 = n3 + n2 * mix.alpha + n1 * mix.alpha2 + n0 * mix.alpha3;
-    let next1 = acc1 * mix.alpha + comb1 * mix.beta + Goldilocks::ONE;
-    let next2 = acc2 * mix.gamma + comb2 * mix.beta + Goldilocks::TWO;
+    let comb2 = n0 + n1 * mix.delta + n2 * mix.delta2 + n3 * mix.delta3;
+    let next1 = acc1 * mix.rho1 + comb1 * mix.beta + Goldilocks::ONE;
+    let next2 = acc2 * mix.rho2 + comb2 * mix.beta + Goldilocks::TWO;
     (next1, next2)
 }
 
@@ -506,10 +562,14 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         let pi_alpha: AB::Expr = pis[8].into();
         let pi_alpha2: AB::Expr = pis[9].into();
         let pi_alpha3: AB::Expr = pis[10].into();
-        let pi_beta: AB::Expr = pis[11].into();
-        let pi_gamma: AB::Expr = pis[12].into();
-        let pi_spend_count: AB::Expr = pis[13].into();
-        let pi_zero: AB::Expr = pis[14].into();
+        let pi_rho1: AB::Expr = pis[11].into();
+        let pi_delta: AB::Expr = pis[12].into();
+        let pi_delta2: AB::Expr = pis[13].into();
+        let pi_delta3: AB::Expr = pis[14].into();
+        let pi_rho2: AB::Expr = pis[15].into();
+        let pi_beta: AB::Expr = pis[16].into();
+        let pi_spend_count: AB::Expr = pis[17].into();
+        let pi_zero: AB::Expr = pis[18].into();
 
         // Execute exact 30-round Goldilocks Poseidon2-12 permutation on every row.
         let pose_out = eval_poseidon2_in_circuit(builder, local);
@@ -602,19 +662,20 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
             local[COL_COUNT_BEFORE].into() + is_last_merkle.clone(),
         );
 
-        // Nullifier rolling digests accumulate exclusively on `is_nf == 1` rows.
+        // Nullifier rolling digests accumulate exclusively on `is_nf == 1` rows
+        // using independent limb (`alpha` vs `delta`) and rolling (`rho1` vs `rho2`) challenges.
         let comb1 = pose_out[0].clone()
-            + pose_out[1].clone() * pi_alpha.clone()
-            + pose_out[2].clone() * pi_alpha2.clone()
-            + pose_out[3].clone() * pi_alpha3.clone();
-        let comb2 = pose_out[3].clone()
-            + pose_out[2].clone() * pi_alpha.clone()
-            + pose_out[1].clone() * pi_alpha2
-            + pose_out[0].clone() * pi_alpha3;
+            + pose_out[1].clone() * pi_alpha
+            + pose_out[2].clone() * pi_alpha2
+            + pose_out[3].clone() * pi_alpha3;
+        let comb2 = pose_out[0].clone()
+            + pose_out[1].clone() * pi_delta
+            + pose_out[2].clone() * pi_delta2
+            + pose_out[3].clone() * pi_delta3;
 
         let step1 =
-            local[COL_ACC1_BEFORE].into() * pi_alpha + comb1 * pi_beta.clone() + AB::Expr::ONE;
-        let step2 = local[COL_ACC2_BEFORE].into() * pi_gamma + comb2 * pi_beta + AB::Expr::TWO;
+            local[COL_ACC1_BEFORE].into() * pi_rho1 + comb1 * pi_beta.clone() + AB::Expr::ONE;
+        let step2 = local[COL_ACC2_BEFORE].into() * pi_rho2 + comb2 * pi_beta + AB::Expr::TWO;
         let not_nf = AB::Expr::ONE - is_nf.clone();
         builder.assert_zero(
             is_nf.clone() * (local[COL_ACC1_AFTER].into() - step1)
@@ -762,8 +823,12 @@ pub fn validate_fcmp_public_inputs(
         ("mix_alpha", pis.mix_alpha),
         ("mix_alpha2", pis.mix_alpha2),
         ("mix_alpha3", pis.mix_alpha3),
+        ("mix_rho1", pis.mix_rho1),
+        ("mix_delta", pis.mix_delta),
+        ("mix_delta2", pis.mix_delta2),
+        ("mix_delta3", pis.mix_delta3),
+        ("mix_rho2", pis.mix_rho2),
         ("mix_beta", pis.mix_beta),
-        ("mix_gamma", pis.mix_gamma),
     ] {
         if val >= GOLDILOCKS_MODULUS {
             return Err(ProverError::InvalidPublicInputs(format!(
@@ -772,7 +837,7 @@ pub fn validate_fcmp_public_inputs(
         }
     }
 
-    let (e_a, e_a2, e_a3, e_b, e_g) = derive_fcmp_mix(
+    let expected_mix = derive_fcmp_mix(
         pis.fcmp_root,
         pis.init_nf_acc1,
         pis.init_nf_acc2,
@@ -780,11 +845,15 @@ pub fn validate_fcmp_public_inputs(
         pis.trace_rows,
         nullifiers,
     );
-    if pis.mix_alpha != e_a
-        || pis.mix_alpha2 != e_a2
-        || pis.mix_alpha3 != e_a3
-        || pis.mix_beta != e_b
-        || pis.mix_gamma != e_g
+    if pis.mix_alpha != expected_mix.alpha
+        || pis.mix_alpha2 != expected_mix.alpha2
+        || pis.mix_alpha3 != expected_mix.alpha3
+        || pis.mix_rho1 != expected_mix.rho1
+        || pis.mix_delta != expected_mix.delta
+        || pis.mix_delta2 != expected_mix.delta2
+        || pis.mix_delta3 != expected_mix.delta3
+        || pis.mix_rho2 != expected_mix.rho2
+        || pis.mix_beta != expected_mix.beta
     {
         return Err(ProverError::InvalidPublicInputs(String::from(
             "FCMP mix challenges mismatch canonical derivation",
@@ -795,8 +864,12 @@ pub fn validate_fcmp_public_inputs(
         alpha: Goldilocks::new(pis.mix_alpha),
         alpha2: Goldilocks::new(pis.mix_alpha2),
         alpha3: Goldilocks::new(pis.mix_alpha3),
+        rho1: Goldilocks::new(pis.mix_rho1),
+        delta: Goldilocks::new(pis.mix_delta),
+        delta2: Goldilocks::new(pis.mix_delta2),
+        delta3: Goldilocks::new(pis.mix_delta3),
+        rho2: Goldilocks::new(pis.mix_rho2),
         beta: Goldilocks::new(pis.mix_beta),
-        gamma: Goldilocks::new(pis.mix_gamma),
     };
 
     let mut acc1 = Goldilocks::new(pis.init_nf_acc1);
@@ -823,8 +896,12 @@ pub fn validate_fcmp_public_inputs(
         Goldilocks::new(pis.mix_alpha),
         Goldilocks::new(pis.mix_alpha2),
         Goldilocks::new(pis.mix_alpha3),
+        Goldilocks::new(pis.mix_rho1),
+        Goldilocks::new(pis.mix_delta),
+        Goldilocks::new(pis.mix_delta2),
+        Goldilocks::new(pis.mix_delta3),
+        Goldilocks::new(pis.mix_rho2),
         Goldilocks::new(pis.mix_beta),
-        Goldilocks::new(pis.mix_gamma),
         Goldilocks::new(pis.spend_count),
         Goldilocks::ZERO,
     ])
@@ -898,7 +975,7 @@ fn build_fcmp_trace_and_inputs(
         prepared.push((w, pk, cm));
     }
 
-    let (mix_alpha, mix_alpha2, mix_alpha3, mix_beta, mix_gamma) = derive_fcmp_mix(
+    let mix_params = derive_fcmp_mix(
         expected_root,
         init_nf_acc1,
         init_nf_acc2,
@@ -908,11 +985,15 @@ fn build_fcmp_trace_and_inputs(
     );
 
     let mix = MixChallenges {
-        alpha: Goldilocks::new(mix_alpha),
-        alpha2: Goldilocks::new(mix_alpha2),
-        alpha3: Goldilocks::new(mix_alpha3),
-        beta: Goldilocks::new(mix_beta),
-        gamma: Goldilocks::new(mix_gamma),
+        alpha: Goldilocks::new(mix_params.alpha),
+        alpha2: Goldilocks::new(mix_params.alpha2),
+        alpha3: Goldilocks::new(mix_params.alpha3),
+        rho1: Goldilocks::new(mix_params.rho1),
+        delta: Goldilocks::new(mix_params.delta),
+        delta2: Goldilocks::new(mix_params.delta2),
+        delta3: Goldilocks::new(mix_params.delta3),
+        rho2: Goldilocks::new(mix_params.rho2),
+        beta: Goldilocks::new(mix_params.beta),
     };
 
     let mut values = Goldilocks::zero_vec(trace_rows * NUM_FCMP_COLS);
@@ -1091,11 +1172,15 @@ fn build_fcmp_trace_and_inputs(
         final_nf_acc1: cur_acc1.as_canonical_u64(),
         init_nf_acc2,
         final_nf_acc2: cur_acc2.as_canonical_u64(),
-        mix_alpha,
-        mix_alpha2,
-        mix_alpha3,
-        mix_beta,
-        mix_gamma,
+        mix_alpha: mix_params.alpha,
+        mix_alpha2: mix_params.alpha2,
+        mix_alpha3: mix_params.alpha3,
+        mix_rho1: mix_params.rho1,
+        mix_delta: mix_params.delta,
+        mix_delta2: mix_params.delta2,
+        mix_delta3: mix_params.delta3,
+        mix_rho2: mix_params.rho2,
+        mix_beta: mix_params.beta,
         spend_count,
         trace_rows,
     };
@@ -1169,6 +1254,8 @@ pub fn verify_fcmp_batch(batch_proof: &FcmpBatchProof) -> Result<(), ProverError
             crate::MAX_PROOF_JSON_BYTES
         )));
     }
+    // Validate public inputs and nullifier folding BEFORE heap-allocating 4 MiB JSON proof.
+    let _ = validate_fcmp_public_inputs(&batch_proof.public_inputs, &batch_proof.nullifiers)?;
     let raw_proof: RawStarkProof = serde_json::from_slice(&batch_proof.proof_json)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
     verify_fcmp_batch_raw(
@@ -1352,6 +1439,30 @@ mod tests {
             derive_fcmp_mix(root, 1, 2, 1, 64, &bad_nfs)
         );
         assert!(verify_fcmp_batch_raw(&raw, &pis, &bad_nfs).is_err());
+
+        // Independent challenges prevent cross-spend acc1 cancellation (`d0=[1,0,0,0], d1=[0,p-1,0,0]`).
+        let nf0 = [100u64, 200, 300, 400];
+        let nf1 = [500u64, 600, 700, 800];
+        let forged0 = [101u64, 200, 300, 400];
+        let forged1 = [500u64, 599, 700, 800];
+        let mp = derive_fcmp_mix(root, 1, 2, 2, 128, &[nf0, nf1]);
+        let mc = MixChallenges {
+            alpha: Goldilocks::new(mp.alpha),
+            alpha2: Goldilocks::new(mp.alpha2),
+            alpha3: Goldilocks::new(mp.alpha3),
+            rho1: Goldilocks::new(mp.rho1),
+            delta: Goldilocks::new(mp.delta),
+            delta2: Goldilocks::new(mp.delta2),
+            delta3: Goldilocks::new(mp.delta3),
+            rho2: Goldilocks::new(mp.rho2),
+            beta: Goldilocks::new(mp.beta),
+        };
+        let (a1, a2) = fold_nullifier_step(Goldilocks::ONE, Goldilocks::TWO, nf0, &mc);
+        let (a1, a2) = fold_nullifier_step(a1, a2, nf1, &mc);
+        let (f1, f2) = fold_nullifier_step(Goldilocks::ONE, Goldilocks::TWO, forged0, &mc);
+        let (f1, f2) = fold_nullifier_step(f1, f2, forged1, &mc);
+        assert_ne!(a1, f1, "acc1 must not cancel across spends");
+        assert_ne!(a2, f2, "acc2 must not cancel across spends");
 
         let mut bad_deg = raw;
         bad_deg.degree_bits += 1;

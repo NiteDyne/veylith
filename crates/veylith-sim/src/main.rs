@@ -1980,11 +1980,11 @@ fn verify_attack_check_20_pool_freeze(rng: &mut DeterministicRng, victim_root: [
     let rec_amt = 120 * MOTES_PER_VYLT;
     let rec_cm = compute_pq_recovery_commitment(&pq_seed, &claim_kp.public_key(), rec_amt);
     ledger
-        .register_pq_recovery_commitment(rec_cm, rec_amt)
+        .register_pq_recovery_commitment(rec_cm, [0x91u8; 32], rec_amt)
         .expect("register valid PQ recovery commitment");
 
     let err_over_reg = ledger
-        .register_pq_recovery_commitment([0xAAu8; 32], seed_val)
+        .register_pq_recovery_commitment([0xAAu8; 32], [0x92u8; 32], seed_val)
         .unwrap_err();
     assert_eq!(err_over_reg, LedgerError::ShieldedPoolUnderflow);
 

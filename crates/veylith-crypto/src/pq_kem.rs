@@ -326,9 +326,47 @@ impl Serialize for HybridKemPublicKey {
     }
 }
 
+fn deserialize_exact_bytes<'de, D: Deserializer<'de>, const N: usize>(
+    deserializer: D,
+    label: &'static str,
+) -> Result<[u8; N], D::Error> {
+    struct ExactBytesVisitor<const N: usize>(&'static str);
+    impl<'de, const N: usize> serde::de::Visitor<'de> for ExactBytesVisitor<N> {
+        type Value = [u8; N];
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "exact {N} bytes for {}", self.0)
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = [0u8; N];
+            let mut count = 0usize;
+            while let Some(b) = seq.next_element::<u8>()? {
+                if count >= N {
+                    return Err(serde::de::Error::invalid_length(count + 1, &self));
+                }
+                out[count] = b;
+                count += 1;
+            }
+            if count != N {
+                return Err(serde::de::Error::invalid_length(count, &self));
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_any(ExactBytesVisitor::<N>(label))
+}
+
 impl<'de> Deserialize<'de> for HybridKemPublicKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let bytes = deserialize_exact_bytes::<D, HYBRID_KEM_PUBLIC_KEY_LEN>(
+            deserializer,
+            "HybridKemPublicKey",
+        )?;
         Self::from_bytes(&bytes).map_err(serde::de::Error::custom)
     }
 }
@@ -408,7 +446,10 @@ impl Serialize for HybridKemCiphertext {
 
 impl<'de> Deserialize<'de> for HybridKemCiphertext {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let bytes = deserialize_exact_bytes::<D, HYBRID_KEM_CIPHERTEXT_LEN>(
+            deserializer,
+            "HybridKemCiphertext",
+        )?;
         Self::from_bytes(&bytes).map_err(serde::de::Error::custom)
     }
 }
@@ -754,7 +795,7 @@ pub fn recover_hybrid_stealth_secret(
         shared_scalar: Scalar::ZERO,
         shared_secret: [0u8; HYBRID_KEM_SHARED_SECRET_LEN],
     };
-    let shared_scalar = derive_hybrid_stealth_keys_into(
+    let shared_scalar = Zeroizing::new(derive_hybrid_stealth_keys_into(
         &classic_shared,
         &kem_ss,
         &out.tx_pubkey,
@@ -762,13 +803,13 @@ pub fn recover_hybrid_stealth_secret(
         kem_ciphertext,
         out.output_index,
         &mut recovered.shared_secret,
-    );
-    if shared_scalar == Scalar::ZERO {
+    ));
+    if *shared_scalar == Scalar::ZERO {
         return Err(PqKemError::InvalidStealthSecret);
     }
 
-    let one_time_spend_sk = shared_scalar + stealth_keys.spend_sk;
-    if one_time_spend_sk == Scalar::ZERO {
+    let one_time_spend_sk = Zeroizing::new(*shared_scalar + stealth_keys.spend_sk);
+    if *one_time_spend_sk == Scalar::ZERO {
         return Err(PqKemError::InvalidStealthSecret);
     }
     let expected_pk = RistrettoPoint::mul_base(&one_time_spend_sk)
@@ -778,7 +819,7 @@ pub fn recover_hybrid_stealth_secret(
         return Err(PqKemError::InvalidStealthSecret);
     }
 
-    recovered.one_time_spend_sk = one_time_spend_sk;
-    recovered.shared_scalar = shared_scalar;
+    recovered.one_time_spend_sk = *one_time_spend_sk;
+    recovered.shared_scalar = *shared_scalar;
     Ok(recovered)
 }

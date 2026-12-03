@@ -3323,33 +3323,40 @@ fn pool_freeze_and_pq_recovery_bounds() {
     let alice_cm = compute_pq_recovery_commitment(&alice_seed, &alice_t.public_key(), alice_amt);
     let bob_cm = compute_pq_recovery_commitment(&bob_seed, &bob_t.public_key(), bob_amt);
 
+    let alice_nf = [0xA1u8; 32];
+    let bob_nf = [0xB2u8; 32];
+
     // Pre-freeze: recovery fails; invalid / over-cap / duplicate registrations fail.
     assert_eq!(
         ledger.recover_frozen_shielded_note(&alice_seed, alice_t.public_key(), alice_amt),
         Err(LedgerError::ShieldedPoolNotFrozen)
     );
     assert_eq!(
-        ledger.register_pq_recovery_commitment([0u8; 32], alice_amt),
+        ledger.register_pq_recovery_commitment([0u8; 32], alice_nf, alice_amt),
         Err(LedgerError::InvalidRecoveryCommitment)
     );
     assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, 0),
+        ledger.register_pq_recovery_commitment(alice_cm, [0u8; 32], alice_amt),
+        Err(LedgerError::InvalidRecoveryCommitment)
+    );
+    assert_eq!(
+        ledger.register_pq_recovery_commitment(alice_cm, alice_nf, 0),
         Err(LedgerError::ZeroAmount)
     );
     assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, total_shielded + 1),
+        ledger.register_pq_recovery_commitment(alice_cm, alice_nf, total_shielded + 1),
         Err(LedgerError::ShieldedPoolUnderflow)
     );
 
     ledger
-        .register_pq_recovery_commitment(alice_cm, alice_amt)
+        .register_pq_recovery_commitment(alice_cm, alice_nf, alice_amt)
         .unwrap();
     assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, alice_amt),
+        ledger.register_pq_recovery_commitment(alice_cm, alice_nf, alice_amt),
         Err(LedgerError::DuplicateRecoveryCommitment)
     );
     ledger
-        .register_pq_recovery_commitment(bob_cm, bob_amt)
+        .register_pq_recovery_commitment(bob_cm, bob_nf, bob_amt)
         .unwrap();
 
     // Build pre-freeze RingShielded and Unshield txs over Bob's note (index 1) to test post-freeze rejection.
@@ -3447,7 +3454,7 @@ fn pool_freeze_and_pq_recovery_bounds() {
         Err(LedgerError::ShieldedPoolFrozen)
     );
     assert_eq!(
-        ledger.register_pq_recovery_commitment([0xCC; 32], 1),
+        ledger.register_pq_recovery_commitment([0xCC; 32], [0xC3; 32], 1),
         Err(LedgerError::ShieldedPoolFrozen)
     );
 
@@ -3572,10 +3579,10 @@ fn pool_freeze_and_pq_recovery_bounds() {
     let cm1 = compute_pq_recovery_commitment(&seed1, &alice_t.public_key(), 60 * MOTES_PER_VYLT);
     let cm2 = compute_pq_recovery_commitment(&seed2, &bob_t.public_key(), 40 * MOTES_PER_VYLT);
     cap_ledger
-        .register_pq_recovery_commitment(cm1, 60 * MOTES_PER_VYLT)
+        .register_pq_recovery_commitment(cm1, [0xD1; 32], 60 * MOTES_PER_VYLT)
         .unwrap();
     cap_ledger
-        .register_pq_recovery_commitment(cm2, 40 * MOTES_PER_VYLT)
+        .register_pq_recovery_commitment(cm2, [0xD2; 32], 40 * MOTES_PER_VYLT)
         .unwrap();
     // Pre-freeze unshielding below registered total_committed_recovery_motes fails with ShieldedPoolUnderflow.
     assert_eq!(
@@ -3843,12 +3850,12 @@ fn hardens_cross_epoch_slash_canonical_order_fee_cap_shield_asset_and_snapshot_b
     // PoolFreezeState::insert_commitment rejects zero amount and frozen state.
     let mut pf = PoolFreezeState::default();
     assert_eq!(
-        pf.insert_commitment([0x11; 32], 0),
+        pf.insert_commitment([0x11; 32], [0x22; 32], 0),
         Err(LedgerError::ZeroAmount)
     );
     pf.frozen = true;
     assert_eq!(
-        pf.insert_commitment([0x11; 32], 100),
+        pf.insert_commitment([0x11; 32], [0x22; 32], 100),
         Err(LedgerError::ShieldedPoolFrozen)
     );
 }
@@ -3983,4 +3990,238 @@ fn ring_spend_binds_indices_to_anchor_and_apply_tx_enforces_fee_cap_and_mixed_an
         ledger.apply_tx(&stale_ring_tx),
         Err(LedgerError::InvalidMembershipProof)
     );
+}
+
+#[test]
+fn pq_recovery_nullifier_revocation_blocks_double_spend_and_deadlock() {
+    use veylith_crypto::TransparentKeypair;
+
+    let mut rng = DeterministicRng::from_seed(9101);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x71; 32]).unwrap();
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+    let alice_t = TransparentKeypair::generate(&mut rng);
+    let fee = DEFAULT_MIN_BASE_FEE_MOTES;
+
+    // Seed two shielded notes so ring spend has >= 2 outputs.
+    let mut seeded = Vec::new();
+    for (idx, owner) in [(&alice, 100 * MOTES_PER_VYLT), (&bob, 50 * MOTES_PER_VYLT)]
+        .into_iter()
+        .enumerate()
+    {
+        let (st, sh) =
+            derive_stealth_output(&owner.0.address(), random_scalar(&mut rng), idx as u32).unwrap();
+        let blind = random_scalar(&mut rng);
+        let (cm, rp) = RangeProof64::prove(&mut rng, owner.1, blind);
+        let out = ShieldedOutput::new(st, cm, rp, encrypt_note_memo(sh, &st, owner.1, blind, "pq"));
+        let anchor = ledger.accumulator.root();
+        let bind = compute_tx_binding(
+            1,
+            anchor,
+            owner.1 + fee,
+            0,
+            fee,
+            &[],
+            &[out.commitment_hash],
+        );
+        ledger
+            .apply_tx(&VeyTx::Mixed {
+                anchor_root: anchor,
+                transparent_in_motes: owner.1 + fee,
+                transparent_out_motes: 0,
+                shielded_inputs: vec![],
+                shielded_outputs: vec![out],
+                fee_motes: fee,
+                excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+            })
+            .unwrap();
+        seeded.push((owner.1, blind));
+    }
+
+    // Bind Alice's PQ recovery commitment to her note's canonical nullifier.
+    let (alice_sk, _) = alice
+        .recover_output(&ledger.committed_outputs[0].output.stealth)
+        .unwrap();
+    let alice_nf = veylith_crypto::derive_key_image(alice_sk);
+    let alice_seed = [0xAA; 32];
+    let alice_amt = seeded[0].0;
+    let alice_cm = compute_pq_recovery_commitment(&alice_seed, &alice_t.public_key(), alice_amt);
+    ledger
+        .register_pq_recovery_commitment(alice_cm, alice_nf, alice_amt)
+        .unwrap();
+
+    // Also register Bob's PQ recovery commitment so 100% of the shielded pool is committed.
+    let (bob_sk, _) = bob
+        .recover_output(&ledger.committed_outputs[1].output.stealth)
+        .unwrap();
+    let bob_nf = veylith_crypto::derive_key_image(bob_sk);
+    let bob_seed = [0xBB; 32];
+    let bob_amt = seeded[1].0;
+    let bob_cm = compute_pq_recovery_commitment(&bob_seed, &alice_t.public_key(), bob_amt);
+    ledger
+        .register_pq_recovery_commitment(bob_cm, bob_nf, bob_amt)
+        .unwrap();
+
+    // Spending Alice's note pre-freeze via Unshield must succeed (no deadlock) and revoke alice_cm.
+    let ring_indices = vec![0u64, 1u64];
+    let ring: Vec<RingMember> = ring_indices
+        .iter()
+        .map(|&idx| {
+            let item = &ledger.committed_outputs[idx as usize].output;
+            RingMember {
+                output_pubkey: item.stealth.output_pubkey,
+                value_commit: item.value_commit,
+            }
+        })
+        .collect();
+    let anchor = ledger.accumulator.root();
+    let pb = random_scalar(&mut rng);
+    let pc = ValueCommitment::commit(alice_amt, pb);
+    let t_out = TransparentOutput {
+        to_pubkey: alice_t.public_key(),
+        amount_motes: alice_amt - fee,
+        memo_tag: None,
+    };
+    let u_bind = compute_unshield_inputs_binding(
+        anchor,
+        &[(ring_indices.as_slice(), alice_nf, pc)],
+        &[],
+        std::slice::from_ref(&t_out),
+        fee,
+    );
+    let (_, _, proof) =
+        RingSpendProof::prove(&mut rng, &ring, 0, alice_sk, seeded[0].1, pb, &u_bind).unwrap();
+    ledger
+        .apply_tx(&VeyTx::Unshield {
+            anchor_root: anchor,
+            inputs: vec![RingSpend {
+                ring_indices,
+                nullifier: alice_nf,
+                pseudo_commit: pc,
+                proof,
+            }],
+            shielded_change: vec![],
+            transparent_outputs: vec![t_out],
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, -pb, &u_bind),
+        })
+        .unwrap();
+    assert_eq!(ledger.pool_freeze.total_committed_recovery_motes, bob_amt);
+    assert_eq!(ledger.pool_freeze.recovery_commitments.len(), 1);
+
+    // After freeze, Alice's revoked commitment cannot be recovered, while Bob's still works.
+    ledger.freeze_shielded_pool(2).unwrap();
+    assert_eq!(
+        ledger.recover_frozen_shielded_note(&alice_seed, alice_t.public_key(), alice_amt),
+        Err(LedgerError::UnknownRecoveryCommitment)
+    );
+    ledger
+        .recover_frozen_shielded_note(&bob_seed, alice_t.public_key(), bob_amt)
+        .unwrap();
+}
+
+#[test]
+fn unbonded_burn_commitment_cannot_be_slashed_or_reused() {
+    use veylith_crypto::{TransparentKeypair, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9102);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x72; 32]).unwrap();
+    let val_kp = TransparentKeypair::generate(&mut rng);
+    let trap = TrapdoorValidatorKey::generate(&mut rng);
+    let bond_amt = 10_000 * MOTES_PER_VYLT;
+    ledger
+        .grant_ecosystem_validator_bond(val_kp.public_key(), trap.burn_commitment, bond_amt)
+        .unwrap();
+    let sched = trap.prepare_epoch(0, 8).unwrap();
+    ledger
+        .register_validator_epoch_stake(0, 8, &val_kp.public_key(), sched.epoch_slope_root)
+        .unwrap();
+
+    // Unbond and finalize.
+    let unlock = ledger
+        .request_validator_unbond(val_kp.public_key(), 1)
+        .unwrap();
+    ledger
+        .finalize_validator_unbond(val_kp.public_key(), unlock)
+        .unwrap();
+    assert!(ledger
+        .retired_burn_commitments
+        .contains(&trap.burn_commitment));
+
+    // Reusing retired burn_commitment for a new validator bond or stake must be rejected.
+    let val_kp2 = TransparentKeypair::generate(&mut rng);
+    assert_eq!(
+        ledger.grant_ecosystem_validator_bond(val_kp2.public_key(), trap.burn_commitment, bond_amt),
+        Err(LedgerError::ValidatorAlreadyRegistered)
+    );
+    assert_eq!(
+        ledger.register_stake(2, 8, trap.burn_commitment, sched.epoch_slope_root, bond_amt),
+        Err(LedgerError::ValidatorAlreadyRegistered)
+    );
+
+    // Post-unbond equivocation slash against the retired burn_commitment must be rejected.
+    let d1 = [0x11u8; 32];
+    let d2 = [0x22u8; 32];
+    let sig1 = trap.sign_round_header(&sched, 0, d1).unwrap();
+    let sig2 = trap.sign_round_header(&sched, 0, d2).unwrap();
+    let slash_tx = VeyTx::Slash {
+        burn_commitment: trap.burn_commitment,
+        digest_a: d1,
+        sig_a: Box::new(sig1),
+        digest_b: d2,
+        sig_b: Box::new(sig2),
+    };
+    assert_eq!(ledger.apply_tx(&slash_tx), Err(LedgerError::UnknownStake));
+}
+
+#[test]
+fn from_snapshot_rejects_tampered_restitution_vesting_roots_and_bounty() {
+    use veylith_crypto::{TransparentKeypair, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9103);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x73; 32]).unwrap();
+    let val_kp = TransparentKeypair::generate(&mut rng);
+    let trap = TrapdoorValidatorKey::generate(&mut rng);
+    ledger
+        .grant_ecosystem_validator_bond(
+            val_kp.public_key(),
+            trap.burn_commitment,
+            18_000 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+    let snap = ledger.to_snapshot();
+
+    // 1. claimed_motes > 0 with empty claimed_leaves.
+    let mut s1 = snap.clone();
+    s1.restitution.claimed_motes = 1;
+    s1.restitution.remaining_motes -= 1;
+    assert!(matches!(
+        LedgerState::from_snapshot(s1),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 2. Tampered vested_ecosystem_motes.
+    let mut s2 = snap.clone();
+    s2.validator_bonds[0].vested_ecosystem_motes = 1_000 * MOTES_PER_VYLT;
+    assert!(matches!(
+        LedgerState::from_snapshot(s2),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 3. Non-increasing valid_roots output_count.
+    let mut s3 = snap.clone();
+    let first = s3.valid_roots[0];
+    s3.valid_roots.push(first);
+    assert!(matches!(
+        LedgerState::from_snapshot(s3),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 4. slash_bounty_motes exceeding SLASH_BOUNTY_BPS cap.
+    let mut s4 = snap;
+    s4.slash_bounty_motes = 1;
+    assert!(matches!(
+        LedgerState::from_snapshot(s4),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
 }

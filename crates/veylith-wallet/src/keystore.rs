@@ -156,18 +156,25 @@ fn read_string_with_backup(path: &Path) -> Result<Option<(Zeroizing<String>, boo
 }
 
 fn write_atomic_with_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed creating wallet directory: {e}"))?;
         }
     }
-    let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!(
+        "{}.{}.{seq}.tmp",
+        path.display(),
+        std::process::id()
+    ));
     let bak_path = backup_path(path);
 
     {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

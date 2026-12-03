@@ -3766,6 +3766,7 @@ fn http10_missing_host_ws_route_limit_and_testnet_batch_mixed_rejected() {
         MAX_HTTP_BODY_BYTES,
         true,
         rpc::node_route_max_body_bytes,
+        std::time::Instant::now() + http::WS_IDLE_TIMEOUT,
     )
     .is_err());
 }
@@ -3945,6 +3946,7 @@ fn ws_fragmented_binary_rpc_enforces_route_limit_before_full_body_read() {
         MAX_HTTP_BODY_BYTES,
         false,
         node_route_max_body_bytes,
+        std::time::Instant::now() + http::WS_IDLE_TIMEOUT,
     )
     .expect_err("fragmented continuation exceeding route limit must fail during first chunk");
     assert!(
@@ -4307,4 +4309,115 @@ fn rollover_epoch_rotates_committee_from_dynamic_validator_bonds_and_excludes_un
             && s.burn_commitment == vals[2].burn_commitment
             && s.staked_motes == expected_v2_bond
     }));
+}
+
+#[test]
+fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_and_byzantine_att_cap(
+) {
+    use veylith_net::P2pCheckpointAttestation;
+
+    // 1. C1: Inflating unauthenticated summary.next_round past verified DAG frontier must be rejected.
+    let mut producer = NodeEngine::new_with_config(
+        NodeConfig {
+            seed: 9501,
+            mode: NodeMode::Demo,
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+    )
+    .expect("boot producer");
+    producer.advance_round(&[]).expect("r0");
+    producer.advance_round(&[]).expect("r1");
+    let mut tampered = producer.export_checkpoint_bundle().expect("export bundle");
+    tampered.summary.next_round = 16;
+    tampered.bundle_digest = NodeEngine::compute_checkpoint_bundle_digest(
+        tampered.version,
+        &tampered.summary,
+        &tampered.snapshot,
+        &tampered.dag_headers,
+    )
+    .expect("recompute bundle digest");
+    let mut consumer = NodeEngine::new_with_config(
+        NodeConfig {
+            seed: 9501,
+            mode: NodeMode::Demo,
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+    )
+    .expect("boot consumer");
+    let err = consumer
+        .import_verified_checkpoint(tampered)
+        .expect_err("inflated next_round must be rejected");
+    assert!(
+        err.contains("mismatches verified DAG frontier"),
+        "got: {err}"
+    );
+
+    // 2. H4: A single Byzantine validator flooding distinct checkpoint digests cannot evict honest quorum digests.
+    let (honest_atts, _) = producer
+        .collect_local_checkpoint_attestations()
+        .expect("local attestations");
+    let local_digest = honest_atts[0].bundle_digest;
+    producer.ingest_remote_checkpoint_attestations(honest_atts.clone());
+    let mut rng = DeterministicRng::from_seed(9502);
+    let byz = producer.validators[0].clone();
+    let mut spam = Vec::new();
+    for i in 0..40u64 {
+        let d = veylith_crypto::hash32(b"byz.spam.ckpt", &[&i.to_le_bytes()]);
+        let (r, s) = byz.sign_checkpoint(&mut rng, &d);
+        spam.push(P2pCheckpointAttestation {
+            epoch: producer.epoch,
+            next_round: producer.next_round,
+            bundle_digest: d,
+            validator_burn_commitment: byz.burn_commitment,
+            sig_r: r,
+            sig_s: s,
+        });
+    }
+    let accepted = producer.ingest_remote_checkpoint_attestations(spam);
+    assert!(
+        accepted <= 4,
+        "per-signer digest cap must bound Byzantine spam to <= 4, got {accepted}"
+    );
+    let exported = producer.export_checkpoint_bundle().expect("export intact");
+    assert_eq!(
+        exported.attestations.len(),
+        4,
+        "honest attestations for {local_digest:?} must survive Byzantine spam"
+    );
+
+    // 3. M1: After OP_BINARY parses an /api/health envelope (16 KiB route limit), a subsequent OP_CONT
+    // declaring 128 KiB must be rejected at the frame header before reading payload bytes.
+    let path = b"/api/health";
+    let mut env_prefix = Vec::new();
+    env_prefix.push(0u8); // GET
+    env_prefix.extend_from_slice(&(path.len() as u16).to_be_bytes());
+    env_prefix.extend_from_slice(path);
+    env_prefix.push(0u8); // JSON
+    env_prefix.extend_from_slice(&0u32.to_be_bytes());
+    let mut wire = Vec::new();
+    // Fragment 1: FIN=0, OP_BINARY, carries complete envelope header for /api/health.
+    wire.push(http::ws::OP_BINARY);
+    wire.push(env_prefix.len() as u8);
+    wire.extend_from_slice(&env_prefix);
+    // Fragment 2: FIN=1, OP_CONT, declares 128 KiB payload (with 0 payload bytes attached!).
+    wire.push(0x80 | http::ws::OP_CONT);
+    wire.push(127);
+    wire.extend_from_slice(&(128u64 * 1024).to_be_bytes());
+    let mut cur = std::io::Cursor::new(wire);
+    let ws_err = http::ws::read_ws_frame_with_route_limit(
+        &mut cur,
+        MAX_HTTP_BODY_BYTES,
+        false,
+        rpc::node_route_max_body_bytes,
+        std::time::Instant::now() + http::WS_IDLE_TIMEOUT,
+    )
+    .expect_err("oversized continuation after route header must reject immediately");
+    assert!(
+        ws_err.contains("exceeds limit"),
+        "expected tightened route limit rejection before EOF, got: {ws_err}"
+    );
 }

@@ -1316,7 +1316,7 @@ fn redb_and_file_stores_roundtrip_and_authenticate_bonds_ecosystem_and_pool_free
     let rec_amt = 120 * MOTES_PER_VYLT;
     let rec_cm = compute_pq_recovery_commitment(&pq_seed, &ops.public_key(), rec_amt);
     ledger
-        .register_pq_recovery_commitment(rec_cm, rec_amt)
+        .register_pq_recovery_commitment(rec_cm, [0x91; 32], rec_amt)
         .unwrap();
     ledger.freeze_shielded_pool(1).unwrap();
     ledger
@@ -1581,6 +1581,70 @@ fn redb_persist_batch_at_511_valid_roots_window_boundary_reloads_cleanly() {
         .expect("ledger present");
     assert_eq!(reloaded.accumulator.root(), ledger.accumulator.root());
     assert_eq!(reloaded.valid_roots_ordered(), ledger.valid_roots_ordered());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_missing_anti_equivocation_mac_is_rejected_and_empty_wave_fee_updates_persist() {
+    let dir = std::env::temp_dir().join(format!(
+        "veylith_anti_eq_mac_and_empty_wave_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let redb_dir = dir.join("redb");
+    let file_dir = dir.join("file");
+    let redb = RedbLedgerStore::open(&redb_dir).expect("open redb");
+    let file = FileLedgerStore::with_checkpoint_interval(&file_dir, 64);
+
+    // Record a signed round, then delete REDB_ANTI_EQUIVOCATION_MAC_KEY to simulate tamper.
+    redb.record_signed_round(1, 0, [0xAA; 32], [0xBB; 32])
+        .expect("record signed round");
+    {
+        let w = redb.db.begin_write().expect("begin write");
+        {
+            let mut meta = w
+                .open_table(crate::redb::REDB_META)
+                .expect("open meta table");
+            meta.remove(crate::redb::REDB_ANTI_EQUIVOCATION_MAC_KEY)
+                .expect("remove anti-equivocation mac");
+        }
+        w.commit().expect("commit tamper");
+    }
+    assert_eq!(
+        redb.load_signed_rounds(1),
+        Err(StorageError::ChecksumMismatch)
+    );
+    assert_eq!(
+        redb.record_signed_round(1, 1, [0xAA; 32], [0xCC; 32]),
+        Err(StorageError::ChecksumMismatch)
+    );
+
+    // Empty-wave fee_market decay must survive crash recovery in both RedbLedgerStore and FileLedgerStore.
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x61; 32]).unwrap();
+    ledger.fee_market.base_fee_motes = 20_000;
+    redb.save_ledger(&ledger).expect("save baseline redb");
+    file.save_ledger(&ledger).expect("save baseline file");
+
+    ledger.fee_market.update_after_block(0);
+    let expected_fee = ledger.fee_market.base_fee_motes;
+    assert!(expected_fee < 20_000);
+    redb.persist_batch(&ledger, &[])
+        .expect("persist empty wave redb");
+    file.persist_batch(&ledger, &[])
+        .expect("persist empty wave file");
+
+    let loaded_redb = redb.load_ledger().unwrap().unwrap();
+    let loaded_file = file.load_ledger().unwrap().unwrap();
+    assert_eq!(loaded_redb.fee_market.base_fee_motes, expected_fee);
+    assert_eq!(loaded_file.fee_market.base_fee_motes, expected_fee);
+
+    // Oversized WAL length prefix must be rejected as InvalidSnapshot (not silently truncated).
+    fs::write(file.wal_file_path(), 0xFFFF_FFFFu32.to_be_bytes()).unwrap();
+    assert!(matches!(
+        file.load_ledger(),
+        Err(StorageError::InvalidSnapshot(_))
+    ));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -320,11 +320,18 @@ impl VeylithApp {
         self.pending_rx = Some(rx);
         let ctrl = Arc::clone(&self.ctrl);
         let repaint_ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let ev = work(ctrl);
-            let _ = tx.send(ev);
-            repaint_ctx.request_repaint();
-        });
+        let spawned = std::thread::Builder::new()
+            .name(String::from("veylith-desktop-worker"))
+            .spawn(move || {
+                let ev = work(ctrl);
+                let _ = tx.send(ev);
+                repaint_ctx.request_repaint();
+            });
+        if let Err(err) = spawned {
+            self.busy = false;
+            self.pending_rx = None;
+            self.set_status(format!("Failed starting background task: {err}"), true);
+        }
     }
 
     fn poll_worker(&mut self) {
@@ -423,6 +430,8 @@ impl VeylithApp {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.busy = false;
+                self.password_input.zeroize();
+                self.confirm_password_input.zeroize();
                 self.set_status("Action interrupted. Please try again.", true);
             }
         }
@@ -485,7 +494,10 @@ impl eframe::App for VeylithApp {
                         ui.selectable_value(&mut self.tab, ActiveTab::Send, "Send");
                         ui.selectable_value(&mut self.tab, ActiveTab::Receipts, "Receipts");
                         ui.add_space(12.0);
-                        if ui.small_button("Lock").clicked() {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Lock").small())
+                            .clicked()
+                        {
                             if let Ok(mut guard) = self.ctrl.lock() {
                                 guard.lock();
                                 self.new_wallet_path_input =

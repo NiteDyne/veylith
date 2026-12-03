@@ -51,7 +51,9 @@ pub struct FileLedgerStore {
     dir: PathBuf,
     wal_checkpoint_interval: usize,
     wal_txs_since_checkpoint: Arc<AtomicUsize>,
+    ledger_lock: Arc<Mutex<()>>,
     signed_rounds_lock: Arc<Mutex<()>>,
+    consensus_lock: Arc<Mutex<()>>,
 }
 
 impl FileLedgerStore {
@@ -66,7 +68,9 @@ impl FileLedgerStore {
             dir: dir.into(),
             wal_checkpoint_interval: interval.max(1),
             wal_txs_since_checkpoint: Arc::new(AtomicUsize::new(0)),
+            ledger_lock: Arc::new(Mutex::new(())),
             signed_rounds_lock: Arc::new(Mutex::new(())),
+            consensus_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -191,11 +195,12 @@ impl FileLedgerStore {
 
     /// Appends a verified transaction batch to `ledger.wal` in $O(1)$ per tx, compacting when threshold is hit.
     pub fn persist_batch(&self, ledger: &LedgerState, txs: &[VeyTx]) -> Result<(), StorageError> {
-        if txs.is_empty() {
-            return Ok(());
-        }
+        let _guard = self
+            .ledger_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("ledger store lock poisoned")))?;
         if !self.state_file_path().exists() {
-            return self.save_ledger(ledger);
+            return self.save_ledger_locked(ledger);
         }
         fs::create_dir_all(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
 
@@ -239,11 +244,12 @@ impl FileLedgerStore {
                 .map_err(|e| StorageError::Io(e.to_string()))?;
         }
 
+        let wal_weight = txs.len().max(1);
         let prev = self
             .wal_txs_since_checkpoint
-            .fetch_add(txs.len(), Ordering::AcqRel);
-        if prev.saturating_add(txs.len()) >= self.wal_checkpoint_interval {
-            self.save_ledger(ledger)?;
+            .fetch_add(wal_weight, Ordering::AcqRel);
+        if prev.saturating_add(wal_weight) >= self.wal_checkpoint_interval {
+            self.save_ledger_locked(ledger)?;
         }
         Ok(())
     }
@@ -279,6 +285,11 @@ impl FileLedgerStore {
             if body_len < 1 + 32 + 32 + 32 + 4 {
                 return Err(StorageError::InvalidSnapshot(String::from(
                     "invalid WAL record length",
+                )));
+            }
+            if body_len > MAX_LEDGER_FILE_BYTES as usize {
+                return Err(StorageError::InvalidSnapshot(String::from(
+                    "WAL record exceeds maximum size",
                 )));
             }
             if pos.checked_add(body_len).is_none_or(|end| end > raw.len()) {
@@ -389,10 +400,24 @@ impl FileLedgerStore {
 
         Ok((ledger, envelope.cleared_wal_blake3_hex))
     }
-}
+    fn clear_wal_file(wal_path: &Path) -> Result<(), StorageError> {
+        if !wal_path.exists() {
+            return Ok(());
+        }
+        match fs::remove_file(wal_path) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(wal_path)
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+                f.sync_all().map_err(|e| StorageError::Io(e.to_string()))
+            }
+        }
+    }
 
-impl LedgerStore for FileLedgerStore {
-    fn save_ledger(&self, ledger: &LedgerState) -> Result<(), StorageError> {
+    fn save_ledger_locked(&self, ledger: &LedgerState) -> Result<(), StorageError> {
         fs::create_dir_all(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
 
         let wal_path = self.wal_file_path();
@@ -432,12 +457,20 @@ impl LedgerStore for FileLedgerStore {
             "ledger_state.json.bak",
             &encoded,
         )?;
-        if wal_path.exists() {
-            let _ = fs::remove_file(&wal_path);
-        }
+        Self::clear_wal_file(&wal_path)?;
         self.wal_txs_since_checkpoint.store(0, Ordering::Release);
 
         Ok(())
+    }
+}
+
+impl LedgerStore for FileLedgerStore {
+    fn save_ledger(&self, ledger: &LedgerState) -> Result<(), StorageError> {
+        let _guard = self
+            .ledger_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("ledger store lock poisoned")))?;
+        self.save_ledger_locked(ledger)
     }
 
     fn persist_batch(&self, ledger: &LedgerState, txs: &[VeyTx]) -> Result<(), StorageError> {
@@ -445,6 +478,10 @@ impl LedgerStore for FileLedgerStore {
     }
 
     fn load_ledger(&self) -> Result<Option<LedgerState>, StorageError> {
+        let _guard = self
+            .ledger_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("ledger store lock poisoned")))?;
         let final_path = self.state_file_path();
         let (mut ledger, cleared_wal_blake3_hex) = if final_path.exists() {
             self.load_and_verify_path(&final_path)?
@@ -471,7 +508,7 @@ impl LedgerStore for FileLedgerStore {
                 let actual_wal_hex =
                     encode_hex(&hash32(b"veylith.storage.wal.cleared.v1", &[&wal_bytes]));
                 if actual_wal_hex == expected_wal_hex {
-                    let _ = fs::remove_file(&wal_path);
+                    Self::clear_wal_file(&wal_path)?;
                     self.wal_txs_since_checkpoint.store(0, Ordering::Release);
                     return Ok(Some(ledger));
                 }
@@ -543,6 +580,10 @@ impl LedgerStore for FileLedgerStore {
     }
 
     fn save_consensus_state(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        let _guard = self
+            .consensus_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("consensus store lock poisoned")))?;
         let mac = hash32(b"veylith.storage.file.consensus_state.v1", &[bytes]);
         let mut framed = Vec::with_capacity(32 + bytes.len());
         framed.extend_from_slice(&mac);
@@ -557,6 +598,10 @@ impl LedgerStore for FileLedgerStore {
     }
 
     fn load_consensus_state(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        let _guard = self
+            .consensus_lock
+            .lock()
+            .map_err(|_| StorageError::Io(String::from("consensus store lock poisoned")))?;
         let final_path = self.consensus_state_file_path();
         let bak_path = self.dir.join("consensus_state.bin.bak");
         let path = if final_path.exists() {

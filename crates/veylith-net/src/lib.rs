@@ -82,6 +82,10 @@ const MAX_TCP_IDLE_TIMEOUTS: usize = 200;
 const PEX_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum bounded onion replay-tag cache entries per node.
 const MAX_ONION_REPLAY_TAGS: usize = 32_768;
+/// Maximum concurrent non-blocking outbound TCP/ObfsBridge relay workers.
+const MAX_TCP_INFLIGHT_OUTBOUND: usize = 64;
+/// Consecutive dial/timeout failures before an unauthenticated PEX peer is evicted.
+const MAX_PEX_CONSECUTIVE_FAILURES: u8 = 3;
 
 /// Typed errors returned by P2P framing, pre-verification, and reputation gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +129,7 @@ pub(crate) struct NodeInner {
     start: Instant,
     configured_peers: HashSet<SocketAddr>,
     peers: Vec<SocketAddr>,
+    pex_failures: HashMap<SocketAddr, u8>,
     bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
     router: DandelionRouter,
     gate: PreVerifyGate,
@@ -250,10 +255,28 @@ impl NodeInner {
                 continue;
             }
             self.peers.push(addr);
+            self.pex_failures.remove(&addr);
             pex_count += 1;
             added += 1;
         }
         added
+    }
+
+    pub(crate) fn record_dial_result(&mut self, addr: SocketAddr, ok: bool) {
+        let norm = canonical_sock_addr(addr);
+        if ok {
+            self.pex_failures.remove(&norm);
+            return;
+        }
+        if self.configured_peers.contains(&norm) {
+            return;
+        }
+        let fails = self.pex_failures.entry(norm).or_insert(0);
+        *fails = fails.saturating_add(1);
+        if *fails >= MAX_PEX_CONSECUTIVE_FAILURES {
+            self.pex_failures.remove(&norm);
+            self.peers.retain(|p| *p != norm);
+        }
     }
 
     fn push_tx(&mut self, tx: VeyTx) {
@@ -340,6 +363,59 @@ impl Drop for P2pConnGuard {
     }
 }
 
+struct OutboundSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for OutboundSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_outbound_slot(counter: &Arc<AtomicUsize>) -> Option<OutboundSlotGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_TCP_INFLIGHT_OUTBOUND {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(OutboundSlotGuard {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+pub(crate) fn penalize_identity_mismatch(
+    inner: &Mutex<NodeInner>,
+    pinned_peers: &Mutex<HashMap<SocketAddr, [u8; 32]>>,
+    target: SocketAddr,
+) {
+    let norm = canonical_sock_addr(target);
+    let is_pinned = pinned_peers
+        .lock()
+        .map(|m| m.contains_key(&norm))
+        .unwrap_or(false);
+    if let Ok(mut guard) = inner.lock() {
+        let protected = is_pinned || guard.configured_peers.contains(&norm);
+        if protected {
+            // Record negative score telemetry without permanently self-banning a configured/pinned peer
+            // during a transient MitM or key rotation.
+            guard.peer_table.adjust_with_floor(
+                target,
+                PENALTY_INVALID_PAYLOAD,
+                BAN_SCORE_THRESHOLD + 1,
+            );
+        } else {
+            guard.peer_table.adjust(target, PENALTY_INVALID_PAYLOAD);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum OutboundSender {
     Tcp {
@@ -347,10 +423,13 @@ pub(crate) enum OutboundSender {
         pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
         tofu_peers: Arc<Mutex<quic::TofuCache>>,
         inner: Arc<Mutex<NodeInner>>,
+        inflight_outbound: Arc<AtomicUsize>,
     },
     Quic(Arc<quic::QuicTransport>),
     ObfsBridge {
         bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
+        inner: Arc<Mutex<NodeInner>>,
+        inflight_outbound: Arc<AtomicUsize>,
     },
 }
 
@@ -362,6 +441,7 @@ impl OutboundSender {
                 pinned_peers,
                 tofu_peers,
                 inner,
+                ..
             } => {
                 let norm = canonical_sock_addr(*target);
                 let expected_pin = pinned_peers
@@ -375,10 +455,17 @@ impl OutboundSender {
                 ) {
                     Ok(s) => s,
                     Err(NetError::InvalidHandshake) => {
-                        penalize_peer(inner, *target, PENALTY_INVALID_PAYLOAD);
+                        penalize_identity_mismatch(inner, pinned_peers, *target);
                         return Err(NetError::InvalidHandshake);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if matches!(e, NetError::Io(_) | NetError::Timeout) {
+                            if let Ok(mut g) = inner.lock() {
+                                g.record_dial_result(*target, false);
+                            }
+                        }
+                        return Err(e);
+                    }
                 };
                 if let Err(err) = quic::check_peer_identity_against_pins(
                     *target,
@@ -387,13 +474,19 @@ impl OutboundSender {
                     tofu_peers,
                     true,
                 ) {
-                    penalize_peer(inner, *target, PENALTY_INVALID_PAYLOAD);
+                    penalize_identity_mismatch(inner, pinned_peers, *target);
                     return Err(err);
                 }
-                peer.write_msg(msg)
+                let res = peer.write_msg(msg);
+                if let Ok(mut g) = inner.lock() {
+                    g.record_dial_result(*target, res.is_ok());
+                }
+                res
             }
             Self::Quic(q) => q.send_wire(target, msg),
-            Self::ObfsBridge { bridge_keys } => {
+            Self::ObfsBridge {
+                bridge_keys, inner, ..
+            } => {
                 let norm = canonical_sock_addr(*target);
                 let pk = bridge_keys
                     .lock()
@@ -405,8 +498,22 @@ impl OutboundSender {
                             "missing static bridge public key for obfuscated peer {target}"
                         ))
                     })?;
-                let mut stream = ObfsBridgeStream::connect(target, &pk)?;
-                stream.write_msg(msg)
+                let mut stream = match ObfsBridgeStream::connect(target, &pk) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if matches!(e, NetError::Io(_) | NetError::Timeout) {
+                            if let Ok(mut g) = inner.lock() {
+                                g.record_dial_result(*target, false);
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                let res = stream.write_msg(msg);
+                if let Ok(mut g) = inner.lock() {
+                    g.record_dial_result(*target, res.is_ok());
+                }
+                res
             }
         }
     }
@@ -414,8 +521,24 @@ impl OutboundSender {
     pub(crate) fn relay_wire(&self, target: &SocketAddr, msg: &WireMessage) {
         match self {
             Self::Quic(q) => q.send_wire_nonblocking(*target, msg),
-            Self::Tcp { .. } | Self::ObfsBridge { .. } => {
-                let _ = self.send_wire(target, msg);
+            Self::Tcp {
+                inflight_outbound, ..
+            }
+            | Self::ObfsBridge {
+                inflight_outbound, ..
+            } => {
+                let Some(slot_guard) = try_acquire_outbound_slot(inflight_outbound) else {
+                    return;
+                };
+                let sender = self.clone();
+                let addr = *target;
+                let cloned_msg = msg.clone();
+                let _ = std::thread::Builder::new()
+                    .name(String::from("veylith-p2p-relay"))
+                    .spawn(move || {
+                        let _guard = slot_guard;
+                        let _ = sender.send_wire(&addr, &cloned_msg);
+                    });
             }
         }
     }
@@ -494,6 +617,7 @@ impl P2pNode {
             start: Instant::now(),
             configured_peers,
             peers: initial_peers,
+            pex_failures: HashMap::new(),
             bridge_keys: Arc::clone(&bridge_keys),
             router: DandelionRouter::new(seed, config),
             gate: PreVerifyGate::default(),
@@ -515,6 +639,7 @@ impl P2pNode {
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        let inflight_outbound = Arc::new(AtomicUsize::new(0));
         let (local_addr, sender, quic, accept_handle) = match transport {
             P2pTransport::Tcp => {
                 let sender = OutboundSender::Tcp {
@@ -522,6 +647,7 @@ impl P2pNode {
                     pinned_peers: Arc::clone(&tcp_pinned_peers),
                     tofu_peers: Arc::clone(&tcp_tofu_peers),
                     inner: Arc::clone(&inner),
+                    inflight_outbound: Arc::clone(&inflight_outbound),
                 };
                 let (local_addr, handle) = spawn_tcp_accept_loop(
                     bind_addr,
@@ -536,6 +662,8 @@ impl P2pNode {
             P2pTransport::ObfsBridge => {
                 let sender = OutboundSender::ObfsBridge {
                     bridge_keys: Arc::clone(&bridge_keys),
+                    inner: Arc::clone(&inner),
+                    inflight_outbound: Arc::clone(&inflight_outbound),
                 };
                 let (local_addr, handle) = spawn_tcp_accept_loop(
                     bind_addr,
@@ -603,7 +731,7 @@ impl P2pNode {
                         last_pex = Instant::now();
                         let msg = WireMessage::PeerExchange(payload);
                         for peer in peers {
-                            let _ = embargo_sender.send_wire(&peer, &msg);
+                            embargo_sender.relay_wire(&peer, &msg);
                         }
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -798,7 +926,7 @@ impl P2pNode {
         }
         let msg = WireMessage::PeerExchange(payload);
         for peer in peers {
-            let _ = self.sender.send_wire(&peer, &msg);
+            self.sender.relay_wire(&peer, &msg);
         }
     }
 
@@ -818,7 +946,7 @@ impl P2pNode {
         };
         let msg = WireMessage::DagHeaderBroadcast(Box::new(header));
         for peer in peers {
-            let _ = self.sender.send_wire(&peer, &msg);
+            self.sender.relay_wire(&peer, &msg);
         }
         Ok(digest)
     }
@@ -833,7 +961,7 @@ impl P2pNode {
         }
         for msg in msgs {
             for peer in &peers {
-                let _ = self.sender.send_wire(peer, &msg);
+                self.sender.relay_wire(peer, &msg);
             }
         }
     }
@@ -885,7 +1013,7 @@ impl P2pNode {
     /// Submits a locally originated transaction; always enters Dandelion++ Stem phase first.
     pub fn submit_local_tx(&self, tx: VeyTx) -> Result<[u8; 32], NetError> {
         let digest = PreVerifyGate::preverify_tx(&tx)?;
-        dispatch_origin_tx(digest, tx, &self.inner, &self.sender)?;
+        dispatch_origin_tx(digest, tx, &self.inner, &self.sender, false)?;
         Ok(digest)
     }
 
@@ -964,7 +1092,7 @@ impl P2pNode {
             tx_digests,
         };
         for peer in peers {
-            let _ = self.sender.send_wire(&peer, &msg);
+            self.sender.relay_wire(&peer, &msg);
         }
         Ok(())
     }
@@ -1006,7 +1134,7 @@ impl P2pNode {
         };
         let msg = WireMessage::CheckpointAttest(att);
         for peer in peers {
-            let _ = self.sender.send_wire(&peer, &msg);
+            self.sender.relay_wire(&peer, &msg);
         }
         Ok(key)
     }
@@ -1107,6 +1235,7 @@ fn dispatch_origin_tx(
     tx: VeyTx,
     inner: &Mutex<NodeInner>,
     sender: &OutboundSender,
+    nonblocking: bool,
 ) -> Result<(), NetError> {
     let decision = {
         let mut guard = inner
@@ -1129,7 +1258,7 @@ fn dispatch_origin_tx(
             }
         }
     };
-    forward_stem_or_fluff(digest, &tx, decision, inner, sender, false);
+    forward_stem_or_fluff(digest, &tx, decision, inner, sender, nonblocking);
     Ok(())
 }
 
@@ -1139,12 +1268,12 @@ fn forward_stem_or_fluff(
     decision: (RouteAction, Vec<SocketAddr>),
     inner: &Mutex<NodeInner>,
     sender: &OutboundSender,
-    nonblocking_quic: bool,
+    nonblocking: bool,
 ) {
     match decision.0 {
         RouteAction::Stem(target) => {
             let msg = WireMessage::TxStem(Box::new(tx.clone()));
-            if nonblocking_quic && matches!(sender, OutboundSender::Quic(_)) {
+            if nonblocking {
                 sender.relay_wire(&target, &msg);
                 return;
             }
@@ -1399,7 +1528,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     {
                         return;
                     }
-                    let _ = sender.send_wire(&next_sock, &WireMessage::OnionRelay(packet));
+                    sender.relay_wire(&next_sock, &WireMessage::OnionRelay(packet));
                 }
                 OnionPeelResult::Exit { payload, .. } => {
                     let Ok(tx) = VeyTx::decode_binary(&payload) else {
@@ -1408,7 +1537,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     let Ok(digest) = PreVerifyGate::preverify_tx(&tx) else {
                         return;
                     };
-                    let _ = dispatch_origin_tx(digest, tx, inner, sender);
+                    let _ = dispatch_origin_tx(digest, tx, inner, sender, true);
                 }
             }
         }
@@ -1549,7 +1678,9 @@ fn spawn_tcp_accept_loop(
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
             }
         })

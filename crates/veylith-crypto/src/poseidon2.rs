@@ -18,18 +18,33 @@ const INTERNAL_ROUNDS: usize = 22;
 const INTERNAL_DIAG: [u64; WIDTH] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
 
 /// Element of the prime field `F_p` where `p = 2^64 - 2^32 + 1`.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub struct Goldilocks(pub u64);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Goldilocks(u64);
+
+impl<'de> Deserialize<'de> for Goldilocks {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = u64::deserialize(deserializer)?;
+        if v >= GOLDILOCKS_MODULUS {
+            return Err(serde::de::Error::custom(
+                "non-canonical Goldilocks field element (>= GOLDILOCKS_MODULUS)",
+            ));
+        }
+        Ok(Self(v))
+    }
+}
 
 impl Goldilocks {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(1);
 
     /// Reduces `v` modulo `GOLDILOCKS_MODULUS`.
-    pub fn new(v: u64) -> Self {
+    pub const fn new(v: u64) -> Self {
         Self(v % GOLDILOCKS_MODULUS)
+    }
+
+    /// Returns the canonical `u64` representative in `[0, GOLDILOCKS_MODULUS)`.
+    pub const fn as_u64(self) -> u64 {
+        self.0
     }
 
     /// Field exponentiation `self^exp mod p`.
@@ -277,9 +292,40 @@ fn empty_poseidon2_node() -> [u8; 32] {
 ///
 /// Updates branches incrementally in `O(log N)` per `append`, providing `O(1)` `root()` and
 /// `O(log N)` `prove(idx)` with zero full-tree rebuilds.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Poseidon2Accumulator {
     levels: Vec<Vec<[u8; 32]>>,
+}
+
+impl<'de> Deserialize<'de> for Poseidon2Accumulator {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawPoseidon2Accumulator {
+            levels: Vec<Vec<[u8; 32]>>,
+        }
+        let raw = RawPoseidon2Accumulator::deserialize(deserializer)?;
+        if raw.levels.is_empty() {
+            return Ok(Self { levels: Vec::new() });
+        }
+        if raw.levels[0].is_empty() {
+            return Err(serde::de::Error::custom(
+                "Poseidon2Accumulator leaf level cannot be empty when levels is non-empty",
+            ));
+        }
+        if raw.levels.last().map_or(0, Vec::len) != 1 {
+            return Err(serde::de::Error::custom(
+                "Poseidon2Accumulator root level must contain exactly 1 node",
+            ));
+        }
+        for d in 0..raw.levels.len() - 1 {
+            if raw.levels[d + 1].len() != raw.levels[d].len().div_ceil(2) {
+                return Err(serde::de::Error::custom(
+                    "Poseidon2Accumulator level lengths violate binary tree invariants",
+                ));
+            }
+        }
+        Ok(Self { levels: raw.levels })
+    }
 }
 
 impl Poseidon2Accumulator {

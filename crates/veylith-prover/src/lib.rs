@@ -39,15 +39,19 @@ use crate::poseidon2_air::{
 /// 256-bit algebraic batch rolling digest represented as 4 canonical Goldilocks field elements.
 pub type BatchDigest = [u64; 4];
 
-/// Domain tag for `VeyBatchAir` in-circuit Poseidon2-12 batch transition absorption.
-pub const DOMAIN_BATCH_SPONGE: u64 = 0x5659_4C54_5F42_5405;
+/// Domain tag for `VeyBatchAir` Phase A (nullifier + amounts) Poseidon2-12 absorption.
+pub const DOMAIN_BATCH_SPONGE_A: u64 = 0x5659_4C54_5F42_5405;
+/// Domain tag for `VeyBatchAir` Phase B (output commitment) Poseidon2-12 absorption.
+pub const DOMAIN_BATCH_SPONGE_B: u64 = 0x5659_4C54_5F42_5406;
 
 /// Goldilocks prime modulus `p = 2^64 - 2^32 + 1`.
 pub const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
-/// Minimum padded STARK trace height (`2^4 = 16` rows).
+/// Minimum padded STARK trace height (`2^4 = 16` rows, supporting up to 8 transactions at 2 rows/tx).
 pub const MIN_BATCH_TRACE_ROWS: usize = 16;
 /// Maximum trace height (`2^14 = 16,384` rows), guaranteeing `MAX_BATCH_ROWS * 2^FEE_VALUE_BITS < 2^54`.
 pub const MAX_BATCH_ROWS: usize = 16_384;
+/// Maximum transaction transitions per batch (`MAX_BATCH_ROWS / 2 = 8,192` txs at 2 absorb rows/tx).
+pub const MAX_BATCH_TRANSITIONS: usize = MAX_BATCH_ROWS / 2;
 /// Bit width of verified `out_motes` (`2^59 ≈ 576.46M VYLT`, giving >460 years of tail-emission headroom
 /// while keeping `2^59 + 2^54 < 2^60 << p = 2^64 - 2^32 + 1`).
 pub const OUT_VALUE_BITS: usize = 59;
@@ -69,20 +73,20 @@ pub const CONJECTURED_SOUNDNESS_BITS: usize = FRI_LOG_BLOWUP * FRI_NUM_QUERIES +
 pub const MAX_PROOF_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 const COL_IS_ACTIVE: usize = 0;
-const COL_IN_MOTES: usize = 1;
-const COL_OUT_MOTES: usize = 2;
-const COL_FEE_MOTES: usize = 3;
-const COL_POOL_BEFORE: usize = 4;
-const COL_POOL_AFTER: usize = 5;
-const COL_BURNED_BEFORE: usize = 6;
-const COL_BURNED_AFTER: usize = 7;
-const COL_NULLIFIER_TAG: usize = 8;
-const COL_OUTPUT_TAG: usize = 9;
-const COL_DIGEST_BEFORE_0: usize = 10; // 10..14
-const COL_DIGEST_AFTER_0: usize = 14; // 14..18
-const COL_COUNT_BEFORE: usize = 18;
-const COL_COUNT_AFTER: usize = 19;
-const COL_OUT_BITS_START: usize = 20;
+const COL_IS_PHASE_B: usize = 1;
+const COL_IN_MOTES: usize = 2;
+const COL_OUT_MOTES: usize = 3;
+const COL_FEE_MOTES: usize = 4;
+const COL_POOL_BEFORE: usize = 5;
+const COL_POOL_AFTER: usize = 6;
+const COL_BURNED_BEFORE: usize = 7;
+const COL_BURNED_AFTER: usize = 8;
+const COL_LIMB_0: usize = 9; // 9..13 (4 canonical Goldilocks limbs = 256 bits)
+const COL_DIGEST_BEFORE_0: usize = 13; // 13..17
+const COL_DIGEST_AFTER_0: usize = 17; // 17..21
+const COL_COUNT_BEFORE: usize = 21;
+const COL_COUNT_AFTER: usize = 22;
+const COL_OUT_BITS_START: usize = 23;
 const COL_FEE_BITS_START: usize = COL_OUT_BITS_START + OUT_VALUE_BITS;
 const COL_PIN_0: usize = COL_FEE_BITS_START + FEE_VALUE_BITS;
 const NUM_COLS: usize = COL_PIN_0 + POSEIDON_TOTAL_COLS;
@@ -254,10 +258,15 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
         let pose_out = eval_poseidon2_in_circuit(builder, local, COL_PIN_0);
 
         let is_active: AB::Expr = local[COL_IS_ACTIVE].into();
+        let is_phase_b: AB::Expr = local[COL_IS_PHASE_B].into();
         let inactive: AB::Expr = AB::Expr::ONE - is_active.clone();
 
-        // is_active must be boolean (0 or 1).
+        // Phase selectors must be boolean and `is_phase_b == 1` requires `is_active == 1`.
         builder.assert_bool(local[COL_IS_ACTIVE]);
+        builder.assert_bool(local[COL_IS_PHASE_B]);
+        builder.assert_zero(is_phase_b.clone() * inactive.clone());
+        let is_phase_a: AB::Expr = is_active.clone() - is_phase_b.clone();
+        let not_phase_a: AB::Expr = AB::Expr::ONE - is_phase_a.clone();
 
         // Value bit-decompositions: out_bits[0..59] and fee_bits[0..40].
         let mut out_reconstructed = AB::Expr::ZERO;
@@ -280,12 +289,13 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
         }
         builder.assert_eq(local[COL_FEE_MOTES], fee_reconstructed);
 
-        // Padding rows (`is_active == 0`) must carry zero amounts, fees, and transaction tags.
-        builder.assert_zero(inactive.clone() * local[COL_IN_MOTES].into());
-        builder.assert_zero(inactive.clone() * local[COL_OUT_MOTES].into());
-        builder.assert_zero(inactive.clone() * local[COL_FEE_MOTES].into());
-        builder.assert_zero(inactive.clone() * local[COL_NULLIFIER_TAG].into());
-        builder.assert_zero(inactive.clone() * local[COL_OUTPUT_TAG].into());
+        // Non-Phase-A rows (Phase B and padding) carry zero amounts and fees; padding carries zero limbs.
+        builder.assert_zero(not_phase_a.clone() * local[COL_IN_MOTES].into());
+        builder.assert_zero(not_phase_a.clone() * local[COL_OUT_MOTES].into());
+        builder.assert_zero(not_phase_a * local[COL_FEE_MOTES].into());
+        for i in 0..4 {
+            builder.assert_zero(inactive.clone() * local[COL_LIMB_0 + i].into());
+        }
 
         // Exact value conservation on every row (integers cannot wrap mod p).
         builder.assert_eq(
@@ -293,7 +303,7 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
             local[COL_OUT_MOTES].into() + local[COL_FEE_MOTES].into(),
         );
 
-        // Shielded pool & burned-fee updates on every row.
+        // Shielded pool, burned-fee, and tx-count updates (tx count increments once per Phase A).
         builder.assert_eq(
             local[COL_POOL_BEFORE],
             local[COL_POOL_AFTER].into() + local[COL_FEE_MOTES].into(),
@@ -304,38 +314,29 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
         );
         builder.assert_eq(
             local[COL_COUNT_AFTER],
-            local[COL_COUNT_BEFORE].into() + is_active.clone(),
+            local[COL_COUNT_BEFORE].into() + is_phase_a.clone(),
         );
 
-        // Bind Poseidon2-12 sponge inputs to (digest_before[0..4], nf_tag, cm_tag, out_motes, fee_motes, DOMAIN_BATCH_SPONGE).
+        // Bind Poseidon2-12 sponge inputs:
+        // Phase A: (digest_before[0..4], nf[0..4], out_motes, fee_motes, DOMAIN_BATCH_SPONGE_A, 0)
+        // Phase B: (digest_before[0..4], cm[0..4], 0, 0, DOMAIN_BATCH_SPONGE_B, 0)
         for i in 0..4 {
             builder.assert_eq(
                 local[COL_PIN_0 + i],
                 is_active.clone() * local[COL_DIGEST_BEFORE_0 + i].into(),
             );
+            builder.assert_eq(
+                local[COL_PIN_0 + 4 + i],
+                is_active.clone() * local[COL_LIMB_0 + i].into(),
+            );
         }
+        builder.assert_eq(local[COL_PIN_0 + 8], local[COL_OUT_MOTES]);
+        builder.assert_eq(local[COL_PIN_0 + 9], local[COL_FEE_MOTES]);
         builder.assert_eq(
-            local[COL_PIN_0 + 4],
-            is_active.clone() * local[COL_NULLIFIER_TAG].into(),
+            local[COL_PIN_0 + 10],
+            is_phase_a.clone() * AB::Expr::from_u64(DOMAIN_BATCH_SPONGE_A)
+                + is_phase_b.clone() * AB::Expr::from_u64(DOMAIN_BATCH_SPONGE_B),
         );
-        builder.assert_eq(
-            local[COL_PIN_0 + 5],
-            is_active.clone() * local[COL_OUTPUT_TAG].into(),
-        );
-        builder.assert_eq(
-            local[COL_PIN_0 + 6],
-            is_active.clone() * local[COL_OUT_MOTES].into(),
-        );
-        builder.assert_eq(
-            local[COL_PIN_0 + 7],
-            is_active.clone() * local[COL_FEE_MOTES].into(),
-        );
-        builder.assert_eq(
-            local[COL_PIN_0 + 8],
-            is_active.clone() * AB::Expr::from_u64(DOMAIN_BATCH_SPONGE),
-        );
-        builder.assert_zero(local[COL_PIN_0 + 9].into());
-        builder.assert_zero(local[COL_PIN_0 + 10].into());
         builder.assert_zero(local[COL_PIN_0 + 11].into());
 
         // Cryptographic Poseidon2-12 digest update on active rows; pass-through on padding.
@@ -346,7 +347,7 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
             builder.assert_zero(is_active.clone() * active_err + inactive.clone() * idle_err);
         }
 
-        // Inter-row continuity + monotonically non-increasing `is_active`.
+        // Inter-row continuity and strict alternating Phase A -> Phase B -> (Phase A | Pad) FSM.
         let mut when_transition = builder.when_transition();
         when_transition.assert_eq(next[COL_POOL_BEFORE], local[COL_POOL_AFTER]);
         when_transition.assert_eq(next[COL_BURNED_BEFORE], local[COL_BURNED_AFTER]);
@@ -354,13 +355,17 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
             when_transition.assert_eq(next[COL_DIGEST_BEFORE_0 + i], local[COL_DIGEST_AFTER_0 + i]);
         }
         when_transition.assert_eq(next[COL_COUNT_BEFORE], local[COL_COUNT_AFTER]);
-        when_transition.assert_zero(
-            next[COL_IS_ACTIVE].into() * (AB::Expr::ONE - local[COL_IS_ACTIVE].into()),
-        );
+        when_transition
+            .assert_zero(is_phase_a.clone() * (next[COL_IS_ACTIVE].into() - AB::Expr::ONE));
+        when_transition
+            .assert_zero(is_phase_a.clone() * (next[COL_IS_PHASE_B].into() - AB::Expr::ONE));
+        when_transition.assert_zero(is_phase_b * next[COL_IS_PHASE_B].into());
+        when_transition.assert_zero(inactive * next[COL_IS_ACTIVE].into());
 
         // First-row boundary constraints.
         let mut when_first = builder.when_first_row();
         when_first.assert_eq(local[COL_IS_ACTIVE], AB::Expr::ONE);
+        when_first.assert_zero(local[COL_IS_PHASE_B].into());
         when_first.assert_eq(local[COL_POOL_BEFORE], pi_init_pool);
         when_first.assert_eq(local[COL_BURNED_BEFORE], pi_init_burned);
         for (i, d_i) in pi_init_digest.into_iter().enumerate() {
@@ -368,8 +373,9 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
         }
         when_first.assert_eq(local[COL_COUNT_BEFORE], pi_zero_check);
 
-        // Last-row boundary constraints.
+        // Last-row boundary constraints (forbids ending mid-transaction on Phase A).
         let mut when_last = builder.when_last_row();
+        when_last.assert_zero(is_phase_a);
         when_last.assert_eq(local[COL_POOL_AFTER], pi_final_pool);
         when_last.assert_eq(local[COL_BURNED_AFTER], pi_final_burned);
         for (i, d_i) in pi_final_digest.into_iter().enumerate() {
@@ -379,21 +385,26 @@ impl<AB: AirBuilder> Air<AB> for VeyBatchAir {
     }
 }
 
-/// Reduce 32 bytes canonically into a Goldilocks element in `[0, p)`.
+/// Deterministically maps 32 bytes to 4 canonical Goldilocks limbs (~256 bits, 128-bit collision resistance).
 #[must_use]
-pub fn digest32_to_goldilocks_u64(domain: &[u8], bytes: &[u8; 32]) -> u64 {
+pub fn digest32_to_batch_limbs(domain: &[u8], bytes: &[u8; 32]) -> BatchDigest {
     let mut h = blake3::Hasher::new();
     h.update(domain);
     h.update(bytes);
     let mut xof = h.finalize_xof();
+    let mut out = [0u64; 4];
     let mut buf = [0u8; 8];
-    loop {
-        xof.fill(&mut buf);
-        let candidate = u64::from_le_bytes(buf);
-        if candidate < GOLDILOCKS_MODULUS {
-            return candidate;
+    for limb in &mut out {
+        loop {
+            xof.fill(&mut buf);
+            let candidate = u64::from_le_bytes(buf);
+            if candidate < GOLDILOCKS_MODULUS {
+                *limb = candidate;
+                break;
+            }
         }
     }
+    out
 }
 
 fn validate_batch_digest(label: &str, d: &BatchDigest) -> Result<(), ProverError> {
@@ -407,33 +418,68 @@ fn validate_batch_digest(label: &str, d: &BatchDigest) -> Result<(), ProverError
     Ok(())
 }
 
-/// Independently compute the Poseidon2-12 rolling `BatchDigest` over `rows` starting from `init_digest`.
-#[must_use]
+/// Independently compute the validated 256-bit Poseidon2-12 rolling `BatchDigest` over `rows`
+/// starting from canonical `init_digest`, enforcing circuit amount bounds and value conservation.
 pub fn compute_batch_final_digest(
     init_digest: BatchDigest,
     rows: &[BatchTransitionRow],
-) -> BatchDigest {
+) -> Result<BatchDigest, ProverError> {
+    validate_batch_digest("init_digest", &init_digest)?;
     let mut cur: [Goldilocks; 4] = core::array::from_fn(|i| Goldilocks::new(init_digest[i]));
-    for tx in rows {
-        let nf_tag = Goldilocks::new(digest32_to_goldilocks_u64(
-            b"veylith-stark-nf-tag-v1",
-            &tx.nullifier_hash,
-        ));
-        let cm_tag = Goldilocks::new(digest32_to_goldilocks_u64(
-            b"veylith-stark-cm-tag-v1",
-            &tx.output_commitment,
-        ));
-        let mut pin = [Goldilocks::ZERO; POSEIDON_WIDTH];
-        pin[0..4].copy_from_slice(&cur);
-        pin[4] = nf_tag;
-        pin[5] = cm_tag;
-        pin[6] = Goldilocks::new(tx.out_motes);
-        pin[7] = Goldilocks::new(tx.fee_motes);
-        pin[8] = Goldilocks::new(DOMAIN_BATCH_SPONGE);
-        let out = poseidon2_12_block(pin);
-        cur = [out[0], out[1], out[2], out[3]];
+    for (idx, tx) in rows.iter().enumerate() {
+        if tx.out_motes >= MAX_OUT_MOTES {
+            return Err(ProverError::AmountOutOfRange {
+                row: idx,
+                field: "out_motes",
+                value: tx.out_motes,
+            });
+        }
+        if tx.fee_motes >= MAX_FEE_MOTES {
+            return Err(ProverError::AmountOutOfRange {
+                row: idx,
+                field: "fee_motes",
+                value: tx.fee_motes,
+            });
+        }
+        let expected_in =
+            tx.out_motes
+                .checked_add(tx.fee_motes)
+                .ok_or(ProverError::AmountOutOfRange {
+                    row: idx,
+                    field: "in_motes",
+                    value: tx.in_motes,
+                })?;
+        if tx.in_motes != expected_in {
+            return Err(ProverError::ConservationViolation {
+                row: idx,
+                in_motes: tx.in_motes,
+                expected: expected_in,
+            });
+        }
+        let nf_limbs = digest32_to_batch_limbs(b"veylith-stark-nf-limbs-v2", &tx.nullifier_hash);
+        let cm_limbs = digest32_to_batch_limbs(b"veylith-stark-cm-limbs-v2", &tx.output_commitment);
+
+        let mut pin_a = [Goldilocks::ZERO; POSEIDON_WIDTH];
+        pin_a[0..4].copy_from_slice(&cur);
+        for i in 0..4 {
+            pin_a[4 + i] = Goldilocks::new(nf_limbs[i]);
+        }
+        pin_a[8] = Goldilocks::new(tx.out_motes);
+        pin_a[9] = Goldilocks::new(tx.fee_motes);
+        pin_a[10] = Goldilocks::new(DOMAIN_BATCH_SPONGE_A);
+        let out_a = poseidon2_12_block(pin_a);
+        cur = [out_a[0], out_a[1], out_a[2], out_a[3]];
+
+        let mut pin_b = [Goldilocks::ZERO; POSEIDON_WIDTH];
+        pin_b[0..4].copy_from_slice(&cur);
+        for i in 0..4 {
+            pin_b[4 + i] = Goldilocks::new(cm_limbs[i]);
+        }
+        pin_b[10] = Goldilocks::new(DOMAIN_BATCH_SPONGE_B);
+        let out_b = poseidon2_12_block(pin_b);
+        cur = [out_b[0], out_b[1], out_b[2], out_b[3]];
     }
-    core::array::from_fn(|i| cur[i].as_canonical_u64())
+    Ok(core::array::from_fn(|i| cur[i].as_canonical_u64()))
 }
 
 /// Construct the canonical `Plonky3` `0.9.0-rc.2` Goldilocks + Poseidon2-12 FRI configuration.
@@ -470,9 +516,9 @@ pub fn public_inputs_to_field_vec(pis: &BatchPublicInputs) -> Result<Vec<Goldilo
             pis.trace_rows
         )));
     }
-    if pis.active_tx_count == 0 || pis.active_tx_count > pis.trace_rows as u64 {
+    if pis.active_tx_count == 0 || pis.active_tx_count > (pis.trace_rows / 2) as u64 {
         return Err(ProverError::InvalidPublicInputs(format!(
-            "active_tx_count ({}) out of bounds for {} trace rows",
+            "active_tx_count ({}) out of bounds for {} trace rows (2 rows/tx)",
             pis.active_tx_count, pis.trace_rows
         )));
     }
@@ -540,10 +586,10 @@ fn build_trace_and_public_inputs(
     if rows.is_empty() {
         return Err(ProverError::EmptyBatch);
     }
-    if rows.len() > MAX_BATCH_ROWS {
+    if rows.len() > MAX_BATCH_TRANSITIONS {
         return Err(ProverError::BatchTooLarge {
             count: rows.len(),
-            max: MAX_BATCH_ROWS,
+            max: MAX_BATCH_TRANSITIONS,
         });
     }
     if init_shielded_pool >= MAX_OUT_MOTES {
@@ -562,7 +608,9 @@ fn build_trace_and_public_inputs(
     }
     validate_batch_digest("init_digest", &init_digest)?;
 
-    let trace_rows = rows.len().next_power_of_two().max(MIN_BATCH_TRACE_ROWS);
+    let trace_rows = (rows.len() * 2)
+        .next_power_of_two()
+        .max(MIN_BATCH_TRACE_ROWS);
     let active_tx_count = rows.len() as u64;
 
     let mut values = Goldilocks::zero_vec(trace_rows * NUM_COLS);
@@ -571,71 +619,71 @@ fn build_trace_and_public_inputs(
     let mut cur_digest: [Goldilocks; 4] = core::array::from_fn(|i| Goldilocks::new(init_digest[i]));
     let mut cur_count = 0u64;
     let zero_pin = [Goldilocks::ZERO; POSEIDON_WIDTH];
+    let mut row_cursor = 0usize;
 
-    for idx in 0..trace_rows {
-        let row_slice = &mut values[idx * NUM_COLS..(idx + 1) * NUM_COLS];
-        if let Some(tx) = rows.get(idx) {
-            if tx.out_motes >= MAX_OUT_MOTES {
-                return Err(ProverError::AmountOutOfRange {
+    for (idx, tx) in rows.iter().enumerate() {
+        if tx.out_motes >= MAX_OUT_MOTES {
+            return Err(ProverError::AmountOutOfRange {
+                row: idx,
+                field: "out_motes",
+                value: tx.out_motes,
+            });
+        }
+        if tx.fee_motes >= MAX_FEE_MOTES {
+            return Err(ProverError::AmountOutOfRange {
+                row: idx,
+                field: "fee_motes",
+                value: tx.fee_motes,
+            });
+        }
+        let expected_in =
+            tx.out_motes
+                .checked_add(tx.fee_motes)
+                .ok_or(ProverError::AmountOutOfRange {
                     row: idx,
-                    field: "out_motes",
-                    value: tx.out_motes,
-                });
-            }
-            if tx.fee_motes >= MAX_FEE_MOTES {
-                return Err(ProverError::AmountOutOfRange {
-                    row: idx,
-                    field: "fee_motes",
-                    value: tx.fee_motes,
-                });
-            }
-            let expected_in =
-                tx.out_motes
-                    .checked_add(tx.fee_motes)
-                    .ok_or(ProverError::AmountOutOfRange {
-                        row: idx,
-                        field: "in_motes",
-                        value: tx.in_motes,
-                    })?;
-            if tx.in_motes != expected_in {
-                return Err(ProverError::ConservationViolation {
-                    row: idx,
-                    in_motes: tx.in_motes,
-                    expected: expected_in,
-                });
-            }
-            if cur_pool < tx.fee_motes {
-                return Err(ProverError::PoolUnderflow {
-                    row: idx,
-                    pool: cur_pool,
-                    fee: tx.fee_motes,
-                });
-            }
+                    field: "in_motes",
+                    value: tx.in_motes,
+                })?;
+        if tx.in_motes != expected_in {
+            return Err(ProverError::ConservationViolation {
+                row: idx,
+                in_motes: tx.in_motes,
+                expected: expected_in,
+            });
+        }
+        if cur_pool < tx.fee_motes {
+            return Err(ProverError::PoolUnderflow {
+                row: idx,
+                pool: cur_pool,
+                fee: tx.fee_motes,
+            });
+        }
 
-            let next_pool = cur_pool - tx.fee_motes;
-            let next_burned = cur_burned + tx.fee_motes;
-            let next_count = cur_count + 1;
-            let nf_tag = Goldilocks::new(digest32_to_goldilocks_u64(
-                b"veylith-stark-nf-tag-v1",
-                &tx.nullifier_hash,
-            ));
-            let cm_tag = Goldilocks::new(digest32_to_goldilocks_u64(
-                b"veylith-stark-cm-tag-v1",
-                &tx.output_commitment,
-            ));
-            let out_f = Goldilocks::new(tx.out_motes);
-            let fee_f = Goldilocks::new(tx.fee_motes);
+        let next_pool = cur_pool - tx.fee_motes;
+        let next_burned = cur_burned + tx.fee_motes;
+        let next_count = cur_count + 1;
+        let nf_limbs = digest32_to_batch_limbs(b"veylith-stark-nf-limbs-v2", &tx.nullifier_hash);
+        let cm_limbs = digest32_to_batch_limbs(b"veylith-stark-cm-limbs-v2", &tx.output_commitment);
+        let out_f = Goldilocks::new(tx.out_motes);
+        let fee_f = Goldilocks::new(tx.fee_motes);
 
-            let mut pin = [Goldilocks::ZERO; POSEIDON_WIDTH];
-            pin[0..4].copy_from_slice(&cur_digest);
-            pin[4] = nf_tag;
-            pin[5] = cm_tag;
-            pin[6] = out_f;
-            pin[7] = fee_f;
-            pin[8] = Goldilocks::new(DOMAIN_BATCH_SPONGE);
-            let next_digest = fill_poseidon2_witness_row(row_slice, COL_PIN_0, pin);
+        // Phase A row: absorb full 256-bit nullifier + amounts, update pool/burned/count.
+        {
+            let row_slice = &mut values[row_cursor * NUM_COLS..(row_cursor + 1) * NUM_COLS];
+            let mut pin_a = [Goldilocks::ZERO; POSEIDON_WIDTH];
+            pin_a[0..4].copy_from_slice(&cur_digest);
+            for i in 0..4 {
+                let limb = Goldilocks::new(nf_limbs[i]);
+                row_slice[COL_LIMB_0 + i] = limb;
+                pin_a[4 + i] = limb;
+            }
+            pin_a[8] = out_f;
+            pin_a[9] = fee_f;
+            pin_a[10] = Goldilocks::new(DOMAIN_BATCH_SPONGE_A);
+            let mid_digest = fill_poseidon2_witness_row(row_slice, COL_PIN_0, pin_a);
 
             row_slice[COL_IS_ACTIVE] = Goldilocks::ONE;
+            row_slice[COL_IS_PHASE_B] = Goldilocks::ZERO;
             row_slice[COL_IN_MOTES] = Goldilocks::new(tx.in_motes);
             row_slice[COL_OUT_MOTES] = out_f;
             row_slice[COL_FEE_MOTES] = fee_f;
@@ -643,13 +691,10 @@ fn build_trace_and_public_inputs(
             row_slice[COL_POOL_AFTER] = Goldilocks::new(next_pool);
             row_slice[COL_BURNED_BEFORE] = Goldilocks::new(cur_burned);
             row_slice[COL_BURNED_AFTER] = Goldilocks::new(next_burned);
-            row_slice[COL_NULLIFIER_TAG] = nf_tag;
-            row_slice[COL_OUTPUT_TAG] = cm_tag;
             row_slice[COL_DIGEST_BEFORE_0..COL_DIGEST_BEFORE_0 + 4].copy_from_slice(&cur_digest);
-            row_slice[COL_DIGEST_AFTER_0..COL_DIGEST_AFTER_0 + 4].copy_from_slice(&next_digest);
+            row_slice[COL_DIGEST_AFTER_0..COL_DIGEST_AFTER_0 + 4].copy_from_slice(&mid_digest);
             row_slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
             row_slice[COL_COUNT_AFTER] = Goldilocks::new(next_count);
-
             for bit in 0..OUT_VALUE_BITS {
                 if ((tx.out_motes >> bit) & 1) == 1 {
                     row_slice[COL_OUT_BITS_START + bit] = Goldilocks::ONE;
@@ -660,24 +705,55 @@ fn build_trace_and_public_inputs(
                     row_slice[COL_FEE_BITS_START + bit] = Goldilocks::ONE;
                 }
             }
-
             cur_pool = next_pool;
             cur_burned = next_burned;
-            cur_digest = next_digest;
+            cur_digest = mid_digest;
             cur_count = next_count;
-        } else {
-            // Padding row: is_active = 0, zero amounts/bits/Poseidon inputs, unchanged pool/burned/digest/count.
-            row_slice[COL_IS_ACTIVE] = Goldilocks::ZERO;
+            row_cursor += 1;
+        }
+
+        // Phase B row: absorb full 256-bit output_commitment with zero amounts and unchanged pool/count.
+        {
+            let row_slice = &mut values[row_cursor * NUM_COLS..(row_cursor + 1) * NUM_COLS];
+            let mut pin_b = [Goldilocks::ZERO; POSEIDON_WIDTH];
+            pin_b[0..4].copy_from_slice(&cur_digest);
+            for i in 0..4 {
+                let limb = Goldilocks::new(cm_limbs[i]);
+                row_slice[COL_LIMB_0 + i] = limb;
+                pin_b[4 + i] = limb;
+            }
+            pin_b[10] = Goldilocks::new(DOMAIN_BATCH_SPONGE_B);
+            let next_digest = fill_poseidon2_witness_row(row_slice, COL_PIN_0, pin_b);
+
+            row_slice[COL_IS_ACTIVE] = Goldilocks::ONE;
+            row_slice[COL_IS_PHASE_B] = Goldilocks::ONE;
             row_slice[COL_POOL_BEFORE] = Goldilocks::new(cur_pool);
             row_slice[COL_POOL_AFTER] = Goldilocks::new(cur_pool);
             row_slice[COL_BURNED_BEFORE] = Goldilocks::new(cur_burned);
             row_slice[COL_BURNED_AFTER] = Goldilocks::new(cur_burned);
             row_slice[COL_DIGEST_BEFORE_0..COL_DIGEST_BEFORE_0 + 4].copy_from_slice(&cur_digest);
-            row_slice[COL_DIGEST_AFTER_0..COL_DIGEST_AFTER_0 + 4].copy_from_slice(&cur_digest);
+            row_slice[COL_DIGEST_AFTER_0..COL_DIGEST_AFTER_0 + 4].copy_from_slice(&next_digest);
             row_slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
             row_slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
-            let _ = fill_poseidon2_witness_row(row_slice, COL_PIN_0, zero_pin);
+            cur_digest = next_digest;
+            row_cursor += 1;
         }
+    }
+
+    while row_cursor < trace_rows {
+        let row_slice = &mut values[row_cursor * NUM_COLS..(row_cursor + 1) * NUM_COLS];
+        row_slice[COL_IS_ACTIVE] = Goldilocks::ZERO;
+        row_slice[COL_IS_PHASE_B] = Goldilocks::ZERO;
+        row_slice[COL_POOL_BEFORE] = Goldilocks::new(cur_pool);
+        row_slice[COL_POOL_AFTER] = Goldilocks::new(cur_pool);
+        row_slice[COL_BURNED_BEFORE] = Goldilocks::new(cur_burned);
+        row_slice[COL_BURNED_AFTER] = Goldilocks::new(cur_burned);
+        row_slice[COL_DIGEST_BEFORE_0..COL_DIGEST_BEFORE_0 + 4].copy_from_slice(&cur_digest);
+        row_slice[COL_DIGEST_AFTER_0..COL_DIGEST_AFTER_0 + 4].copy_from_slice(&cur_digest);
+        row_slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
+        row_slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
+        let _ = fill_poseidon2_witness_row(row_slice, COL_PIN_0, zero_pin);
+        row_cursor += 1;
     }
 
     let public_inputs = BatchPublicInputs {
@@ -753,6 +829,8 @@ pub fn verify_batch(batch_proof: &VeyBatchProof) -> Result<(), ProverError> {
             batch_proof.proof_json.len()
         )));
     }
+    // Validate public inputs BEFORE heap-allocating up to 4 MiB of untrusted JSON.
+    let _ = public_inputs_to_field_vec(&batch_proof.public_inputs)?;
     let raw_proof: RawStarkProof = serde_json::from_slice(&batch_proof.proof_json)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
     verify_batch_raw(&raw_proof, &batch_proof.public_inputs)
@@ -789,8 +867,8 @@ mod tests {
         let init_burned = 42_000_000u64;
         let init_digest = [11, 29, 0, 0];
         let proof =
-            prove_batch(&rows, init_pool, init_burned, init_digest).expect("prove 11->16 batch");
-        assert_eq!(proof.public_inputs.trace_rows, 16);
+            prove_batch(&rows, init_pool, init_burned, init_digest).expect("prove 11->32 batch");
+        assert_eq!(proof.public_inputs.trace_rows, 32);
         assert_eq!(proof.public_inputs.active_tx_count, 11);
         let total_fees: u64 = rows.iter().map(|r| r.fee_motes).sum();
         assert_eq!(
@@ -803,9 +881,18 @@ mod tests {
         );
         assert_eq!(
             proof.public_inputs.final_digest,
-            compute_batch_final_digest(init_digest, &rows)
+            compute_batch_final_digest(init_digest, &rows).expect("valid batch digest")
         );
-        verify_batch(&proof).expect("verify 11->16 batch");
+        verify_batch(&proof).expect("verify 11->32 batch");
+
+        // compute_batch_final_digest must reject non-canonical init_digest, out-of-range amounts, and conservation violations.
+        assert!(compute_batch_final_digest([GOLDILOCKS_MODULUS, 0, 0, 0], &rows).is_err());
+        let mut bad_row = rows.clone();
+        bad_row[0].in_motes = 0;
+        assert!(compute_batch_final_digest(init_digest, &bad_row).is_err());
+        bad_row[0].out_motes = MAX_OUT_MOTES;
+        bad_row[0].in_motes = MAX_OUT_MOTES + bad_row[0].fee_motes;
+        assert!(compute_batch_final_digest(init_digest, &bad_row).is_err());
     }
 
     #[test]
@@ -814,11 +901,11 @@ mod tests {
         let init_pool = 80_000_000 * 1_000_000_000u64;
         let init_digest = [7, 13, 19, 23];
         let proof = prove_batch(&rows, init_pool, 0, init_digest).expect("prove 256 batch");
-        assert_eq!(proof.public_inputs.trace_rows, 256);
+        assert_eq!(proof.public_inputs.trace_rows, 512);
         assert!(!proof.proof_json.is_empty());
         assert_eq!(
             proof.public_inputs.final_digest,
-            compute_batch_final_digest(init_digest, &rows)
+            compute_batch_final_digest(init_digest, &rows).expect("valid 256 digest")
         );
 
         let wire = serde_json::to_vec(&proof).expect("encode batch proof");
@@ -848,7 +935,7 @@ mod tests {
         alt_rows[0].out_motes += 1;
         alt_rows[0].in_motes += 1;
         assert_ne!(
-            compute_batch_final_digest(init_digest, &alt_rows),
+            compute_batch_final_digest(init_digest, &alt_rows).expect("valid alt digest"),
             proof.public_inputs.final_digest
         );
 

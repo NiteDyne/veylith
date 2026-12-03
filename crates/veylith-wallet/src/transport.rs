@@ -262,6 +262,12 @@ impl Read for ClientStream {
     }
 }
 
+impl ws::DeadlineRead for ClientStream {
+    fn clamp_read_timeout(&mut self, remaining: Duration) {
+        self.set_timeouts(remaining.max(Duration::from_millis(1)));
+    }
+}
+
 impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
@@ -716,9 +722,16 @@ impl RpcClient {
             .unwrap_or(false)
     }
 
-    /// Returns true when RPC traffic is encrypted in transit (`https://`, `wss://`, or routed via SOCKS5/Tor).
+    /// Returns true when RPC traffic is encrypted end-to-end (`https://`, `wss://`, or `.onion` over Tor SOCKS5).
     pub fn is_transport_encrypted(&self) -> bool {
-        self.is_tls() || self.socks5_proxy.is_some()
+        if self.is_tls() {
+            return true;
+        }
+        self.socks5_proxy.is_some()
+            && self.front_domain.is_none()
+            && parse_rpc_endpoint(&self.addr)
+                .map(|ep| ep.host.to_ascii_lowercase().ends_with(".onion"))
+                .unwrap_or(false)
     }
 
     /// Returns true if the dialed host is on local loopback (`127.0.0.1`, `::1`, `localhost`).
@@ -1001,7 +1014,12 @@ impl RpcClient {
                     .get_mut()
                     .1
                     .set_timeouts(deadline.saturating_duration_since(now));
-                let frame = ws::read_ws_frame(&mut reader, MAX_HTTP_RESPONSE_BYTES, false)?;
+                let frame = ws::read_ws_frame_with_deadline(
+                    &mut reader,
+                    MAX_HTTP_RESPONSE_BYTES,
+                    false,
+                    deadline,
+                )?;
                 match frame.opcode {
                     ws::OP_BINARY => {
                         break ws::decode_rpc_ws_response(&frame.payload, MAX_HTTP_RESPONSE_BYTES)?;

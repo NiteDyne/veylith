@@ -47,10 +47,81 @@ pub fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_disallowed_bridge_ip(ip: std::net::IpAddr) -> bool {
+    let norm = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match norm {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
 fn is_valid_bridge_endpoint(endpoint: &str) -> bool {
-    !endpoint.is_empty()
-        && endpoint.len() <= MAX_BRIDGE_ENDPOINT_LEN
-        && !endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    if endpoint.is_empty()
+        || endpoint.len() > MAX_BRIDGE_ENDPOINT_LEN
+        || endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if let Ok(sa) = endpoint.parse::<std::net::SocketAddr>() {
+        return sa.port() != 0 && !is_disallowed_bridge_ip(sa.ip());
+    }
+    let without_scheme = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("wss://"))
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .or_else(|| endpoint.strip_prefix("ws://"))
+        .unwrap_or(endpoint);
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next_back()
+        .unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.parse::<u16>().ok().is_some_and(|port| port == 0) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !is_disallowed_bridge_ip(ip);
+    }
+    true
 }
 
 fn is_valid_bridge_transport(transport: &str) -> bool {
@@ -213,15 +284,10 @@ impl BridgeDirectory {
                 )));
             }
         } else if self.entries.len() >= MAX_BRIDGE_TICKETS {
-            // Evict soonest-expiring entry only if capacity is saturated to guarantee bounded memory.
-            if let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, t)| (t.expires_at_unix, t.issued_at_unix))
-                .map(|(k, _)| *k)
-            {
-                self.entries.remove(&oldest_key);
-            }
+            // Reject new bridge keys when saturated rather than evicting unexpired honest bridges.
+            return Err(NetError::InvalidTransaction(String::from(
+                "bridge directory is at maximum active capacity",
+            )));
         }
         self.entries.insert(ticket.bridge_pubkey, ticket);
         Ok(self.entries.len())
@@ -341,8 +407,40 @@ mod tests {
         .unwrap();
         assert!(dir.announce(hijack, now).is_err());
 
-        // Fill beyond MAX_BRIDGE_TICKETS and ensure directory never grows unbounded.
-        for i in 0..(MAX_BRIDGE_TICKETS + 20) {
+        // Internal/loopback endpoints must be rejected.
+        assert!(BridgeTicket::sign(
+            &mut rng,
+            &rogue_kp,
+            onion_kp.public(),
+            String::from("127.0.0.1:9443"),
+            String::from("obfs-bridge"),
+            now,
+            600,
+        )
+        .is_err());
+        assert!(BridgeTicket::sign(
+            &mut rng,
+            &rogue_kp,
+            onion_kp.public(),
+            String::from("10.0.0.5:443"),
+            String::from("wss"),
+            now,
+            600,
+        )
+        .is_err());
+        assert!(BridgeTicket::sign(
+            &mut rng,
+            &rogue_kp,
+            onion_kp.public(),
+            String::from("https://localhost:443/bridge"),
+            String::from("https"),
+            now,
+            600,
+        )
+        .is_err());
+
+        // Fill up to MAX_BRIDGE_TICKETS; subsequent new keys must be rejected without evicting honest entries.
+        for i in 1..MAX_BRIDGE_TICKETS {
             let k = BridgeKeypair::generate(&mut rng);
             let o = OnionKeypair::generate(&mut rng);
             let t = BridgeTicket::sign(
@@ -359,5 +457,26 @@ mod tests {
             assert!(count <= MAX_BRIDGE_TICKETS);
         }
         assert_eq!(dir.active_tickets(now).len(), MAX_BRIDGE_TICKETS);
+
+        let sybil_k = BridgeKeypair::generate(&mut rng);
+        let sybil_o = OnionKeypair::generate(&mut rng);
+        let sybil_t = BridgeTicket::sign(
+            &mut rng,
+            &sybil_k,
+            sybil_o.public(),
+            String::from("sybil-overflow.example:9001"),
+            String::from("obfs-bridge"),
+            now,
+            MAX_BRIDGE_TICKET_TTL_SECS,
+        )
+        .unwrap();
+        assert!(dir.announce(sybil_t.clone(), now).is_err());
+        assert!(dir
+            .active_tickets(now)
+            .iter()
+            .any(|t| t.bridge_pubkey == bridge_kp.public()));
+
+        // Once earlier entries expire, new registrations are accepted again.
+        assert!(dir.announce(sybil_t, now + 200).is_ok());
     }
 }

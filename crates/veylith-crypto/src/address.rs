@@ -74,7 +74,7 @@ pub struct PaymentUri {
 
 /// Encodes `bytes` into uppercase Crockford Base32 without hyphens.
 pub fn encode_crockford_base32(bytes: &[u8]) -> String {
-    let out_len = (bytes.len() * 8).div_ceil(5);
+    let out_len = bytes.len().saturating_mul(8).div_ceil(5);
     let mut out = String::with_capacity(out_len);
     let mut acc: u32 = 0;
     let mut bits: u8 = 0;
@@ -121,7 +121,10 @@ pub fn decode_crockford_base32(
     encoded: &str,
     expected_bytes: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    let expected_chars = (expected_bytes * 8).div_ceil(5);
+    let expected_chars = expected_bytes
+        .checked_mul(8)
+        .ok_or("expected byte length overflow")?
+        .div_ceil(5);
     if encoded.len() != expected_chars {
         return Err("invalid Crockford Base32 payload length");
     }

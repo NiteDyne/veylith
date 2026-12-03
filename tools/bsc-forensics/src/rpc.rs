@@ -82,7 +82,15 @@ fn parse_rpc_url(raw: &str) -> Result<ParsedUrl, String> {
         Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
         None => (rest, String::from("/")),
     };
-    if authority.is_empty() || authority.contains('@') || path_and_query.contains(['\r', '\n']) {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+        || path_and_query
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+    {
         return Err(String::from(
             "invalid authority or control character in RPC URL",
         ));
@@ -578,7 +586,12 @@ pub fn fetch_archive_dataset(
             } else if let (Some(ref pa), Some(ref expected_topic0)) =
                 (&presale_addr, &presale_topic0)
             {
-                if &log_addr == pa && &topic0 == expected_topic0 && log.topics.len() >= 2 {
+                if &log_addr == pa && &topic0 == expected_topic0 {
+                    if log.topics.len() < 2 {
+                        return Err(format!(
+                            "presale event log at block {block_number} missing buyer topic"
+                        ));
+                    }
                     let buyer = decode_topic_address(&log.topics[1])?;
                     let amount = decode_data_u128(&log.data)?;
                     events.push(ArchiveEvent::PresaleOwed {
@@ -804,5 +817,13 @@ mod tests {
         };
         let err = fetch_archive_dataset(&cfg, 1_000, Vec::new()).unwrap_err();
         assert!(err.contains("presale_topic0"));
+    }
+
+    #[test]
+    fn parse_rpc_url_rejects_ascii_whitespace_and_control_bytes() {
+        assert!(parse_rpc_url("http://127.0.0.1:8545/path with space").is_err());
+        assert!(parse_rpc_url("http://127.0.0.1:8545/ok\t/tab").is_err());
+        assert!(parse_rpc_url("http://127.0.0.1:8545/ok\x00null").is_err());
+        assert!(parse_rpc_url("http://127.0.0.1 8545/").is_err());
     }
 }

@@ -8,7 +8,7 @@ use bsc_forensics::rpc::{fetch_archive_dataset, RpcFetchConfig};
 use bsc_forensics::{
     render_csv, run_forensics, sample_archive_dataset, ArchiveDataset, ExcludedAddress,
 };
-use veylith_ledger::{LedgerState, MOTES_PER_VYLT};
+use veylith_ledger::MOTES_PER_VYLT;
 
 fn print_usage() {
     println!(
@@ -168,12 +168,11 @@ fn run_cli() -> Result<(), String> {
         ));
     }
 
-    // Verify all emitted Merkle proofs against RestitutionVault directly.
-    let mut ledger = LedgerState::bootstrap(100_000_000, result.merkle_root)
-        .map_err(|e| format!("failed booting ledger check: {e}"))?;
+    // Verify all emitted Merkle proofs against RestitutionVault sized to dataset.total_restitution_motes.
+    let mut vault =
+        veylith_ledger::RestitutionVault::new(result.merkle_root, dataset.total_restitution_motes);
     for claim in &result.claims {
-        ledger
-            .restitution
+        vault
             .record_claim(
                 1,
                 claim.bsc_address.as_bytes(),

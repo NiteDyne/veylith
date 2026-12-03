@@ -16,12 +16,23 @@ pub const MAX_MEMO_TEXT_LEN: usize = 64;
 pub const MEMO_PLAINTEXT_LEN: usize = 32 + 8 + 32 + 1 + MAX_MEMO_TEXT_LEN;
 
 /// DKSAP-v2 stealth private/public key material (zeroized on drop).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StealthKeypair {
     pub view_sk: Scalar,
     pub view_pk: RistrettoPoint,
     pub spend_sk: Scalar,
     pub spend_pk: RistrettoPoint,
+}
+
+impl std::fmt::Debug for StealthKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StealthKeypair")
+            .field("view_pk", &self.view_pk.compress().to_bytes())
+            .field("spend_pk", &self.spend_pk.compress().to_bytes())
+            .field("view_sk", &"<redacted>")
+            .field("spend_sk", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Drop for StealthKeypair {
@@ -79,22 +90,22 @@ impl StealthKeypair {
         }
         let r_pt = decompress_non_identity(&out.tx_pubkey)?;
         let _out_pt = decompress_non_identity(&out.output_pubkey)?;
-        let shared_pt = self.view_sk * r_pt;
+        let shared_bytes = Zeroizing::new((self.view_sk * r_pt).compress().to_bytes());
         let idx_bytes = out.output_index.to_le_bytes();
-        let c = hash_to_scalar(
+        let c = Zeroizing::new(hash_to_scalar(
             b"veylith.dksap.shared.v1",
-            &[shared_pt.compress().as_bytes(), &idx_bytes],
-        );
-        if c == Scalar::ZERO {
+            &[shared_bytes.as_slice(), &idx_bytes],
+        ));
+        if *c == Scalar::ZERO {
             return None;
         }
-        let t = c + self.spend_sk;
-        if t == Scalar::ZERO {
+        let t = Zeroizing::new(*c + self.spend_sk);
+        if *t == Scalar::ZERO {
             return None;
         }
         let expected_pk = RistrettoPoint::mul_base(&t).compress().to_bytes();
         if ct_eq_bytes(&expected_pk, &out.output_pubkey) {
-            Some((t, c))
+            Some((*t, *c))
         } else {
             None
         }
@@ -137,13 +148,31 @@ pub fn derive_stealth_output(
     ))
 }
 
-/// Decrypted note memo plaintext recovered by the recipient's view key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Decrypted note memo plaintext recovered by the recipient's view key (zeroized on drop).
+#[derive(Clone, PartialEq, Eq)]
 pub struct NoteMemoPlaintext {
     pub asset_id: AssetId,
     pub value_motes: u64,
     pub blinding: Scalar,
     pub note_text: String,
+}
+
+impl std::fmt::Debug for NoteMemoPlaintext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoteMemoPlaintext")
+            .field("asset_id", &self.asset_id)
+            .field("value_motes", &self.value_motes)
+            .field("blinding", &"<redacted>")
+            .field("note_text", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for NoteMemoPlaintext {
+    fn drop(&mut self) {
+        self.blinding.zeroize();
+        self.note_text.zeroize();
+    }
 }
 
 /// Fixed-length authenticated encrypted memo payload stored inside a `ShieldedOutput`.

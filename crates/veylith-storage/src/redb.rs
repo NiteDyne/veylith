@@ -19,7 +19,7 @@ pub(crate) const REDB_HEADER_KEY: &str = "header";
 pub(crate) const REDB_VALID_ROOTS_ORDER_KEY: &str = "valid_roots_order";
 const REDB_CONSENSUS_STATE_KEY: &str = "state";
 const REDB_CONSENSUS_MAC_KEY: &str = "state_mac";
-const REDB_ANTI_EQUIVOCATION_MAC_KEY: &str = "anti_equivocation_mac";
+pub(crate) const REDB_ANTI_EQUIVOCATION_MAC_KEY: &str = "anti_equivocation_mac";
 pub(crate) const MAX_CONSENSUS_STATE_BYTES: usize = 64 * 1024 * 1024;
 const REDB_HEADER_VERSION: u32 = 3;
 pub(crate) const REDB_HEADER_VERSION_V2: u32 = 2;
@@ -143,6 +143,8 @@ struct RedbHeaderBody {
     ecosystem_infra_vested_released_motes: u64,
     #[serde(default)]
     pool_freeze: PoolFreezeState,
+    #[serde(default)]
+    retired_burn_commitments: Vec<[u8; 32]>,
     accumulator_root: [u8; 32],
     poseidon2_root: [u8; 32],
     output_count: u64,
@@ -246,6 +248,7 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), 
         ecosystem_infra_remaining_motes: ledger.ecosystem_infra_remaining_motes,
         ecosystem_infra_vested_released_motes: ledger.ecosystem_infra_vested_released_motes,
         pool_freeze: ledger.pool_freeze.clone(),
+        retired_burn_commitments: ledger.retired_burn_commitments.iter().copied().collect(),
         accumulator_root: ledger.accumulator.root(),
         poseidon2_root: ledger.poseidon2_accumulator.root(),
         output_count: ledger.committed_outputs.len() as u64,
@@ -315,6 +318,7 @@ fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError>
             ecosystem_infra_remaining_motes: 0,
             ecosystem_infra_vested_released_motes: 0,
             pool_freeze: PoolFreezeState::default(),
+            retired_burn_commitments: Vec::new(),
             accumulator_root: v2.body.accumulator_root,
             poseidon2_root: v2.body.poseidon2_root,
             output_count: v2.body.output_count,
@@ -438,9 +442,6 @@ impl LedgerStore for RedbLedgerStore {
     }
 
     fn persist_batch(&self, ledger: &LedgerState, txs: &[VeyTx]) -> Result<(), StorageError> {
-        if txs.is_empty() {
-            return Ok(());
-        }
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         let prev_header_opt = {
             let meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
@@ -712,6 +713,7 @@ impl LedgerStore for RedbLedgerStore {
             ecosystem_infra_remaining_motes: header.ecosystem_infra_remaining_motes,
             ecosystem_infra_vested_released_motes: header.ecosystem_infra_vested_released_motes,
             pool_freeze: header.pool_freeze,
+            retired_burn_commitments: header.retired_burn_commitments.into_iter().collect(),
         };
         let ledger = LedgerState::from_snapshot(snap)
             .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
@@ -901,16 +903,17 @@ fn collect_and_verify_anti_equivocation(
         entries.push((key_arr, digest_arr));
     }
     entries.sort_by_key(|(a, _)| *a);
-    if let Some(mac_slice) = expected_mac_bytes {
-        if mac_slice.len() != 32 {
-            return Err(StorageError::ChecksumMismatch);
-        }
-        let mut mac = [0u8; 32];
-        mac.copy_from_slice(mac_slice);
-        let actual = compute_anti_equivocation_mac(&entries);
-        if !ct_eq_32(&actual, &mac) {
-            return Err(StorageError::ChecksumMismatch);
-        }
+    let Some(mac_slice) = expected_mac_bytes else {
+        return Err(StorageError::ChecksumMismatch);
+    };
+    if mac_slice.len() != 32 {
+        return Err(StorageError::ChecksumMismatch);
+    }
+    let mut mac = [0u8; 32];
+    mac.copy_from_slice(mac_slice);
+    let actual = compute_anti_equivocation_mac(&entries);
+    if !ct_eq_32(&actual, &mac) {
+        return Err(StorageError::ChecksumMismatch);
     }
     Ok(entries)
 }

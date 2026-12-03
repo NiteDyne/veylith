@@ -21,7 +21,7 @@ use veylith_net::{
 use veylith_node::http::{HttpServerOptions, TlsServerConfig};
 use veylith_node::{
     load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_validator_keys,
-    parse_faucet_secret_hex, random_os_seed, run_http_server_with_options, spawn_p2p_sync_loop,
+    parse_faucet_secret_hex, random_os_seed, run_http_server_with_options, try_spawn_p2p_sync_loop,
     NodeConfig, NodeEngine, NodeMode,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
@@ -40,6 +40,7 @@ struct NodeCliConfig {
     peers: Vec<SocketAddr>,
     dns_seeds: Vec<String>,
     bridge_peers: Vec<(SocketAddr, [u8; 32])>,
+    tcp_peers: Vec<(SocketAddr, [u8; 32])>,
     quic_peers: Vec<(SocketAddr, [u8; 32])>,
     seed: u64,
     explicit_seed: bool,
@@ -74,6 +75,7 @@ fn print_usage() {
          \t--peer <host:port>              Remote P2P peer address (repeatable)\n\
          \t--dns-seed <host:port>          DNS seed host:port to resolve into P2P peers (repeatable)\n\
          \t--bridge-peer <addr>:<hex_pk>   Authenticated ObfsBridge peer endpoint & static 32B hex pubkey (repeatable)\n\
+         \t--tcp-peer <addr>:<hex_pk>      Pinned TCP P2P peer endpoint & static 32B hex onion pubkey (repeatable)\n\
          \t--quic-peer <addr>:<hex_id>     Pinned QUIC peer address & 32B hex mTLS identity fingerprint (repeatable)\n\
          \t--validator-slot <index>        Committee validator index owned by this node (repeatable; multi-operator)\n\
          \t--epoch-rounds <u64>            Consensus rounds per epoch (default: 64 demo, 1024 testnet)\n\
@@ -134,6 +136,7 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         peers: Vec::new(),
         dns_seeds: Vec::new(),
         bridge_peers: Vec::new(),
+        tcp_peers: Vec::new(),
         quic_peers: Vec::new(),
         seed: 20261125,
         explicit_seed: false,
@@ -227,6 +230,28 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                     cfg.peers.push(addr);
                 }
                 cfg.bridge_peers.push((addr, pk));
+            }
+            "--tcp-peer" => {
+                let raw = args.next().ok_or_else(|| {
+                    String::from("--tcp-peer requires <host:port>:<64-hex-pubkey>")
+                })?;
+                let (addr_str, hex_pk) = raw.rsplit_once(':').ok_or_else(|| {
+                    format!("invalid --tcp-peer '{raw}': expected <host:port>:<64-hex-pubkey>")
+                })?;
+                let addr: SocketAddr = addr_str
+                    .parse()
+                    .map_err(|e| format!("invalid address in --tcp-peer '{raw}': {e}"))?;
+                let pk = decode_hex32(hex_pk)
+                    .ok_or_else(|| format!("invalid 32-byte hex pubkey in --tcp-peer '{raw}'"))?;
+                if !is_valid_non_identity_point(&pk) {
+                    return Err(format!(
+                        "invalid non-identity Ristretto255 pubkey in --tcp-peer '{raw}'"
+                    ));
+                }
+                if !cfg.peers.contains(&addr) {
+                    cfg.peers.push(addr);
+                }
+                cfg.tcp_peers.push((addr, pk));
             }
             "--quic-peer" => {
                 let raw = args.next().ok_or_else(|| {
@@ -362,6 +387,9 @@ fn parse_args() -> Result<NodeCliConfig, String> {
     }
     if !cfg.quic_peers.is_empty() && cfg.p2p_transport != P2pTransport::Quic {
         return Err(String::from("--quic-peer requires --p2p-transport quic"));
+    }
+    if !cfg.tcp_peers.is_empty() && cfg.p2p_transport != P2pTransport::Tcp {
+        return Err(String::from("--tcp-peer requires --p2p-transport tcp"));
     }
     if cfg.mode == NodeMode::Demo && (cfg.faucet_secret.is_some() || cfg.faucet_pubkey.is_some()) {
         return Err(String::from(
@@ -541,9 +569,10 @@ fn main() -> ExitCode {
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let mut _sync_handle = None;
+    let mut sync_handle = None;
     let peer_book_path = cfg.data_dir.as_ref().map(|d| d.join("peers.json"));
     if let Some(p2p_bind) = &cfg.p2p_bind {
+        let initial_epoch = engine.read().map(|g| g.epoch).unwrap_or(1);
         let mut configured_peers = Vec::with_capacity(cfg.peers.len());
         let mut seen_peers = HashSet::new();
         for addr in &cfg.peers {
@@ -579,7 +608,7 @@ fn main() -> ExitCode {
             p2p_bind,
             cfg.p2p_transport,
             p2p_seed,
-            1,
+            initial_epoch,
             DandelionConfig::default(),
             configured_peers,
             onion_key,
@@ -593,6 +622,12 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+                for (addr, pk) in &cfg.tcp_peers {
+                    if let Err(err) = p2p.pin_tcp_peer(*addr, *pk) {
+                        eprintln!("failed pinning TCP peer {addr}: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 for (addr, peer_id) in &cfg.quic_peers {
                     p2p.pin_quic_peer(*addr, *peer_id);
                 }
@@ -603,10 +638,13 @@ fn main() -> ExitCode {
                     guard.attach_p2p(Arc::new(p2p));
                     guard.set_peer_book_path(peer_book_path.clone());
                 }
-                _sync_handle = Some(spawn_p2p_sync_loop(
-                    Arc::clone(&engine),
-                    Arc::clone(&shutdown),
-                ));
+                match try_spawn_p2p_sync_loop(Arc::clone(&engine), Arc::clone(&shutdown)) {
+                    Ok(h) => sync_handle = Some(h),
+                    Err(err) => {
+                        eprintln!("failed spawning P2P sync thread: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 let t_label = match cfg.p2p_transport {
                     P2pTransport::Tcp => "tcp-ecdh",
                     P2pTransport::Quic => "quic-tls13",
@@ -670,6 +708,9 @@ fn main() -> ExitCode {
     };
     let res = run_http_server_with_options(&cfg.bind, options, engine);
     shutdown.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(handle) = sync_handle {
+        let _ = handle.join();
+    }
     if let Err(err) = res {
         eprintln!("node server error: {err}");
         return ExitCode::FAILURE;

@@ -28,7 +28,7 @@ pub fn epoch_slope_tree_depth(epoch_rounds: u64) -> Option<usize> {
         return None;
     }
     let count = usize::try_from(epoch_rounds).ok()?;
-    Some(count.next_power_of_two().trailing_zeros() as usize)
+    Some(count.checked_next_power_of_two()?.trailing_zeros() as usize)
 }
 
 /// Pre-committed per-epoch VeilStake round slope schedule.
@@ -44,11 +44,21 @@ pub struct EpochTrapdoorSchedule {
 }
 
 /// VeilStake 2-of-2 one-time equivocation trapdoor secret for confidential validator slashing (zeroized on drop).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TrapdoorValidatorKey {
     pub nf_burn_secret: Scalar,
     pub burn_commitment: [u8; 32],
     pub round_seed: [u8; 32],
+}
+
+impl std::fmt::Debug for TrapdoorValidatorKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrapdoorValidatorKey")
+            .field("burn_commitment", &self.burn_commitment)
+            .field("nf_burn_secret", &"<redacted>")
+            .field("round_seed", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Drop for TrapdoorValidatorKey {

@@ -96,6 +96,9 @@ pub struct ExplorerProxy {
     state_cache: Mutex<Option<(Instant, NodeStateResponse)>>,
     notes_cache: Mutex<Option<(Instant, NotesResponse)>>,
     health_cache: Mutex<Option<(Instant, HealthResponse)>>,
+    state_refresh_lock: Mutex<()>,
+    notes_refresh_lock: Mutex<()>,
+    health_refresh_lock: Mutex<()>,
     lookup_limiter: Mutex<ExplorerIpLimiter>,
     verify_limiter: Mutex<ExplorerIpLimiter>,
 }
@@ -114,6 +117,9 @@ impl ExplorerProxy {
             state_cache: Mutex::new(None),
             notes_cache: Mutex::new(None),
             health_cache: Mutex::new(None),
+            state_refresh_lock: Mutex::new(()),
+            notes_refresh_lock: Mutex::new(()),
+            health_refresh_lock: Mutex::new(()),
             lookup_limiter: Mutex::new(ExplorerIpLimiter::new(
                 EXPLORER_RATE_WINDOW,
                 EXPLORER_LOOKUP_MAX_REQS,
@@ -143,6 +149,7 @@ impl ExplorerProxy {
 
     fn cached_fetch<T: Clone>(
         cache: &Mutex<Option<(Instant, T)>>,
+        refresh_lock: &Mutex<()>,
         ttl: Duration,
         fetch: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
@@ -160,7 +167,22 @@ impl ExplorerProxy {
                 }
             }
         }
-        // Release cache lock before blocking upstream network I/O.
+        // Single-flight refresh lock prevents thundering-herd upstream stampedes on TTL expiry.
+        let _refresh_guard = match refresh_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        {
+            let guard = match cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((ts, ref val)) = *guard {
+                if ts.elapsed() < ttl {
+                    return Ok(val.clone());
+                }
+            }
+        }
         let fresh = fetch()?;
         let mut guard = match cache.lock() {
             Ok(g) => g,
@@ -172,16 +194,22 @@ impl ExplorerProxy {
 
     /// Returns cached or fresh `GET /api/state` from the upstream node.
     pub fn fetch_state(&self) -> Result<NodeStateResponse, String> {
-        Self::cached_fetch(&self.state_cache, self.cache_ttl, || {
-            self.client.fetch_state()
-        })
+        Self::cached_fetch(
+            &self.state_cache,
+            &self.state_refresh_lock,
+            self.cache_ttl,
+            || self.client.fetch_state(),
+        )
     }
 
     /// Returns cached or fresh `GET /api/notes` from the upstream node.
     pub fn fetch_notes(&self) -> Result<NotesResponse, String> {
-        Self::cached_fetch(&self.notes_cache, self.cache_ttl, || {
-            self.client.fetch_notes()
-        })
+        Self::cached_fetch(
+            &self.notes_cache,
+            &self.notes_refresh_lock,
+            self.cache_ttl,
+            || self.client.fetch_notes(),
+        )
     }
 
     /// Proxies one bounded `GET /api/notes?from_leaf=...&limit=...` page without populating full-chain cache.
@@ -198,9 +226,12 @@ impl ExplorerProxy {
 
     /// Returns cached or fresh `GET /api/health` from the upstream node.
     pub fn fetch_health(&self) -> Result<HealthResponse, String> {
-        Self::cached_fetch(&self.health_cache, self.cache_ttl, || {
-            self.client.fetch_health()
-        })
+        Self::cached_fetch(
+            &self.health_cache,
+            &self.health_refresh_lock,
+            self.cache_ttl,
+            || self.client.fetch_health(),
+        )
     }
 
     /// Forwards a public `VerifyDisclosureRequest` without modifying upstream ledger state.
@@ -285,14 +316,14 @@ fn handle_explorer_request(
                 },
                 None => None,
             };
+            if let Err(wait) = proxy.check_lookup_rate(&explorer_requester_key(&req)) {
+                return http::json_err(
+                    stream,
+                    "429 Too Many Requests",
+                    &format!("explorer lookup rate limit exceeded; retry in {wait}s"),
+                );
+            }
             let res = if from_leaf_param.is_some() || limit_param.is_some() {
-                if let Err(wait) = proxy.check_lookup_rate(&explorer_requester_key(&req)) {
-                    return http::json_err(
-                        stream,
-                        "429 Too Many Requests",
-                        &format!("explorer lookup rate limit exceeded; retry in {wait}s"),
-                    );
-                }
                 proxy.fetch_notes_page(
                     from_leaf_param.unwrap_or(0),
                     limit_param.unwrap_or(veylith_node::DEFAULT_NOTES_PAGE_LIMIT),
@@ -353,9 +384,14 @@ fn handle_explorer_request(
             }
         }
         ("POST", "/api/verify_disclosure") => {
-            let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(&req.body) else {
-                return http::json_err(stream, "400 Bad Request", "invalid verify_disclosure JSON");
-            };
+            const MAX_DISCLOSURE_BODY_BYTES: usize = 32 * 1024;
+            if req.body.len() > MAX_DISCLOSURE_BODY_BYTES {
+                return http::json_err(
+                    stream,
+                    "413 Payload Too Large",
+                    "verify_disclosure request body too large",
+                );
+            }
             if let Err(wait) = proxy.check_verify_rate(&explorer_requester_key(&req)) {
                 return http::json_err(
                     stream,
@@ -363,6 +399,9 @@ fn handle_explorer_request(
                     &format!("explorer disclosure verify rate limit exceeded; retry in {wait}s"),
                 );
             }
+            let Ok(vreq) = serde_json::from_slice::<VerifyDisclosureRequest>(&req.body) else {
+                return http::json_err(stream, "400 Bad Request", "invalid verify_disclosure JSON");
+            };
             match proxy.verify_disclosure(&vreq) {
                 Ok(resp) => http::json_ok(stream, &resp),
                 Err(e) => http::json_err(stream, "400 Bad Request", &e),

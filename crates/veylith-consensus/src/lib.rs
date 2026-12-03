@@ -422,8 +422,9 @@ pub fn select_epoch_committee_stake_weighted(
 /// Verifies per-candidate ECVRF proofs against `epoch_beacon`, combines verified outputs via
 /// `EpochBeacon::derive(epoch, ...)`, and runs pure-integer 256-bit stake-weighted sortition.
 ///
-/// Filters out ineligible, duplicate-ID, duplicate-VRF-key, and mismatched registered-`vrf_pubkey`
-/// candidates before mixing VRF outputs so zero-stake, slashed, or unbound keys cannot grind `EpochBeacon`.
+/// Requires every eligible candidate to carry a bound non-zero `vrf_pubkey`, verifies proofs
+/// before recording deduplication sets so invalid proofs cannot censor honest validators, and
+/// sorts inputs deterministically for order-independent committee selection.
 pub fn select_epoch_committee_with_vrf_proofs_for_epoch(
     epoch: u64,
     candidates: &[(StakeCandidate, [u8; 32], VrfProof)],
@@ -441,20 +442,27 @@ pub fn select_epoch_committee_with_vrf_proofs_for_epoch(
         }
     }
 
+    let mut ordered: Vec<usize> = (0..candidates.len()).collect();
+    ordered.sort_by_key(|&i| (candidates[i].0.validator_id, candidates[i].1));
+
     let mut seen_ids: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
     let mut seen_vrf_keys: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
     let mut verified_candidates = Vec::with_capacity(candidates.len());
     let mut verified_outputs: Vec<VrfOutput> = Vec::with_capacity(candidates.len());
 
-    for (cand, vrf_pubkey, proof) in candidates {
+    for idx in ordered {
+        let (cand, vrf_pubkey, proof) = &candidates[idx];
         if excluded.contains(&cand.validator_id)
-            || (cand.vrf_pubkey != [0u8; 32] && *vrf_pubkey != cand.vrf_pubkey)
-            || !seen_ids.insert(cand.validator_id)
-            || !seen_vrf_keys.insert(*vrf_pubkey)
+            || cand.vrf_pubkey == [0u8; 32]
+            || *vrf_pubkey != cand.vrf_pubkey
+            || seen_ids.contains(&cand.validator_id)
+            || seen_vrf_keys.contains(vrf_pubkey)
         {
             continue;
         }
         if let Some(out) = verify_vrf(vrf_pubkey, &epoch_beacon, proof) {
+            seen_ids.insert(cand.validator_id);
+            seen_vrf_keys.insert(*vrf_pubkey);
             verified_candidates.push(*cand);
             verified_outputs.push(out);
         }
@@ -491,6 +499,7 @@ pub struct VeyDag {
     pub committee: BTreeMap<[u8; 32], [u8; 32]>,
     pub headers: BTreeMap<(u64, [u8; 32]), DagHeader>,
     pub headers_by_digest: BTreeMap<[u8; 32], DagHeader>,
+    author_round_counts: BTreeMap<(u64, [u8; 32]), usize>,
     pub committed_anchors: Vec<CommittedAnchor>,
     pub committed_rounds: Vec<u64>,
 }
@@ -537,6 +546,7 @@ impl VeyDag {
             committee,
             headers: BTreeMap::new(),
             headers_by_digest: BTreeMap::new(),
+            author_round_counts: BTreeMap::new(),
             committed_anchors: Vec::new(),
             committed_rounds: Vec::new(),
         })
@@ -664,18 +674,14 @@ impl VeyDag {
         if let Some(existing) = self.headers.get(&key).cloned() {
             let existing_digest = existing.digest();
             if existing_digest != digest {
-                // Retain up to MAX_HEADERS_PER_AUTHOR_ROUND headers per (round, author) so honest
-                // r+1 parents referencing distinct equivocations are not dropped while bounding memory.
-                let stored_for_author_round = self
-                    .headers_by_digest
-                    .values()
-                    .filter(|h| {
-                        h.round == header.round
-                            && h.author_burn_commitment == header.author_burn_commitment
-                    })
-                    .count();
+                // Retain up to MAX_HEADERS_PER_AUTHOR_ROUND headers per (round, author) in O(1)
+                // so honest r+1 parents referencing distinct equivocations are not dropped while bounding memory.
+                let stored_for_author_round =
+                    self.author_round_counts.get(&key).copied().unwrap_or(1);
                 if stored_for_author_round < MAX_HEADERS_PER_AUTHOR_ROUND {
                     self.headers_by_digest.insert(digest, header.clone());
+                    self.author_round_counts
+                        .insert(key, stored_for_author_round.saturating_add(1));
                     self.try_commit_anchors();
                 }
                 let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
@@ -708,6 +714,7 @@ impl VeyDag {
 
         self.headers_by_digest.insert(digest, header.clone());
         self.headers.insert(key, header);
+        self.author_round_counts.insert(key, 1);
         self.try_commit_anchors();
         Ok(None)
     }
@@ -1501,40 +1508,54 @@ mod tests {
             "whale ({whale_wins}) must win overwhelmingly over minnow ({minnow_wins})"
         );
 
-        // ECVRF proof wrapper rejects forged VRF proofs while selecting valid provers.
+        // ECVRF proof wrapper rejects forged VRF proofs and unbound zero VRF keys while selecting valid provers.
         let mut rng = DeterministicRng::from_seed(602);
         let vrf1 = VrfKeypair::from_seed(1);
         let vrf2 = VrfKeypair::from_seed(2);
+        let mut bound_c0 = candidates[0];
+        bound_c0.vrf_pubkey = vrf1.public();
+        let mut bound_c1 = candidates[1];
+        bound_c1.vrf_pubkey = vrf2.public();
         let (_, p1) = vrf1.prove(&mut rng, &beacon);
         let (_, mut bad_p2) = vrf2.prove(&mut rng, &beacon);
         bad_p2.response[0] ^= 0x01;
+        // Unbound zero vrf_pubkey must be rejected.
+        assert!(select_epoch_committee_with_vrf_proofs(
+            &[(candidates[0], vrf1.public(), p1)],
+            beacon,
+            2,
+        )
+        .is_empty());
+
         let vrf_winners = select_epoch_committee_with_vrf_proofs(
             &[
-                (candidates[0], vrf1.public(), p1),
-                (candidates[1], vrf2.public(), bad_p2),
+                (bound_c0, vrf1.public(), p1),
+                (bound_c1, vrf2.public(), bad_p2),
             ],
             beacon,
             2,
         );
         assert_eq!(vrf_winners, vec![whale]);
 
-        // Ineligible (slashed/under-bonded) and duplicate VRF candidates must not grind the mixed beacon.
+        // Ineligible (slashed/under-bonded), duplicate, or malformed-before-valid VRF submissions
+        // must neither censor honest validators nor grind the mixed beacon.
         let vrf_sybil = VrfKeypair::from_seed(99);
         let (_, p_sybil) = vrf_sybil.prove(&mut rng, &beacon);
         let (_, p2_good) = vrf2.prove(&mut rng, &beacon);
         let clean_order = select_epoch_committee_with_vrf_proofs(
             &[
-                (candidates[0], vrf1.public(), p1),
-                (candidates[1], vrf2.public(), p2_good),
+                (bound_c0, vrf1.public(), p1),
+                (bound_c1, vrf2.public(), p2_good),
             ],
             beacon,
             2,
         );
         let polluted_order = select_epoch_committee_with_vrf_proofs(
             &[
-                (candidates[0], vrf1.public(), p1),
-                (candidates[0], vrf1.public(), p1),
-                (candidates[1], vrf2.public(), p2_good),
+                (bound_c1, vrf2.public(), bad_p2),
+                (bound_c0, vrf1.public(), p1),
+                (bound_c0, vrf1.public(), p1),
+                (bound_c1, vrf2.public(), p2_good),
                 (candidates[2], vrf_sybil.public(), p_sybil),
                 (candidates[3], vrf_sybil.public(), p_sybil),
             ],
@@ -1542,6 +1563,15 @@ mod tests {
             2,
         );
         assert_eq!(polluted_order, clean_order);
+        let reversed_order = select_epoch_committee_with_vrf_proofs(
+            &[
+                (bound_c1, vrf2.public(), p2_good),
+                (bound_c0, vrf1.public(), p1),
+            ],
+            beacon,
+            2,
+        );
+        assert_eq!(reversed_order, clean_order);
     }
 
     #[test]

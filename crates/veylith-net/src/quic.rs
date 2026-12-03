@@ -756,15 +756,23 @@ impl QuicTransport {
                 if let Ok(mut map) = self.conns.lock() {
                     map.remove(&cache_key);
                 }
-                penalize_peer(&self.inner, cache_key, PENALTY_INVALID_PAYLOAD);
+                crate::penalize_identity_mismatch(&self.inner, &self.pinned_peers, cache_key);
                 return Err(err);
             }
             match write_quic_payload(&conn, payload).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.record_dial_result(cache_key, true);
+                    }
+                    return Ok(());
+                }
                 Err(NetError::Timeout) => {
                     conn.close(0u32.into(), b"write_timeout");
                     if let Ok(mut map) = self.conns.lock() {
                         map.remove(&cache_key);
+                    }
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.record_dial_result(cache_key, false);
                     }
                     return Err(NetError::Timeout);
                 }
@@ -780,16 +788,30 @@ impl QuicTransport {
             .endpoint
             .connect(target, "localhost")
             .map_err(|e| NetError::Io(e.to_string()))?;
-        let conn = tokio::time::timeout(Duration::from_millis(QUIC_CONNECT_TIMEOUT_MS), connecting)
-            .await
-            .map_err(|_| NetError::Timeout)?
-            .map_err(|e| NetError::Io(e.to_string()))?;
+        let conn =
+            match tokio::time::timeout(Duration::from_millis(QUIC_CONNECT_TIMEOUT_MS), connecting)
+                .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.record_dial_result(cache_key, false);
+                    }
+                    return Err(NetError::Io(e.to_string()));
+                }
+                Err(_) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.record_dial_result(cache_key, false);
+                    }
+                    return Err(NetError::Timeout);
+                }
+            };
 
         if let Err(err) =
             verify_peer_conn_identity(&conn, cache_key, &self.pinned_peers, &self.tofu_peers, true)
         {
             conn.close(4u32.into(), b"peer_id_mismatch");
-            penalize_peer(&self.inner, cache_key, PENALTY_INVALID_PAYLOAD);
+            crate::penalize_identity_mismatch(&self.inner, &self.pinned_peers, cache_key);
             return Err(err);
         }
 
@@ -801,7 +823,11 @@ impl QuicTransport {
             }
             map.insert(cache_key, conn.clone());
         }
-        write_quic_payload(&conn, payload).await
+        let res = write_quic_payload(&conn, payload).await;
+        if let Ok(mut g) = self.inner.lock() {
+            g.record_dial_result(cache_key, res.is_ok());
+        }
+        res
     }
 
     /// Gracefully drains active QUIC connections and stops the runtime within 500ms.

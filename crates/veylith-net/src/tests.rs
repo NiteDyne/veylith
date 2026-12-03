@@ -1684,6 +1684,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         start: Instant::now(),
         configured_peers: HashSet::new(),
         peers: Vec::new(),
+        pex_failures: HashMap::new(),
         bridge_keys: Arc::new(Mutex::new(HashMap::new())),
         router: DandelionRouter::new(1, DandelionConfig::default()),
         gate: PreVerifyGate::default(),
@@ -1711,6 +1712,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         pinned_peers: Arc::new(Mutex::new(HashMap::new())),
         tofu_peers: Arc::new(Mutex::new(quic::TofuCache::default())),
         inner: Arc::clone(&inner),
+        inflight_outbound: Arc::new(AtomicUsize::new(0)),
     };
     let srv_handle = std::thread::spawn(move || {
         let (sock, peer_addr) = listener.accept().unwrap();
@@ -2048,4 +2050,69 @@ fn p2p_checkpoint_attestation_preverifies_relays_and_penalizes_forged_sig() {
     node_a.shutdown();
     node_b.shutdown();
     node_c.shutdown();
+}
+
+#[test]
+fn checkpoint_attestation_dedup_ignores_unbound_meta_and_pex_failures_evict_only_pex() {
+    let mut rng = DeterministicRng::from_seed(9401);
+    let val = veylith_crypto::TrapdoorValidatorKey::generate(&mut rng);
+    let digest = [0x5A; 32];
+    let (sig_r, sig_s) = val.sign_checkpoint(&mut rng, &digest);
+    let att_a = P2pCheckpointAttestation {
+        epoch: 1,
+        next_round: 10,
+        bundle_digest: digest,
+        validator_burn_commitment: val.burn_commitment,
+        sig_r,
+        sig_s,
+    };
+    let att_b = P2pCheckpointAttestation {
+        epoch: 999,
+        next_round: 777_777,
+        ..att_a
+    };
+    assert_eq!(
+        PreVerifyGate::checkpoint_attestation_key(&att_a),
+        PreVerifyGate::checkpoint_attestation_key(&att_b)
+    );
+
+    // Unreachable PEX peer is evicted after 3 failures; configured peer is retained and not self-banned.
+    let cfg_dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let pex_dead: SocketAddr = "127.0.0.1:2".parse().unwrap();
+    let mut node = P2pNode::spawn(
+        "127.0.0.1:0",
+        77,
+        1,
+        DandelionConfig::default(),
+        vec![cfg_dead],
+    )
+    .unwrap();
+    assert_eq!(node.add_discovered_peers(vec![pex_dead]), 1);
+    assert!(node.known_peers().contains(&pex_dead));
+    assert!(node.known_peers().contains(&cfg_dead));
+    let dummy_msg = WireMessage::PeerExchange(vec![]);
+    for _ in 0..3 {
+        let _ = node.sender.send_wire(&pex_dead, &dummy_msg);
+        let _ = node.sender.send_wire(&cfg_dead, &dummy_msg);
+    }
+    assert!(!node.known_peers().contains(&pex_dead));
+    assert!(node.known_peers().contains(&cfg_dead));
+
+    // Configured/pinned peer failing handshake must not permanently ban itself.
+    let mut rogue =
+        P2pNode::spawn("127.0.0.1:0", 78, 1, DandelionConfig::default(), vec![]).unwrap();
+    let other_kp = OnionKeypair::generate(&mut rng);
+    node.set_peers(vec![rogue.local_addr()]);
+    node.pin_tcp_peer(rogue.local_addr(), other_kp.public())
+        .unwrap();
+    for _ in 0..10 {
+        assert_eq!(
+            node.sender.send_wire(&rogue.local_addr(), &dummy_msg),
+            Err(NetError::InvalidHandshake)
+        );
+    }
+    assert!(!node.is_banned(&rogue.local_addr()));
+
+    rogue.shutdown();
+    node.shutdown();
 }

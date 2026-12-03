@@ -139,28 +139,117 @@ pub mod ws {
         base64_encode(&sha1_digest(&preimage))
     }
 
-    fn read_exact_or_err<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<(), String> {
-        r.read_exact(buf)
-            .map_err(|e| format!("websocket read failed: {e}"))
+    /// Stream reader supporting wall-clock read-timeout clamping during WebSocket frame assembly.
+    pub trait DeadlineRead: Read {
+        fn clamp_read_timeout(&mut self, _remaining: std::time::Duration) {}
+    }
+
+    impl DeadlineRead for super::ServerStream {
+        fn clamp_read_timeout(&mut self, remaining: std::time::Duration) {
+            let _ = self.set_read_timeout(Some(remaining.max(std::time::Duration::from_millis(1))));
+        }
+    }
+
+    impl DeadlineRead for std::net::TcpStream {
+        fn clamp_read_timeout(&mut self, remaining: std::time::Duration) {
+            let _ = self.set_read_timeout(Some(remaining.max(std::time::Duration::from_millis(1))));
+        }
+    }
+
+    impl DeadlineRead for rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        fn clamp_read_timeout(&mut self, remaining: std::time::Duration) {
+            let _ = self
+                .get_ref()
+                .set_read_timeout(Some(remaining.max(std::time::Duration::from_millis(1))));
+        }
+    }
+
+    impl<T: AsRef<[u8]>> DeadlineRead for std::io::Cursor<T> {}
+    impl DeadlineRead for &[u8] {}
+
+    impl<R: DeadlineRead + ?Sized> DeadlineRead for &mut R {
+        fn clamp_read_timeout(&mut self, remaining: std::time::Duration) {
+            (**self).clamp_read_timeout(remaining);
+        }
+    }
+
+    impl<T: Read, U: DeadlineRead> DeadlineRead for std::io::Chain<T, U> {
+        fn clamp_read_timeout(&mut self, remaining: std::time::Duration) {
+            self.get_mut().1.clamp_read_timeout(remaining);
+        }
+    }
+
+    fn read_exact_before_deadline<R: DeadlineRead>(
+        r: &mut R,
+        buf: &mut [u8],
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        let mut read = 0usize;
+        while read < buf.len() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(String::from("WebSocket frame assembly timeout"));
+            }
+            r.clamp_read_timeout(deadline.saturating_duration_since(now));
+            match r.read(&mut buf[read..]) {
+                Ok(0) => return Err(String::from("websocket read failed: unexpected EOF")),
+                Ok(n) => read += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(String::from("WebSocket frame assembly timeout"));
+                    }
+                    return Err(format!("websocket read failed: {err}"));
+                }
+                Err(err) => return Err(format!("websocket read failed: {err}")),
+            }
+        }
+        Ok(())
     }
 
     /// Reads one possibly-fragmented WebSocket message, checking bounds before allocating.
-    pub fn read_ws_frame<R: Read>(
+    pub fn read_ws_frame<R: DeadlineRead>(
         reader: &mut R,
         max_payload: usize,
         require_mask: bool,
     ) -> Result<WsFrame, String> {
-        read_ws_frame_inner(reader, max_payload, require_mask, None)
+        read_ws_frame_inner(
+            reader,
+            max_payload,
+            require_mask,
+            None,
+            std::time::Instant::now() + super::WS_IDLE_TIMEOUT,
+        )
+    }
+
+    /// Reads one WebSocket message constrained by an explicit wall-clock `deadline`.
+    pub fn read_ws_frame_with_deadline<R: DeadlineRead>(
+        reader: &mut R,
+        max_payload: usize,
+        require_mask: bool,
+        deadline: std::time::Instant,
+    ) -> Result<WsFrame, String> {
+        read_ws_frame_inner(reader, max_payload, require_mask, None, deadline)
     }
 
     /// Reads a WebSocket frame while enforcing a per-route body cap on binary RPC envelopes before reading remaining chunks.
-    pub(crate) fn read_ws_frame_with_route_limit<R: Read>(
+    pub(crate) fn read_ws_frame_with_route_limit<R: DeadlineRead>(
         reader: &mut R,
         max_payload: usize,
         require_mask: bool,
         route_limit: fn(&str) -> usize,
+        deadline: std::time::Instant,
     ) -> Result<WsFrame, String> {
-        read_ws_frame_inner(reader, max_payload, require_mask, Some(route_limit))
+        read_ws_frame_inner(
+            reader,
+            max_payload,
+            require_mask,
+            Some(route_limit),
+            deadline,
+        )
     }
 
     fn check_rpc_envelope_prefix(
@@ -168,9 +257,9 @@ pub mod ws {
         total_expected: usize,
         max_payload: usize,
         limit_fn: fn(&str) -> usize,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<usize>, String> {
         if buf.len() < 3 {
-            return Ok(false);
+            return Ok(None);
         }
         let path_len = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
         if path_len == 0 || path_len > MAX_WS_PATH_BYTES {
@@ -178,7 +267,7 @@ pub mod ws {
         }
         let header_end = 3 + path_len + 5;
         if buf.len() < header_end {
-            return Ok(false);
+            return Ok(None);
         }
         let path_raw = std::str::from_utf8(&buf[3..3 + path_len])
             .map_err(|_| String::from("non-UTF8 RPC WebSocket path"))?;
@@ -191,24 +280,24 @@ pub mod ws {
             buf[ct_pos + 4],
         ]) as usize;
         let route_max = limit_fn(path_only).min(max_payload);
-        if body_len > route_max
-            || total_expected
-                > header_end
-                    .checked_add(route_max)
-                    .ok_or_else(|| String::from("WebSocket payload length overflow"))?
-        {
+        let tightened_limit = header_end
+            .checked_add(route_max)
+            .ok_or_else(|| String::from("WebSocket payload length overflow"))?
+            .min(max_payload);
+        if body_len > route_max || total_expected > tightened_limit {
             return Err(String::from("RPC WebSocket request body exceeds limit"));
         }
-        Ok(true)
+        Ok(Some(tightened_limit))
     }
 
-    fn read_ws_frame_inner<R: Read>(
+    fn read_ws_frame_inner<R: DeadlineRead>(
         reader: &mut R,
         max_payload: usize,
         require_mask: bool,
         route_limit: Option<fn(&str) -> usize>,
+        deadline: std::time::Instant,
     ) -> Result<WsFrame, String> {
-        let deadline = std::time::Instant::now() + super::WS_IDLE_TIMEOUT;
+        let mut effective_max_payload = max_payload;
         let mut assembled_opcode: Option<u8> = None;
         let mut assembled = Vec::new();
         let mut fragments = 0usize;
@@ -218,7 +307,7 @@ pub mod ws {
                 return Err(String::from("WebSocket frame assembly timeout"));
             }
             let mut head = [0u8; 2];
-            read_exact_or_err(reader, &mut head)?;
+            read_exact_before_deadline(reader, &mut head, deadline)?;
             let fin = (head[0] & 0x80) != 0;
             if (head[0] & 0x70) != 0 {
                 return Err(String::from("unexpected WebSocket RSV bits"));
@@ -238,12 +327,12 @@ pub mod ws {
                 0..=125 => usize::from(len7),
                 126 => {
                     let mut ext = [0u8; 2];
-                    read_exact_or_err(reader, &mut ext)?;
+                    read_exact_before_deadline(reader, &mut ext, deadline)?;
                     usize::from(u16::from_be_bytes(ext))
                 }
                 127 => {
                     let mut ext = [0u8; 8];
-                    read_exact_or_err(reader, &mut ext)?;
+                    read_exact_before_deadline(reader, &mut ext, deadline)?;
                     let raw64 = u64::from_be_bytes(ext);
                     if (raw64 >> 63) != 0 {
                         return Err(String::from("invalid 64-bit WebSocket length MSB"));
@@ -260,13 +349,13 @@ pub mod ws {
                 .len()
                 .checked_add(payload_len)
                 .ok_or_else(|| String::from("WebSocket payload length overflow"))?;
-            if total_next > max_payload {
+            if total_next > effective_max_payload {
                 return Err(String::from("WebSocket payload exceeds limit"));
             }
 
             let mask_key = if masked {
                 let mut m = [0u8; 4];
-                read_exact_or_err(reader, &mut m)?;
+                read_exact_before_deadline(reader, &mut m, deadline)?;
                 Some(m)
             } else {
                 None
@@ -282,7 +371,7 @@ pub mod ws {
                         return Err(String::from("WebSocket frame assembly timeout"));
                     }
                     let want = remaining.min(step_buf.len());
-                    read_exact_or_err(reader, &mut step_buf[..want])?;
+                    read_exact_before_deadline(reader, &mut step_buf[..want], deadline)?;
                     if let Some(m) = mask_key {
                         let base = chunk.len();
                         for (i, b) in step_buf[..want].iter_mut().enumerate() {
@@ -294,12 +383,15 @@ pub mod ws {
                     if !checked_envelope {
                         if let Some(limit_fn) = route_limit {
                             if assembled.is_empty() && opcode == OP_BINARY {
-                                checked_envelope = check_rpc_envelope_prefix(
+                                if let Some(tightened) = check_rpc_envelope_prefix(
                                     &chunk,
                                     total_next,
-                                    max_payload,
+                                    effective_max_payload,
                                     limit_fn,
-                                )?;
+                                )? {
+                                    effective_max_payload = tightened;
+                                    checked_envelope = true;
+                                }
                             } else if opcode == OP_CONT && assembled_opcode == Some(OP_BINARY) {
                                 let prefix_cap = MAX_WS_PATH_BYTES + 8;
                                 let take_chunk =
@@ -307,12 +399,15 @@ pub mod ws {
                                 let mut prefix = Vec::with_capacity(assembled.len() + take_chunk);
                                 prefix.extend_from_slice(&assembled);
                                 prefix.extend_from_slice(&chunk[..take_chunk]);
-                                checked_envelope = check_rpc_envelope_prefix(
+                                if let Some(tightened) = check_rpc_envelope_prefix(
                                     &prefix,
                                     total_next,
-                                    max_payload,
+                                    effective_max_payload,
                                     limit_fn,
-                                )?;
+                                )? {
+                                    effective_max_payload = tightened;
+                                    checked_envelope = true;
+                                }
                             }
                         }
                     }
@@ -343,12 +438,15 @@ pub mod ws {
                 if !checked_envelope {
                     if let Some(limit_fn) = route_limit {
                         if assembled_opcode == Some(OP_BINARY) {
-                            checked_envelope = check_rpc_envelope_prefix(
+                            if let Some(tightened) = check_rpc_envelope_prefix(
                                 &assembled,
                                 total_next,
-                                max_payload,
+                                effective_max_payload,
                                 limit_fn,
-                            )?;
+                            )? {
+                                effective_max_payload = tightened;
+                                checked_envelope = true;
+                            }
                         }
                     }
                 }
@@ -361,12 +459,15 @@ pub mod ws {
                 if !checked_envelope {
                     if let Some(limit_fn) = route_limit {
                         if opcode == OP_BINARY {
-                            checked_envelope = check_rpc_envelope_prefix(
+                            if let Some(tightened) = check_rpc_envelope_prefix(
                                 &assembled,
                                 total_next,
-                                max_payload,
+                                effective_max_payload,
                                 limit_fn,
-                            )?;
+                            )? {
+                                effective_max_payload = tightened;
+                                checked_envelope = true;
+                            }
                         }
                     }
                 }
@@ -571,7 +672,7 @@ impl TlsServerConfig {
             fs::read(p).map_err(|e| format!("failed reading {label} '{}': {e}", p.display()))
         };
         let cert_pem = read_bounded(cert_path, "TLS certificate")?;
-        let key_pem = read_bounded(key_path, "TLS private key")?;
+        let key_pem = Zeroizing::new(read_bounded(key_path, "TLS private key")?);
         Self::from_pem_bytes(&cert_pem, &key_pem)
     }
 
@@ -1202,125 +1303,135 @@ where
         };
         let handler_ref = Arc::clone(&handler);
         let opt_ref = Arc::clone(&options);
-        std::thread::spawn(move || {
-            let _guard = guard;
-            let deadline = Instant::now() + HTTP_REQUEST_DEADLINE;
-            let _ = tcp.set_read_timeout(Some(HTTP_REQUEST_DEADLINE));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let spawn_res = std::thread::Builder::new()
+            .name(String::from("veylith-http-conn"))
+            .spawn(move || {
+                let _guard = guard;
+                let deadline = Instant::now() + HTTP_REQUEST_DEADLINE;
+                let _ = tcp.set_read_timeout(Some(HTTP_REQUEST_DEADLINE));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
 
-            let Some(mut stream) = accept_server_stream(tcp, opt_ref.tls.as_ref(), deadline) else {
-                return;
-            };
-
-            let head = match read_http_head(&mut stream, deadline) {
-                Ok(h) => h,
-                Err(HttpHeadError::Empty) => return,
-                Err(HttpHeadError::Timeout) => {
-                    let _ = json_err(&mut stream, "408 Request Timeout", "request read timed out");
+                let Some(mut stream) = accept_server_stream(tcp, opt_ref.tls.as_ref(), deadline)
+                else {
                     return;
+                };
+
+                let head = match read_http_head(&mut stream, deadline) {
+                    Ok(h) => h,
+                    Err(HttpHeadError::Empty) => return,
+                    Err(HttpHeadError::Timeout) => {
+                        let _ =
+                            json_err(&mut stream, "408 Request Timeout", "request read timed out");
+                        return;
+                    }
+                    Err(HttpHeadError::HeadersTooLarge) => {
+                        let _ = json_err(
+                            &mut stream,
+                            "431 Request Header Fields Too Large",
+                            "HTTP headers exceed limit",
+                        );
+                        return;
+                    }
+                    Err(HttpHeadError::Unsupported(msg)) => {
+                        let _ = json_err(&mut stream, "501 Not Implemented", msg);
+                        return;
+                    }
+                    Err(HttpHeadError::Malformed(msg)) => {
+                        let _ = json_err(&mut stream, "400 Bad Request", msg);
+                        return;
+                    }
+                    Err(HttpHeadError::Io) => return,
+                };
+
+                if local_is_loopback || !opt_ref.allowed_hosts.is_empty() {
+                    if let Some((_, host_val)) = head
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                    {
+                        let allowed = (local_is_loopback && is_loopback_host_header(host_val))
+                            || is_allowed_host_header(host_val, &opt_ref.allowed_hosts);
+                        if !allowed {
+                            let _ = json_err(
+                                &mut stream,
+                                "403 Forbidden",
+                                "invalid Host header for listener",
+                            );
+                            return;
+                        }
+                    } else {
+                        let _ = json_err(&mut stream, "403 Forbidden", "missing Host header");
+                        return;
+                    }
                 }
-                Err(HttpHeadError::HeadersTooLarge) => {
+
+                let (req_path, req_query) =
+                    head.target.split_once('?').unwrap_or((&head.target, ""));
+                let route_limit = opt_ref
+                    .route_body_limit
+                    .map(|f| f(req_path).min(max_body_bytes))
+                    .unwrap_or(max_body_bytes);
+                if head.content_length > route_limit || head.initial_body.len() > route_limit {
                     let _ = json_err(
                         &mut stream,
-                        "431 Request Header Fields Too Large",
-                        "HTTP headers exceed limit",
+                        "413 Payload Too Large",
+                        "request body too large",
                     );
                     return;
                 }
-                Err(HttpHeadError::Unsupported(msg)) => {
-                    let _ = json_err(&mut stream, "501 Not Implemented", msg);
-                    return;
-                }
-                Err(HttpHeadError::Malformed(msg)) => {
-                    let _ = json_err(&mut stream, "400 Bad Request", msg);
-                    return;
-                }
-                Err(HttpHeadError::Io) => return,
-            };
 
-            if local_is_loopback || !opt_ref.allowed_hosts.is_empty() {
-                if let Some((_, host_val)) = head
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-                {
-                    let allowed = (local_is_loopback && is_loopback_host_header(host_val))
-                        || is_allowed_host_header(host_val, &opt_ref.allowed_hosts);
-                    if !allowed {
-                        let _ = json_err(
-                            &mut stream,
-                            "403 Forbidden",
-                            "invalid Host header for listener",
-                        );
-                        return;
-                    }
-                } else {
-                    let _ = json_err(&mut stream, "403 Forbidden", "missing Host header");
-                    return;
-                }
-            }
-
-            let (req_path, req_query) = head.target.split_once('?').unwrap_or((&head.target, ""));
-            let route_limit = opt_ref
-                .route_body_limit
-                .map(|f| f(req_path).min(max_body_bytes))
-                .unwrap_or(max_body_bytes);
-            if head.content_length > route_limit || head.initial_body.len() > route_limit {
-                let _ = json_err(
-                    &mut stream,
-                    "413 Payload Too Large",
-                    "request body too large",
-                );
-                return;
-            }
-
-            let mut body = head.initial_body;
-            if body.len() > head.content_length {
-                body.truncate(head.content_length);
-            } else if body.len() < head.content_length {
-                const BODY_READ_STEP: usize = 64 * 1024;
-                let mut scratch = vec![0u8; (head.content_length - body.len()).min(BODY_READ_STEP)];
-                while body.len() < head.content_length {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = json_err(
-                            &mut stream,
-                            "408 Request Timeout",
-                            "request body read timed out",
-                        );
-                        return;
-                    }
-                    let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
-                    let remaining = head.content_length - body.len();
-                    let to_read = remaining.min(scratch.len());
-                    match stream.read(&mut scratch[..to_read]) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => {
-                            let next_len = body.len().saturating_add(n);
-                            if body.capacity() < next_len {
-                                let grow_to = body
-                                    .len()
-                                    .saturating_add(BODY_READ_STEP)
-                                    .max(next_len)
-                                    .min(head.content_length);
-                                body.reserve(grow_to - body.len());
+                let mut body = head.initial_body;
+                if body.len() > head.content_length {
+                    body.truncate(head.content_length);
+                } else if body.len() < head.content_length {
+                    const BODY_READ_STEP: usize = 64 * 1024;
+                    let mut scratch =
+                        vec![0u8; (head.content_length - body.len()).min(BODY_READ_STEP)];
+                    while body.len() < head.content_length {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            let _ = json_err(
+                                &mut stream,
+                                "408 Request Timeout",
+                                "request body read timed out",
+                            );
+                            return;
+                        }
+                        let _ =
+                            stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+                        let remaining = head.content_length - body.len();
+                        let to_read = remaining.min(scratch.len());
+                        match stream.read(&mut scratch[..to_read]) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                let next_len = body.len().saturating_add(n);
+                                if body.capacity() < next_len {
+                                    let grow_to = body
+                                        .len()
+                                        .saturating_add(BODY_READ_STEP)
+                                        .max(next_len)
+                                        .min(head.content_length);
+                                    body.reserve(grow_to - body.len());
+                                }
+                                body.extend_from_slice(&scratch[..n]);
                             }
-                            body.extend_from_slice(&scratch[..n]);
                         }
                     }
                 }
-            }
 
-            let req = HttpRequest {
-                method: head.method,
-                path: req_path.to_owned(),
-                query: req_query.to_owned(),
-                headers: head.headers,
-                body,
-                peer_addr,
-            };
-            let _ = handler_ref(req, &mut stream);
-        });
+                let req = HttpRequest {
+                    method: head.method,
+                    path: req_path.to_owned(),
+                    query: req_query.to_owned(),
+                    headers: head.headers,
+                    body,
+                    peer_addr,
+                };
+                let _ = handler_ref(req, &mut stream);
+            });
+        if spawn_res.is_err() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     Ok(())
 }
@@ -1357,9 +1468,11 @@ where
 {
     let listener = TcpListener::bind(bind_addr)?;
     let addr = listener.local_addr()?;
-    let handle = std::thread::spawn(move || {
-        let _ = serve_http_with_options(listener, max_body_bytes, options, handler);
-    });
+    let handle = std::thread::Builder::new()
+        .name(String::from("veylith-http-srv"))
+        .spawn(move || {
+            let _ = serve_http_with_options(listener, max_body_bytes, options, handler);
+        })?;
     Ok((addr, handle))
 }
 
@@ -1374,8 +1487,10 @@ where
 {
     let listener = TcpListener::bind(bind_addr)?;
     let addr = listener.local_addr()?;
-    let handle = std::thread::spawn(move || {
-        let _ = serve_http(listener, max_body_bytes, handler);
-    });
+    let handle = std::thread::Builder::new()
+        .name(String::from("veylith-http-srv"))
+        .spawn(move || {
+            let _ = serve_http(listener, max_body_bytes, handler);
+        })?;
     Ok((addr, handle))
 }

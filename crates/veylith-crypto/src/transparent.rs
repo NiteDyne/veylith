@@ -13,10 +13,19 @@ use crate::{
 pub const TRANSPARENT_ADDR_PREFIX: &str = crate::address::PUBLIC_ADDR_PREFIX_MAINNET;
 
 /// Ristretto255 transparent account keypair (`VYLTP...`) supporting Schnorr authorization and HD child derivation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TransparentKeypair {
     sk: Scalar,
     pk: [u8; 32],
+}
+
+impl std::fmt::Debug for TransparentKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransparentKeypair")
+            .field("pk", &self.pk)
+            .field("sk", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Drop for TransparentKeypair {

@@ -174,12 +174,13 @@ impl RestitutionVault {
         if !MerkleAccumulator::verify(self.merkle_root, leaf, proof) {
             return Err(LedgerError::InvalidClaimProof);
         }
-        self.claimed_leaves.insert(leaf);
-        self.remaining_motes -= amount_motes;
-        self.claimed_motes = self
+        let next_claimed = self
             .claimed_motes
             .checked_add(amount_motes)
             .ok_or(LedgerError::ArithmeticOverflow)?;
+        self.claimed_leaves.insert(leaf);
+        self.remaining_motes -= amount_motes;
+        self.claimed_motes = next_claimed;
         self.vesting_claims
             .insert(leaf, VestingClaim::new(leaf, current_day, amount_motes));
         Ok(())
@@ -302,7 +303,7 @@ impl FeeMarketState {
                 .min(MAX_BASE_FEE_MOTES);
         } else if tx_count < target && self.base_fee_motes > self.min_base_fee_motes {
             let deficit = target - tx_count;
-            let max_delta = self.base_fee_motes / 8;
+            let max_delta = (self.base_fee_motes / 8).max(1);
             let num = u128::from(self.base_fee_motes) * (deficit as u128);
             let den = (target as u128) * 8;
             let raw_delta = u64::try_from(num / den).unwrap_or(self.base_fee_motes);
@@ -446,6 +447,9 @@ pub struct PoolFreezeState {
     pub frozen_pool_cap_motes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery_commitments: Vec<([u8; 32], u64)>,
+    /// Sorted 1-to-1 `(bound_nullifier, recovery_commitment)` pairs revoking recovery when a note is spent pre-freeze.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_nullifier_bindings: Vec<([u8; 32], [u8; 32])>,
     #[serde(default)]
     pub total_committed_recovery_motes: u64,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -461,15 +465,61 @@ impl PoolFreezeState {
             .map(|idx| self.recovery_commitments[idx].1)
     }
 
+    /// Looks up the bound note nullifier for a registered PQ recovery commitment.
+    pub fn bound_nullifier_for_commitment(&self, commitment: &[u8; 32]) -> Option<[u8; 32]> {
+        self.recovery_nullifier_bindings
+            .iter()
+            .find_map(|(nf, cm)| (cm == commitment).then_some(*nf))
+    }
+
+    /// Returns `total_committed_recovery_motes` after subtracting any commitments bound to `spending_nullifiers`.
+    pub fn committed_motes_after_spending<'a, I>(&self, spending_nullifiers: I) -> u64
+    where
+        I: IntoIterator<Item = &'a [u8; 32]>,
+    {
+        let mut released = 0u64;
+        for nf in spending_nullifiers {
+            if let Ok(idx) = self
+                .recovery_nullifier_bindings
+                .binary_search_by_key(nf, |(k, _)| *k)
+            {
+                let cm = self.recovery_nullifier_bindings[idx].1;
+                if let Some(amt) = self.commitment_amount(&cm) {
+                    released = released.saturating_add(amt);
+                }
+            }
+        }
+        self.total_committed_recovery_motes.saturating_sub(released)
+    }
+
+    /// Revokes any PQ recovery commitment bound to `nullifier` when the note is spent pre-freeze.
+    pub(crate) fn revoke_for_nullifier(&mut self, nullifier: &[u8; 32]) {
+        if let Ok(b_idx) = self
+            .recovery_nullifier_bindings
+            .binary_search_by_key(nullifier, |(k, _)| *k)
+        {
+            let (_, commitment) = self.recovery_nullifier_bindings.remove(b_idx);
+            if let Ok(c_idx) = self
+                .recovery_commitments
+                .binary_search_by_key(&commitment, |(k, _)| *k)
+            {
+                let (_, amt) = self.recovery_commitments.remove(c_idx);
+                self.total_committed_recovery_motes =
+                    self.total_committed_recovery_motes.saturating_sub(amt);
+            }
+        }
+    }
+
     pub(crate) fn insert_commitment(
         &mut self,
         commitment: [u8; 32],
+        bound_nullifier: [u8; 32],
         amount_motes: u64,
     ) -> Result<(), LedgerError> {
         if self.frozen {
             return Err(LedgerError::ShieldedPoolFrozen);
         }
-        if commitment == [0u8; 32] {
+        if commitment == [0u8; 32] || bound_nullifier == [0u8; 32] {
             return Err(LedgerError::InvalidRecoveryCommitment);
         }
         if amount_motes == 0 {
@@ -482,16 +532,24 @@ impl PoolFreezeState {
             .total_committed_recovery_motes
             .checked_add(amount_motes)
             .ok_or(LedgerError::ArithmeticOverflow)?;
-        match self
+        let c_idx = match self
             .recovery_commitments
             .binary_search_by_key(&commitment, |(k, _)| *k)
         {
             Ok(_) => return Err(LedgerError::DuplicateRecoveryCommitment),
-            Err(idx) => {
-                self.recovery_commitments
-                    .insert(idx, (commitment, amount_motes));
-            }
-        }
+            Err(idx) => idx,
+        };
+        let b_idx = match self
+            .recovery_nullifier_bindings
+            .binary_search_by_key(&bound_nullifier, |(k, _)| *k)
+        {
+            Ok(_) => return Err(LedgerError::DuplicateRecoveryCommitment),
+            Err(idx) => idx,
+        };
+        self.recovery_commitments
+            .insert(c_idx, (commitment, amount_motes));
+        self.recovery_nullifier_bindings
+            .insert(b_idx, (bound_nullifier, commitment));
         self.total_committed_recovery_motes = next_total;
         Ok(())
     }

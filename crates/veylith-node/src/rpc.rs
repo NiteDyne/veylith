@@ -312,8 +312,50 @@ pub(crate) fn dispatch_post_rpc(
     }
 }
 
+fn tx_verify_weight(tx: &VeyTx) -> usize {
+    match tx {
+        VeyTx::Shielded {
+            inputs, outputs, ..
+        } => inputs.len().saturating_add(outputs.len()).max(1),
+        VeyTx::Mixed {
+            shielded_inputs,
+            shielded_outputs,
+            ..
+        } => shielded_inputs
+            .len()
+            .saturating_add(shielded_outputs.len())
+            .max(1),
+        VeyTx::RingShielded {
+            inputs, outputs, ..
+        } => inputs
+            .len()
+            .saturating_mul(2)
+            .saturating_add(outputs.len())
+            .max(1),
+        VeyTx::Unshield {
+            inputs,
+            shielded_change,
+            ..
+        } => inputs
+            .len()
+            .saturating_mul(2)
+            .saturating_add(shielded_change.len())
+            .max(1),
+        VeyTx::Shield { outputs, .. } => outputs.len().max(1),
+        VeyTx::Transparent { .. } | VeyTx::Slash { .. } => 1,
+    }
+}
+
 fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let requester_key = requester_ip_key(req);
+    {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+    }
     let tx = if is_binary_content_type(req) {
         match VeyTx::decode_binary(&req.body) {
             Ok(tx) => tx,
@@ -331,11 +373,12 @@ fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> 
             Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid VeyTx JSON"),
         }
     };
-    {
+    let extra_units = tx_verify_weight(&tx).saturating_sub(1);
+    if extra_units > 0 {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
-        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
+        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, extra_units) {
             return RpcReply::from_engine_err(status, msg);
         }
     }
@@ -388,6 +431,14 @@ fn submit_verified_tx_rpc(
 
 fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let requester_key = requester_ip_key(req);
+    {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+    }
     let txs = if is_binary_content_type(req) {
         match VeyTx::decode_batch_binary(&req.body, MAX_BATCH_TXS) {
             Ok(v) => v,
@@ -417,11 +468,16 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>
     if txs.is_empty() {
         return RpcReply::json_err(400, "400 Bad Request", "tx batch cannot be empty");
     }
-    {
+    let total_weight: usize = txs
+        .iter()
+        .map(tx_verify_weight)
+        .fold(0usize, usize::saturating_add);
+    let extra_units = total_weight.saturating_sub(1);
+    if extra_units > 0 {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
-        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, txs.len()) {
+        if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, extra_units) {
             return RpcReply::from_engine_err(status, msg);
         }
     }
@@ -821,12 +877,13 @@ fn handle_node_ws_upgrade(
             break;
         }
         let rem_lifetime = http::WS_MAX_CONN_LIFETIME.saturating_sub(elapsed);
-        let _ = stream.set_read_timeout(Some(http::WS_IDLE_TIMEOUT.min(rem_lifetime)));
+        let frame_deadline = Instant::now() + http::WS_IDLE_TIMEOUT.min(rem_lifetime);
         let Ok(frame) = http::ws::read_ws_frame_with_route_limit(
             stream,
             MAX_HTTP_BODY_BYTES,
             true,
             node_route_max_body_bytes,
+            frame_deadline,
         ) else {
             break;
         };

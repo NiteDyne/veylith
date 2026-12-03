@@ -55,6 +55,16 @@ impl PeerTable {
 
     /// Applies `delta` to `peer`'s score and returns the updated effective score and whether it is now banned.
     pub fn adjust(&mut self, peer: SocketAddr, delta: i32) -> (i32, bool) {
+        self.adjust_with_floor(peer, delta, i32::MIN)
+    }
+
+    /// Applies `delta` to `peer`'s score while clamping the resulting score at `min_score`.
+    pub fn adjust_with_floor(
+        &mut self,
+        peer: SocketAddr,
+        delta: i32,
+        min_score: i32,
+    ) -> (i32, bool) {
         if !self.scores.contains_key(&peer) && self.scores.len() >= MAX_PEER_RECORDS {
             if let Some(evict) = self
                 .scores
@@ -71,7 +81,8 @@ impl PeerTable {
             .get(&peer)
             .copied()
             .unwrap_or(0)
-            .saturating_add(delta);
+            .saturating_add(delta)
+            .max(min_score);
         self.scores.insert(peer, next_sock);
 
         let ip = canonical_ip(peer.ip());
@@ -94,7 +105,8 @@ impl PeerTable {
                 .get(&ip)
                 .copied()
                 .unwrap_or(0)
-                .saturating_add(delta);
+                .saturating_add(delta)
+                .max(min_score);
             self.ip_scores.insert(ip, next_ip);
             next_sock.min(next_ip)
         };
@@ -241,15 +253,12 @@ impl PreVerifyGate {
     }
 
     /// Computes canonical deduplication key for a `P2pCheckpointAttestation`.
+    /// Bound solely to `(bundle_digest, validator_burn_commitment)` so unauthenticated
+    /// metadata fields cannot amplify signature verification or gossip fanout.
     pub fn checkpoint_attestation_key(att: &P2pCheckpointAttestation) -> [u8; 32] {
         hash32(
-            b"veylith.net.ckpt_attest.v1",
-            &[
-                &att.epoch.to_le_bytes(),
-                &att.next_round.to_le_bytes(),
-                &att.bundle_digest,
-                &att.validator_burn_commitment,
-            ],
+            b"veylith.net.ckpt_attest.v2",
+            &[&att.bundle_digest, &att.validator_burn_commitment],
         )
     }
 

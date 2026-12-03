@@ -232,6 +232,8 @@ pub struct CheckpointStateSummary {
     #[serde(default)]
     pub executed_headers_root: [u8; 32],
     #[serde(default)]
+    pub executed_anchor_count: usize,
+    #[serde(default)]
     pub last_wave_cert: Option<WaveCertSummary>,
 }
 
