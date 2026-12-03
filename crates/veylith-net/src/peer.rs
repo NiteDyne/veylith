@@ -12,7 +12,7 @@ use veylith_crypto::{
 };
 use veylith_ledger::{VerifiedCryptoTx, VeyTx};
 
-use crate::discovery::canonical_ip;
+use crate::discovery::conn_rate_limit_ip;
 use crate::{NetError, P2pCheckpointAttestation, DEFAULT_DEDUP_CAPACITY};
 
 /// Maximum peer reputation entries stored in `PeerTable`.
@@ -40,7 +40,7 @@ impl PeerTable {
     /// Returns the peer's effective reputation score (`min(socket_score, ip_score)` for non-loopback peers).
     pub fn score(&self, peer: &SocketAddr) -> i32 {
         let sock_score = self.scores.get(peer).copied().unwrap_or(0);
-        let ip = canonical_ip(peer.ip());
+        let ip = conn_rate_limit_ip(peer.ip());
         if ip.is_loopback() {
             sock_score
         } else {
@@ -58,7 +58,8 @@ impl PeerTable {
         self.adjust_with_floor(peer, delta, i32::MIN)
     }
 
-    /// Applies `delta` to `peer`'s score while clamping the resulting score at `min_score`.
+    /// Applies `delta` to `peer`'s score while clamping new penalties at `min_score` without ever
+    /// raising an already-lower (e.g. banned) score when `delta < 0`.
     pub fn adjust_with_floor(
         &mut self,
         peer: SocketAddr,
@@ -76,16 +77,15 @@ impl PeerTable {
                 self.scores.remove(&evict);
             }
         }
-        let next_sock = self
-            .scores
-            .get(&peer)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(delta)
-            .max(min_score);
+        let prev_sock = self.scores.get(&peer).copied().unwrap_or(0);
+        let next_sock = if delta < 0 && prev_sock <= min_score {
+            prev_sock
+        } else {
+            prev_sock.saturating_add(delta).max(min_score)
+        };
         self.scores.insert(peer, next_sock);
 
-        let ip = canonical_ip(peer.ip());
+        let ip = conn_rate_limit_ip(peer.ip());
         let effective = if ip.is_loopback() {
             next_sock
         } else {
@@ -100,13 +100,12 @@ impl PeerTable {
                     self.ip_scores.remove(&evict);
                 }
             }
-            let next_ip = self
-                .ip_scores
-                .get(&ip)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(delta)
-                .max(min_score);
+            let prev_ip = self.ip_scores.get(&ip).copied().unwrap_or(0);
+            let next_ip = if delta < 0 && prev_ip <= min_score {
+                prev_ip
+            } else {
+                prev_ip.saturating_add(delta).max(min_score)
+            };
             self.ip_scores.insert(ip, next_ip);
             next_sock.min(next_ip)
         };

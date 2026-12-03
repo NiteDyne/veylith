@@ -188,6 +188,22 @@ impl FileLedgerStore {
         Ok(Vec::new())
     }
 
+    fn acquire_process_lock(&self, lock_name: &str) -> Result<fs::File, StorageError> {
+        fs::create_dir_all(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(self.dir.join(lock_name))
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.lock().map_err(|e| StorageError::Io(e.to_string()))?;
+        Ok(file)
+    }
+
     /// Returns the root directory of this store.
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -199,6 +215,7 @@ impl FileLedgerStore {
             .ledger_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("ledger store lock poisoned")))?;
+        let _proc_lock = self.acquire_process_lock(".ledger.lock")?;
         if !self.state_file_path().exists() {
             return self.save_ledger_locked(ledger);
         }
@@ -336,7 +353,7 @@ impl FileLedgerStore {
                     "WAL accumulator root mismatch",
                 )));
             }
-            replayed = replayed.saturating_add(txs.len());
+            replayed = replayed.saturating_add(txs.len().max(1));
         }
         if let Some(valid_len) = truncated_at {
             let wal_file = OpenOptions::new()
@@ -470,6 +487,7 @@ impl LedgerStore for FileLedgerStore {
             .ledger_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("ledger store lock poisoned")))?;
+        let _proc_lock = self.acquire_process_lock(".ledger.lock")?;
         self.save_ledger_locked(ledger)
     }
 
@@ -482,6 +500,11 @@ impl LedgerStore for FileLedgerStore {
             .ledger_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("ledger store lock poisoned")))?;
+        if !self.dir.exists() {
+            self.wal_txs_since_checkpoint.store(0, Ordering::Release);
+            return Ok(None);
+        }
+        let _proc_lock = self.acquire_process_lock(".ledger.lock")?;
         let final_path = self.state_file_path();
         let (mut ledger, cleared_wal_blake3_hex) = if final_path.exists() {
             self.load_and_verify_path(&final_path)?
@@ -531,6 +554,7 @@ impl LedgerStore for FileLedgerStore {
             .signed_rounds_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("signed rounds lock poisoned")))?;
+        let _proc_lock = self.acquire_process_lock(".signed_rounds.lock")?;
         let mut records = self.load_signed_round_records()?;
         if let Some(existing) = records
             .iter()
@@ -571,6 +595,10 @@ impl LedgerStore for FileLedgerStore {
             .signed_rounds_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("signed rounds lock poisoned")))?;
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+        let _proc_lock = self.acquire_process_lock(".signed_rounds.lock")?;
         let records = self.load_signed_round_records()?;
         Ok(records
             .into_iter()
@@ -584,6 +612,7 @@ impl LedgerStore for FileLedgerStore {
             .consensus_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("consensus store lock poisoned")))?;
+        let _proc_lock = self.acquire_process_lock(".consensus.lock")?;
         let mac = hash32(b"veylith.storage.file.consensus_state.v1", &[bytes]);
         let mut framed = Vec::with_capacity(32 + bytes.len());
         framed.extend_from_slice(&mac);
@@ -602,12 +631,16 @@ impl LedgerStore for FileLedgerStore {
             .consensus_lock
             .lock()
             .map_err(|_| StorageError::Io(String::from("consensus store lock poisoned")))?;
+        if !self.dir.exists() {
+            return Ok(None);
+        }
+        let _proc_lock = self.acquire_process_lock(".consensus.lock")?;
         let final_path = self.consensus_state_file_path();
         let bak_path = self.dir.join("consensus_state.bin.bak");
-        let path = if final_path.exists() {
-            final_path
+        let (path, recovered_from_bak) = if final_path.exists() {
+            (final_path.clone(), false)
         } else if bak_path.exists() {
-            bak_path
+            (bak_path.clone(), true)
         } else {
             return Ok(None);
         };
@@ -627,6 +660,9 @@ impl LedgerStore for FileLedgerStore {
         let expected = hash32(b"veylith.storage.file.consensus_state.v1", &[payload]);
         if !ct_eq_32(&expected, &mac) {
             return Err(StorageError::ChecksumMismatch);
+        }
+        if recovered_from_bak {
+            fs::rename(&bak_path, &final_path).map_err(|e| StorageError::Io(e.to_string()))?;
         }
         Ok(Some(payload.to_vec()))
     }

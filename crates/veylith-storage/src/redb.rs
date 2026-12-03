@@ -107,7 +107,7 @@ pub(crate) struct RedbSignedHeaderV2 {
 }
 
 #[derive(Serialize, Deserialize)]
-struct RedbHeaderBody {
+pub(crate) struct RedbHeaderBody {
     version: u32,
     genesis: GenesisAllocation,
     restitution: RestitutionVault,
@@ -153,13 +153,13 @@ struct RedbHeaderBody {
     nullifiers_hash: [u8; 32],
     valid_roots_hash: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    valid_roots_order_hash: Option<[u8; 32]>,
+    pub(crate) valid_roots_order_hash: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct RedbSignedHeader {
-    body: RedbHeaderBody,
-    mac: [u8; 32],
+pub(crate) struct RedbSignedHeader {
+    pub(crate) body: RedbHeaderBody,
+    pub(crate) mac: [u8; 32],
 }
 
 fn map_redb_err<E: fmt::Display>(err: E) -> StorageError {
@@ -178,7 +178,7 @@ pub(crate) fn hash_sorted_hashes(domain: &[u8], items: &HashSet<[u8; 32]>) -> [u
     hasher.finalize32()
 }
 
-fn compute_redb_header_mac(body: &RedbHeaderBody) -> Result<[u8; 32], StorageError> {
+pub(crate) fn compute_redb_header_mac(body: &RedbHeaderBody) -> Result<[u8; 32], StorageError> {
     let body_bytes =
         serde_json::to_vec(body).map_err(|e| StorageError::Serialization(e.to_string()))?;
     Ok(hash32(b"veylith.storage.redb.header.v1", &[&body_bytes]))
@@ -675,16 +675,31 @@ impl LedgerStore for RedbLedgerStore {
                 ordered
             }
             None => {
-                let mut ordered: Vec<[u8; 32]> = root_set
-                    .iter()
-                    .copied()
-                    .filter(|r| *r != header.accumulator_root)
-                    .collect();
-                ordered.sort();
-                if root_set.contains(&header.accumulator_root) {
-                    ordered.push(header.accumulator_root);
+                // Legacy V2 stores lacked valid_roots_order; reconstruct strict chronological order
+                // by replaying committed_outputs through MerkleAccumulator.
+                let mut acc = veylith_crypto::MerkleAccumulator::default();
+                let mut produced_counts: std::collections::HashMap<[u8; 32], usize> =
+                    std::collections::HashMap::with_capacity(
+                        committed_outputs.len().saturating_add(1),
+                    );
+                produced_counts.insert(acc.root(), 0);
+                for (idx, item) in committed_outputs.iter().enumerate() {
+                    acc.append(item.output.commitment_hash);
+                    produced_counts.insert(acc.root(), idx + 1);
                 }
-                ordered
+                let mut ordered_with_count: Vec<(usize, [u8; 32])> =
+                    Vec::with_capacity(root_set.len());
+                for root in &root_set {
+                    let Some(&count) = produced_counts.get(root) else {
+                        return Err(StorageError::ChecksumMismatch);
+                    };
+                    ordered_with_count.push((count, *root));
+                }
+                ordered_with_count.sort_by_key(|(count, _)| *count);
+                ordered_with_count
+                    .into_iter()
+                    .map(|(_, root)| root)
+                    .collect()
             }
         };
 

@@ -672,11 +672,12 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
                     );
                 }
             };
+            let weight = tx_verify_weight(&tx);
             {
                 let Ok(mut guard) = engine.write() else {
                     return RpcReply::poisoned_lock();
                 };
-                if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
+                if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, weight) {
                     return RpcReply::from_engine_err(status, msg);
                 }
             }

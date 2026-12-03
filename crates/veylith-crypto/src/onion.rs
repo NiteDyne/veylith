@@ -541,7 +541,7 @@ pub fn peel_onion_packet(
         <[u8; HOP_SLOT_BYTES]>::try_from(&decrypted_route[..HOP_SLOT_BYTES])
             .map_err(|_| OnionError::InvalidHopFormat)?,
     );
-    let mut next_payload = pkt.payload.clone();
+    let mut next_payload = Zeroizing::new(pkt.payload.clone());
     stream_xor(
         &keys.payload_key,
         b"veylith.onion.payload.v1",
@@ -580,6 +580,7 @@ pub fn peel_onion_packet(
             let mut next_routing = [0u8; ONION_ROUTING_BYTES];
             next_routing.copy_from_slice(&decrypted_route[HOP_SLOT_BYTES..]);
             let next_ephem = (keys.blind * ephem_pt).compress().to_bytes();
+            let fwd_payload = std::mem::take(&mut *next_payload);
 
             Ok(OnionPeelResult::Forward {
                 next_addr: addr_str,
@@ -588,7 +589,7 @@ pub fn peel_onion_packet(
                     ephem_pk: next_ephem,
                     mac: next_mac,
                     routing_info: next_routing,
-                    payload: next_payload,
+                    payload: fwd_payload,
                 }),
                 replay_tag: keys.replay_tag,
             })

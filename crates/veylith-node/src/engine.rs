@@ -1,6 +1,6 @@
 //! Core stateful VeyDAG + Ledger validator node engine and persistence helpers.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -677,6 +677,14 @@ pub fn load_or_generate_onion_key(data_dir: Option<&Path>) -> Result<OnionKeypai
     Ok(key)
 }
 
+type CheckpointBundleParts = (
+    CheckpointStateSummary,
+    LedgerSnapshot,
+    Vec<DagHeader>,
+    [u8; 32],
+    [u8; 32],
+);
+
 /// Stateful 4-validator VeyDAG + Ledger devnet/testnet engine.
 pub struct NodeEngine {
     rng: DeterministicRng,
@@ -1101,10 +1109,26 @@ impl NodeEngine {
         self.mode
     }
 
+    fn sync_p2p_committee_keys(&self) {
+        if let Some(ref p2p) = self.p2p {
+            let mut keys: HashSet<[u8; 32]> = self.dag.committee.keys().copied().collect();
+            for v in &self.validators {
+                keys.insert(v.burn_commitment);
+            }
+            for bond in self.ledger.validator_bonds.values() {
+                if !bond.slashed {
+                    keys.insert(bond.burn_commitment);
+                }
+            }
+            p2p.set_committee_keys(keys);
+        }
+    }
+
     /// Attaches a live `veylith-net` P2P node for Dandelion++ transaction gossip.
     pub fn attach_p2p(&mut self, p2p: Arc<P2pNode>) {
         p2p.set_epoch(self.epoch);
         self.p2p = Some(p2p);
+        self.sync_p2p_committee_keys();
     }
 
     /// Configures the persistent `<data-dir>/peers.json` path updated by `spawn_p2p_sync_loop`.
@@ -1197,22 +1221,28 @@ impl NodeEngine {
     }
 
     #[allow(clippy::type_complexity)]
-    fn checkpoint_bundle_parts(
-        &self,
-    ) -> Result<
-        (
-            CheckpointStateSummary,
-            LedgerSnapshot,
-            Vec<DagHeader>,
-            [u8; 32],
-            [u8; 32],
-        ),
-        String,
-    > {
+    fn dag_quorum_next_round(dag: &VeyDag) -> u64 {
+        let mut authors_per_round: BTreeMap<u64, HashSet<[u8; 32]>> = BTreeMap::new();
+        for hdr in dag.headers_by_digest.values() {
+            authors_per_round
+                .entry(hdr.round)
+                .or_default()
+                .insert(hdr.author_burn_commitment);
+        }
+        authors_per_round
+            .iter()
+            .rev()
+            .find(|(_, authors)| authors.len() >= dag.quorum())
+            .and_then(|(round, _)| round.checked_add(1))
+            .unwrap_or(0)
+    }
+
+    fn checkpoint_bundle_parts(&self) -> Result<CheckpointBundleParts, String> {
         let snapshot = self.ledger.to_snapshot();
+        let quorum_next_round = Self::dag_quorum_next_round(&self.dag);
         let summary = CheckpointStateSummary {
             epoch: self.epoch,
-            next_round: self.next_round,
+            next_round: quorum_next_round,
             epoch_rounds: self.epoch_rounds,
             accumulator_root: self.ledger.accumulator.root(),
             poseidon2_root: self.ledger.poseidon2_accumulator.root(),
@@ -1225,7 +1255,12 @@ impl NodeEngine {
             executed_anchor_count: self.executed_anchor_count,
             last_wave_cert: self.last_wave_cert.clone(),
         };
-        let mut dag_headers: Vec<DagHeader> = self.dag.all_headers().cloned().collect();
+        let mut dag_headers: Vec<DagHeader> = self
+            .dag
+            .all_headers()
+            .filter(|h| h.round < quorum_next_round)
+            .cloned()
+            .collect();
         dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
         let max_dag_headers = (self.epoch_rounds as usize)
             .saturating_mul(self.dag.committee.len())
@@ -1618,32 +1653,49 @@ impl NodeEngine {
         )?;
         let mut dag = VeyDag::new(bundle.summary.epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("checkpoint DAG init failed: {e}"))?;
-        if bundle.attestations.len() > dag.committee.len() {
-            return Err(format!(
-                "checkpoint attestation count {} exceeds committee size {}",
-                bundle.attestations.len(),
-                dag.committee.len()
+        if bundle.summary.epoch == self.epoch && dag.committee != self.dag.committee {
+            return Err(String::from(
+                "same-epoch checkpoint committee mismatches trusted local committee",
             ));
         }
-        let active_committee_burns: HashSet<[u8; 32]> = dag
-            .committee
-            .keys()
-            .copied()
-            .filter(|burn| {
-                !verified_ledger
+        let max_attestations = self.dag.committee.len().saturating_add(dag.committee.len());
+        if bundle.attestations.len() > max_attestations {
+            return Err(format!(
+                "checkpoint attestation count {} exceeds committee bound {max_attestations}",
+                bundle.attestations.len()
+            ));
+        }
+        let is_slashed_anywhere = |burn: &[u8; 32]| -> bool {
+            verified_ledger
+                .stakes
+                .iter()
+                .any(|s| s.burn_commitment == *burn && s.slashed)
+                || self
+                    .ledger
                     .stakes
                     .iter()
                     .any(|s| s.burn_commitment == *burn && s.slashed)
-                    && !self
-                        .ledger
-                        .stakes
-                        .iter()
-                        .any(|s| s.burn_commitment == *burn && s.slashed)
-            })
+        };
+        let local_active_burns: HashSet<[u8; 32]> = self
+            .dag
+            .committee
+            .keys()
+            .copied()
+            .filter(|burn| !is_slashed_anywhere(burn))
+            .collect();
+        let imported_active_burns: HashSet<[u8; 32]> = dag
+            .committee
+            .keys()
+            .copied()
+            .filter(|burn| !is_slashed_anywhere(burn))
             .collect();
         let mut seen_attestation_signers = HashSet::with_capacity(bundle.attestations.len());
+        let mut local_quorum_count = 0usize;
+        let mut imported_quorum_count = 0usize;
         for att in &bundle.attestations {
-            if !active_committee_burns.contains(&att.validator_burn_commitment) {
+            let in_local = local_active_burns.contains(&att.validator_burn_commitment);
+            let in_imported = imported_active_burns.contains(&att.validator_burn_commitment);
+            if !in_local && !in_imported {
                 return Err(String::from(
                     "checkpoint attestation from unknown or slashed validator",
                 ));
@@ -1663,11 +1715,22 @@ impl NodeEngine {
                     "invalid validator Schnorr attestation in checkpoint bundle",
                 ));
             }
+            if in_local {
+                local_quorum_count += 1;
+            }
+            if in_imported {
+                imported_quorum_count += 1;
+            }
         }
-        if seen_attestation_signers.len() < dag.quorum() {
+        if local_quorum_count < self.dag.quorum() {
             return Err(format!(
-                "insufficient checkpoint quorum attestations: got {}, need {}",
-                seen_attestation_signers.len(),
+                "insufficient checkpoint quorum attestations from trusted local committee: got {local_quorum_count}, need {}",
+                self.dag.quorum()
+            ));
+        }
+        if imported_quorum_count < dag.quorum() {
+            return Err(format!(
+                "insufficient checkpoint quorum attestations from imported committee: got {imported_quorum_count}, need {}",
                 dag.quorum()
             ));
         }
@@ -1682,18 +1745,6 @@ impl NodeEngine {
         }
         let mut dag_headers = bundle.dag_headers;
         dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
-        let derived_next_round = dag_headers
-            .iter()
-            .map(|h| h.round)
-            .max()
-            .and_then(|r| r.checked_add(1))
-            .unwrap_or(0);
-        if bundle.summary.next_round != derived_next_round {
-            return Err(format!(
-                "checkpoint next_round {} mismatches verified DAG frontier {derived_next_round}",
-                bundle.summary.next_round
-            ));
-        }
         for hdr in dag_headers {
             if hdr.epoch != bundle.summary.epoch || hdr.round >= self.epoch_rounds {
                 return Err(String::from(
@@ -1703,6 +1754,15 @@ impl NodeEngine {
             let _ = dag
                 .insert_header(hdr)
                 .map_err(|e| format!("checkpoint DAG header verification failed: {e}"))?;
+        }
+        // Compute highest round certified by >= quorum distinct committee authors so a single
+        // Byzantine validator cannot inject an uncertified frontier header to skip a round.
+        let quorum_next_round = Self::dag_quorum_next_round(&dag);
+        if bundle.summary.next_round != quorum_next_round {
+            return Err(format!(
+                "checkpoint next_round {} mismatches verified DAG frontier {quorum_next_round}",
+                bundle.summary.next_round
+            ));
         }
 
         let mut imported_executed_rounds = BTreeSet::new();
@@ -1745,11 +1805,17 @@ impl NodeEngine {
             None
         };
 
+        self.faucet_next_nonce = self
+            .faucet_key
+            .as_ref()
+            .and_then(|fk| verified_ledger.transparent_accounts.get(&fk.public_key()))
+            .map(|a| a.nonce)
+            .unwrap_or(0);
         self.ledger = verified_ledger;
         self.dag = dag;
         self.epoch = bundle.summary.epoch;
-        self.next_round = derived_next_round;
-        self.confirm_until_round = derived_next_round;
+        self.next_round = quorum_next_round;
+        self.confirm_until_round = quorum_next_round;
         if let Some(map) = reloaded_signed_rounds {
             self.signed_rounds = map;
         }
@@ -1774,6 +1840,7 @@ impl NodeEngine {
         if let Some(ref p2p) = self.p2p {
             p2p.set_epoch(self.epoch);
         }
+        self.sync_p2p_committee_keys();
         if let Some(s) = &self.store {
             s.save_ledger(&self.ledger)
                 .map_err(|e| format!("failed persisting imported checkpoint ledger: {e}"))?;
@@ -3061,6 +3128,7 @@ impl NodeEngine {
         if let Some(ref p2p) = self.p2p {
             p2p.set_epoch(self.epoch);
         }
+        self.sync_p2p_committee_keys();
         Ok(())
     }
 
@@ -3325,6 +3393,18 @@ impl NodeEngine {
             let mut next_deferred = Vec::new();
             for hdr in queue {
                 if hdr.epoch == self.epoch + 1 && hdr.round < self.epoch_rounds {
+                    let known_author =
+                        self.dag.committee.contains_key(&hdr.author_burn_commitment)
+                            || self
+                                .validators
+                                .iter()
+                                .any(|v| v.burn_commitment == hdr.author_burn_commitment)
+                            || self.ledger.validator_bonds.values().any(|b| {
+                                !b.slashed && b.burn_commitment == hdr.author_burn_commitment
+                            });
+                    if !known_author {
+                        continue;
+                    }
                     let digest = hdr.digest();
                     if !self
                         .pending_next_epoch_headers
@@ -3358,8 +3438,13 @@ impl NodeEngine {
                             if let Ok(digest) = Self::tx_digest(vtx.tx()) {
                                 self.store_pending_tx(digest, vtx);
                                 self.enqueue_mempool_digest(digest);
-                                self.confirm_until_round =
-                                    self.confirm_until_round.max((self.next_round + 4).min(cap));
+                                let f = self.dag.committee.len().saturating_sub(1) / 3;
+                                let horizon = ((f as u64).saturating_add(1))
+                                    .saturating_mul(veylith_consensus::WAVE_ROUNDS)
+                                    .saturating_add(2);
+                                self.confirm_until_round = self
+                                    .confirm_until_round
+                                    .max(self.next_round.saturating_add(horizon).min(cap));
                                 slash_txs.push(evidence.slash_tx);
                             }
                         }
@@ -4098,6 +4183,16 @@ impl NodeEngine {
                     .get(&from_pk)
                     .map(|a| a.nonce)
                     .unwrap_or(0);
+                let has_pending_faucet_tx = self.pending_verified_txs.values().any(|vtx| {
+                    matches!(
+                        vtx.tx(),
+                        VeyTx::Shield { from_pubkey, .. } | VeyTx::Transparent { from_pubkey, .. }
+                        if *from_pubkey == from_pk
+                    )
+                });
+                if !has_pending_faucet_tx {
+                    self.faucet_next_nonce = ledger_nonce;
+                }
                 let nonce = ledger_nonce.max(self.faucet_next_nonce);
                 let binding = compute_shield_tx_binding(
                     anchor,

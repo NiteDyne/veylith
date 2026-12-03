@@ -307,6 +307,11 @@ impl<'de> Deserialize<'de> for Poseidon2Accumulator {
         if raw.levels.is_empty() {
             return Ok(Self { levels: Vec::new() });
         }
+        if raw.levels.len() > usize::BITS as usize {
+            return Err(serde::de::Error::custom(
+                "Poseidon2Accumulator depth exceeds maximum binary tree height",
+            ));
+        }
         if raw.levels[0].is_empty() {
             return Err(serde::de::Error::custom(
                 "Poseidon2Accumulator leaf level cannot be empty when levels is non-empty",
@@ -317,11 +322,27 @@ impl<'de> Deserialize<'de> for Poseidon2Accumulator {
                 "Poseidon2Accumulator root level must contain exactly 1 node",
             ));
         }
+        let empty_node = empty_poseidon2_node();
         for d in 0..raw.levels.len() - 1 {
-            if raw.levels[d + 1].len() != raw.levels[d].len().div_ceil(2) {
+            if raw.levels[d].len() <= 1
+                || raw.levels[d + 1].len() != raw.levels[d].len().div_ceil(2)
+            {
                 return Err(serde::de::Error::custom(
                     "Poseidon2Accumulator level lengths violate binary tree invariants",
                 ));
+            }
+            for (p_idx, expected_parent) in raw.levels[d + 1].iter().enumerate() {
+                let left = raw.levels[d][p_idx * 2];
+                let right = raw.levels[d]
+                    .get(p_idx * 2 + 1)
+                    .copied()
+                    .unwrap_or(empty_node);
+                let actual = poseidon2_hash_bytes(b"veylith.poseidon2.node.v1", &[&left, &right]);
+                if actual != *expected_parent {
+                    return Err(serde::de::Error::custom(
+                        "Poseidon2Accumulator parent hash mismatches child nodes",
+                    ));
+                }
             }
         }
         Ok(Self { levels: raw.levels })
@@ -443,5 +464,71 @@ mod tests {
         assert_eq!(Goldilocks(GOLDILOCKS_MODULUS).inv(), None);
         let inv = unreduced.inv().expect("non-zero inverse");
         assert_eq!(reduced * inv, Goldilocks::ONE);
+    }
+
+    #[test]
+    fn poseidon2_accumulator_deserialize_rejects_trailing_singleton_and_forged_parent() {
+        use serde::de::value::{Error as DeError, SeqDeserializer};
+        use serde::de::{Deserialize, MapAccess};
+
+        struct LevelsMap(Option<Vec<Vec<[u8; 32]>>>);
+        impl<'de> MapAccess<'de> for LevelsMap {
+            type Error = DeError;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                if self.0.is_some() {
+                    seed.deserialize(serde::de::value::StrDeserializer::new("levels"))
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let lvls = self.0.take().unwrap();
+                let seq = SeqDeserializer::new(lvls.into_iter().map(|lvl| {
+                    SeqDeserializer::new(
+                        lvl.into_iter().map(|b| SeqDeserializer::new(b.into_iter())),
+                    )
+                }));
+                seed.deserialize(seq)
+            }
+        }
+        struct AccDe(Vec<Vec<[u8; 32]>>);
+        impl<'de> serde::Deserializer<'de> for AccDe {
+            type Error = DeError;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(LevelsMap(Some(self.0)))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+                option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let mut acc = Poseidon2Accumulator::default();
+        acc.append([0x11; 32]);
+        let leaf0 = acc.levels[0][0];
+        let bogus_parent = poseidon2_hash_bytes(
+            b"veylith.poseidon2.node.v1",
+            &[&leaf0, &empty_poseidon2_node()],
+        );
+        assert!(
+            Poseidon2Accumulator::deserialize(AccDe(vec![vec![leaf0], vec![bogus_parent]]))
+                .is_err()
+        );
+
+        acc.append([0x22; 32]);
+        assert!(Poseidon2Accumulator::deserialize(AccDe(acc.levels.clone())).is_ok());
+        let mut forged = acc.levels.clone();
+        forged[1][0][0] ^= 0xFF;
+        assert!(Poseidon2Accumulator::deserialize(AccDe(forged)).is_err());
     }
 }

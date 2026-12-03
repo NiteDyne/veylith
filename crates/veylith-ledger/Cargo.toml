@@ -6,11 +6,9 @@ license.workspace = true
 
 [dependencies]
 curve25519-dalek.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 veylith-crypto.workspace = true
-
-[dev-dependencies]
-rand_core.workspace = true
 
 [lints]
 workspace = true

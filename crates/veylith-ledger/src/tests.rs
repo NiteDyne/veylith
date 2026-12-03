@@ -3316,50 +3316,7 @@ fn pool_freeze_and_pq_recovery_bounds() {
         .unwrap();
 
     let total_shielded = ledger.shielded_pool_motes;
-    let alice_seed = [0xAAu8; 32];
-    let bob_seed = [0xBBu8; 32];
-    let alice_amt = 600 * MOTES_PER_VYLT;
-    let bob_amt = total_shielded - alice_amt;
-    let alice_cm = compute_pq_recovery_commitment(&alice_seed, &alice_t.public_key(), alice_amt);
-    let bob_cm = compute_pq_recovery_commitment(&bob_seed, &bob_t.public_key(), bob_amt);
-
-    let alice_nf = [0xA1u8; 32];
-    let bob_nf = [0xB2u8; 32];
-
-    // Pre-freeze: recovery fails; invalid / over-cap / duplicate registrations fail.
-    assert_eq!(
-        ledger.recover_frozen_shielded_note(&alice_seed, alice_t.public_key(), alice_amt),
-        Err(LedgerError::ShieldedPoolNotFrozen)
-    );
-    assert_eq!(
-        ledger.register_pq_recovery_commitment([0u8; 32], alice_nf, alice_amt),
-        Err(LedgerError::InvalidRecoveryCommitment)
-    );
-    assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, [0u8; 32], alice_amt),
-        Err(LedgerError::InvalidRecoveryCommitment)
-    );
-    assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, alice_nf, 0),
-        Err(LedgerError::ZeroAmount)
-    );
-    assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, alice_nf, total_shielded + 1),
-        Err(LedgerError::ShieldedPoolUnderflow)
-    );
-
-    ledger
-        .register_pq_recovery_commitment(alice_cm, alice_nf, alice_amt)
-        .unwrap();
-    assert_eq!(
-        ledger.register_pq_recovery_commitment(alice_cm, alice_nf, alice_amt),
-        Err(LedgerError::DuplicateRecoveryCommitment)
-    );
-    ledger
-        .register_pq_recovery_commitment(bob_cm, bob_nf, bob_amt)
-        .unwrap();
-
-    // Build pre-freeze RingShielded and Unshield txs over Bob's note (index 1) to test post-freeze rejection.
+    // Unspent notes are index 1 (Bob's note) and index 3 (Decoy's unshield change note).
     let bob_indexed = ledger.committed_outputs[1].clone();
     let (bob_sk, bob_sh) = bob.recover_output(&bob_indexed.output.stealth).unwrap();
     let bob_plain = decrypt_note_memo(
@@ -3368,6 +3325,104 @@ fn pool_freeze_and_pq_recovery_bounds() {
         &bob_indexed.output.memo,
     )
     .unwrap();
+    let chg_indexed = ledger.committed_outputs[3].clone();
+    let (chg_sk, chg_sh) = decoy.recover_output(&chg_indexed.output.stealth).unwrap();
+    let chg_plain = decrypt_note_memo(
+        chg_sh,
+        &chg_indexed.output.stealth,
+        &chg_indexed.output.memo,
+    )
+    .unwrap();
+    let alice_seed = [0xAAu8; 32];
+    let bob_seed = [0xBBu8; 32];
+    let alice_amt = bob_plain.value_motes;
+    let bob_amt = chg_plain.value_motes;
+    assert_eq!(alice_amt + bob_amt, total_shielded);
+    let alice_cm = compute_pq_recovery_commitment(&alice_seed, &alice_t.public_key(), alice_amt);
+    let bob_cm = compute_pq_recovery_commitment(&bob_seed, &bob_t.public_key(), bob_amt);
+
+    let reg_anchor = ledger.accumulator.root();
+    let alice_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        reg_anchor,
+        1,
+        &bob_indexed.output,
+        bob_sk,
+        bob_plain.blinding,
+        ledger.accumulator.prove(1).unwrap(),
+        alice_cm,
+        alice_amt,
+    );
+    let bob_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        reg_anchor,
+        3,
+        &chg_indexed.output,
+        chg_sk,
+        chg_plain.blinding,
+        ledger.accumulator.prove(3).unwrap(),
+        bob_cm,
+        bob_amt,
+    );
+
+    // Pre-freeze: recovery fails; invalid / inflated / wrong-owner / duplicate registrations fail.
+    assert_eq!(
+        ledger.recover_frozen_shielded_note(&alice_seed, alice_t.public_key(), alice_amt),
+        Err(LedgerError::ShieldedPoolNotFrozen)
+    );
+    assert_eq!(
+        ledger.register_pq_recovery_commitment([0u8; 32], alice_amt, &alice_proof),
+        Err(LedgerError::InvalidRecoveryCommitment)
+    );
+    assert_eq!(
+        ledger.register_pq_recovery_commitment(alice_cm, 0, &alice_proof),
+        Err(LedgerError::ZeroAmount)
+    );
+    // Inflated amount fails value opening proof!
+    let inflated_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        reg_anchor,
+        1,
+        &bob_indexed.output,
+        bob_sk,
+        bob_plain.blinding,
+        ledger.accumulator.prove(1).unwrap(),
+        alice_cm,
+        alice_amt + 1,
+    );
+    assert_eq!(
+        ledger.register_pq_recovery_commitment(alice_cm, alice_amt + 1, &inflated_proof),
+        Err(LedgerError::InvalidBalanceProof)
+    );
+    // Forged ownership with wrong spend key fails spend authorization!
+    let wrong_owner_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        reg_anchor,
+        1,
+        &bob_indexed.output,
+        chg_sk,
+        bob_plain.blinding,
+        ledger.accumulator.prove(1).unwrap(),
+        alice_cm,
+        alice_amt,
+    );
+    assert_eq!(
+        ledger.register_pq_recovery_commitment(alice_cm, alice_amt, &wrong_owner_proof),
+        Err(LedgerError::InvalidSpendAuthorization)
+    );
+
+    ledger
+        .register_pq_recovery_commitment(alice_cm, alice_amt, &alice_proof)
+        .unwrap();
+    assert_eq!(
+        ledger.register_pq_recovery_commitment(alice_cm, alice_amt, &alice_proof),
+        Err(LedgerError::DuplicateRecoveryCommitment)
+    );
+    ledger
+        .register_pq_recovery_commitment(bob_cm, bob_amt, &bob_proof)
+        .unwrap();
+
+    // Build pre-freeze RingShielded and Unshield txs over Bob's note (index 1) to test post-freeze rejection.
     let anchor = ledger.accumulator.root();
     let ring_indices = vec![1u64, 2u64];
     let ring: Vec<RingMember> = ring_indices
@@ -3454,7 +3509,7 @@ fn pool_freeze_and_pq_recovery_bounds() {
         Err(LedgerError::ShieldedPoolFrozen)
     );
     assert_eq!(
-        ledger.register_pq_recovery_commitment([0xCC; 32], [0xC3; 32], 1),
+        ledger.register_pq_recovery_commitment([0xCC; 32], 1, &alice_proof),
         Err(LedgerError::ShieldedPoolFrozen)
     );
 
@@ -3542,47 +3597,84 @@ fn pool_freeze_and_pq_recovery_bounds() {
     // Draining beyond remaining frozen_pool_cap_motes fails with ShieldedPoolUnderflow.
     let mut cap_ledger = LedgerState::bootstrap(100_000_000, [8u8; 32]).unwrap();
     let cap_alice = StealthKeypair::generate(&mut rng);
-    let (ca_st, ca_sh) =
+    let cap_bob = StealthKeypair::generate(&mut rng);
+    let (ca_st1, ca_sh1) =
         derive_stealth_output(&cap_alice.address(), random_scalar(&mut rng), 0).unwrap();
-    let ca_b = random_scalar(&mut rng);
-    let ca_amt = 100 * MOTES_PER_VYLT;
-    let (ca_cm, ca_rp) = RangeProof64::prove(&mut rng, ca_amt, ca_b);
-    let ca_note = ShieldedOutput::new(
-        ca_st,
-        ca_cm,
-        ca_rp,
-        encrypt_note_memo(ca_sh, &ca_st, ca_amt, ca_b, "cap-test"),
+    let ca_b1 = random_scalar(&mut rng);
+    let ca_amt1 = 60 * MOTES_PER_VYLT;
+    let (ca_cm1, ca_rp1) = RangeProof64::prove(&mut rng, ca_amt1, ca_b1);
+    let ca_note1 = ShieldedOutput::new(
+        ca_st1,
+        ca_cm1,
+        ca_rp1,
+        encrypt_note_memo(ca_sh1, &ca_st1, ca_amt1, ca_b1, "cap-1"),
+    );
+    let (ca_st2, ca_sh2) =
+        derive_stealth_output(&cap_bob.address(), random_scalar(&mut rng), 1).unwrap();
+    let ca_b2 = random_scalar(&mut rng);
+    let ca_amt2 = 40 * MOTES_PER_VYLT;
+    let (ca_cm2, ca_rp2) = RangeProof64::prove(&mut rng, ca_amt2, ca_b2);
+    let ca_note2 = ShieldedOutput::new(
+        ca_st2,
+        ca_cm2,
+        ca_rp2,
+        encrypt_note_memo(ca_sh2, &ca_st2, ca_amt2, ca_b2, "cap-2"),
     );
     let ca_a = cap_ledger.accumulator.root();
     let ca_bind = compute_tx_binding(
         1,
         ca_a,
-        ca_amt + fee,
+        ca_amt1 + ca_amt2 + fee,
         0,
         fee,
         &[],
-        &[ca_note.commitment_hash],
+        &[ca_note1.commitment_hash, ca_note2.commitment_hash],
     );
     cap_ledger
         .apply_tx(&VeyTx::Mixed {
             anchor_root: ca_a,
-            transparent_in_motes: ca_amt + fee,
+            transparent_in_motes: ca_amt1 + ca_amt2 + fee,
             transparent_out_motes: 0,
             shielded_inputs: vec![],
-            shielded_outputs: vec![ca_note],
+            shielded_outputs: vec![ca_note1.clone(), ca_note2.clone()],
             fee_motes: fee,
-            excess_proof: prove_blinding_excess(&mut rng, ca_b, &ca_bind),
+            excess_proof: prove_blinding_excess(&mut rng, ca_b1 + ca_b2, &ca_bind),
         })
         .unwrap();
     let seed1 = [0x12u8; 32];
     let seed2 = [0x34u8; 32];
-    let cm1 = compute_pq_recovery_commitment(&seed1, &alice_t.public_key(), 60 * MOTES_PER_VYLT);
-    let cm2 = compute_pq_recovery_commitment(&seed2, &bob_t.public_key(), 40 * MOTES_PER_VYLT);
+    let cm1 = compute_pq_recovery_commitment(&seed1, &alice_t.public_key(), ca_amt1);
+    let cm2 = compute_pq_recovery_commitment(&seed2, &bob_t.public_key(), ca_amt2);
+    let (cap_sk1, _) = cap_alice.recover_output(&ca_note1.stealth).unwrap();
+    let (cap_sk2, _) = cap_bob.recover_output(&ca_note2.stealth).unwrap();
+    let cap_anchor = cap_ledger.accumulator.root();
+    let cap_proof1 = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        cap_anchor,
+        0,
+        &ca_note1,
+        cap_sk1,
+        ca_b1,
+        cap_ledger.accumulator.prove(0).unwrap(),
+        cm1,
+        ca_amt1,
+    );
+    let cap_proof2 = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        cap_anchor,
+        1,
+        &ca_note2,
+        cap_sk2,
+        ca_b2,
+        cap_ledger.accumulator.prove(1).unwrap(),
+        cm2,
+        ca_amt2,
+    );
     cap_ledger
-        .register_pq_recovery_commitment(cm1, [0xD1; 32], 60 * MOTES_PER_VYLT)
+        .register_pq_recovery_commitment(cm1, ca_amt1, &cap_proof1)
         .unwrap();
     cap_ledger
-        .register_pq_recovery_commitment(cm2, [0xD2; 32], 40 * MOTES_PER_VYLT)
+        .register_pq_recovery_commitment(cm2, ca_amt2, &cap_proof2)
         .unwrap();
     // Pre-freeze unshielding below registered total_committed_recovery_motes fails with ShieldedPoolUnderflow.
     assert_eq!(
@@ -4038,7 +4130,7 @@ fn pq_recovery_nullifier_revocation_blocks_double_spend_and_deadlock() {
         seeded.push((owner.1, blind));
     }
 
-    // Bind Alice's PQ recovery commitment to her note's canonical nullifier.
+    // Bind Alice's PQ recovery commitment to her note's canonical nullifier with ownership + opening proof.
     let (alice_sk, _) = alice
         .recover_output(&ledger.committed_outputs[0].output.stealth)
         .unwrap();
@@ -4046,20 +4138,42 @@ fn pq_recovery_nullifier_revocation_blocks_double_spend_and_deadlock() {
     let alice_seed = [0xAA; 32];
     let alice_amt = seeded[0].0;
     let alice_cm = compute_pq_recovery_commitment(&alice_seed, &alice_t.public_key(), alice_amt);
+    let reg_anchor = ledger.accumulator.root();
+    let alice_reg_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        reg_anchor,
+        0,
+        &ledger.committed_outputs[0].output,
+        alice_sk,
+        seeded[0].1,
+        ledger.accumulator.prove(0).unwrap(),
+        alice_cm,
+        alice_amt,
+    );
     ledger
-        .register_pq_recovery_commitment(alice_cm, alice_nf, alice_amt)
+        .register_pq_recovery_commitment(alice_cm, alice_amt, &alice_reg_proof)
         .unwrap();
 
     // Also register Bob's PQ recovery commitment so 100% of the shielded pool is committed.
     let (bob_sk, _) = bob
         .recover_output(&ledger.committed_outputs[1].output.stealth)
         .unwrap();
-    let bob_nf = veylith_crypto::derive_key_image(bob_sk);
     let bob_seed = [0xBB; 32];
     let bob_amt = seeded[1].0;
     let bob_cm = compute_pq_recovery_commitment(&bob_seed, &alice_t.public_key(), bob_amt);
+    let bob_reg_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        reg_anchor,
+        1,
+        &ledger.committed_outputs[1].output,
+        bob_sk,
+        seeded[1].1,
+        ledger.accumulator.prove(1).unwrap(),
+        bob_cm,
+        bob_amt,
+    );
     ledger
-        .register_pq_recovery_commitment(bob_cm, bob_nf, bob_amt)
+        .register_pq_recovery_commitment(bob_cm, bob_amt, &bob_reg_proof)
         .unwrap();
 
     // Spending Alice's note pre-freeze via Unshield must succeed (no deadlock) and revoke alice_cm.
@@ -4222,6 +4336,97 @@ fn from_snapshot_rejects_tampered_restitution_vesting_roots_and_bounty() {
     s4.slash_bounty_motes = 1;
     assert!(matches!(
         LedgerState::from_snapshot(s4),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+}
+
+#[test]
+fn from_snapshot_validates_vesting_claim_nullifiers_ecosystem_epochs_and_retired_stakes() {
+    use veylith_crypto::{TransparentKeypair, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9104);
+    let mut tree = MerkleAccumulator::default();
+    let claim_amt = 10_000 * MOTES_PER_VYLT;
+    let leaf = RestitutionVault::victim_claim_leaf(b"0xVictimP6", claim_amt);
+    tree.append(leaf);
+
+    let mut ledger = LedgerState::bootstrap(100_000_000, tree.root()).unwrap();
+    let proof = tree.prove(0).unwrap();
+    ledger
+        .restitution
+        .record_claim(5, b"0xVictimP6", claim_amt, &proof)
+        .unwrap();
+
+    let val_kp = TransparentKeypair::generate(&mut rng);
+    let trap = TrapdoorValidatorKey::generate(&mut rng);
+    let bond_amt = 10_000 * MOTES_PER_VYLT;
+    ledger
+        .grant_ecosystem_validator_bond(val_kp.public_key(), trap.burn_commitment, bond_amt)
+        .unwrap();
+    let sched = trap.prepare_epoch(0, 8).unwrap();
+    ledger
+        .register_validator_epoch_stake(0, 8, &val_kp.public_key(), sched.epoch_slope_root)
+        .unwrap();
+
+    let snap = ledger.to_snapshot();
+    LedgerState::from_snapshot(snap.clone()).expect("baseline snapshot valid");
+
+    // 1. Tampered VestingClaim immediate_liquid_motes (100% instant unlock bypass).
+    let mut bad_vc = snap.clone();
+    let vc_mut = bad_vc.restitution.vesting_claims.get_mut(&leaf).unwrap();
+    vc_mut.immediate_liquid_motes = claim_amt;
+    vc_mut.vesting_motes = 0;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_vc),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 2. VestingClaim with claim_day >= CLAIM_WINDOW_DAYS.
+    let mut bad_day = snap.clone();
+    bad_day
+        .restitution
+        .vesting_claims
+        .get_mut(&leaf)
+        .unwrap()
+        .claim_day = CLAIM_WINDOW_DAYS;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_day),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 3. Zero/identity or duplicate spent_nullifiers.
+    let mut bad_nf_zero = snap.clone();
+    bad_nf_zero.spent_nullifiers.push([0u8; 32]);
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_nf_zero),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+    let valid_nf = RistrettoPoint::mul_base(&Scalar::from(999u64))
+        .compress()
+        .to_bytes();
+    let mut bad_nf_dup = snap.clone();
+    bad_nf_dup.spent_nullifiers.push(valid_nf);
+    bad_nf_dup.spent_nullifiers.push(valid_nf);
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_nf_dup),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 4. ecosystem_grant_bond_motes == 0 with ecosystem_live_epochs > 0.
+    let mut bad_eco = snap.clone();
+    bad_eco.validator_bonds[0].ecosystem_grant_bond_motes = 0;
+    bad_eco.validator_bonds[0].ecosystem_live_epochs = 5;
+    bad_eco.ecosystem_infra_remaining_motes += bond_amt;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_eco),
+        Err(LedgerError::CorruptSnapshot(_))
+    ));
+
+    // 5. stake.retired out of sync with retired_burn_commitments.
+    let mut bad_ret = snap;
+    bad_ret.stakes[0].retired = true;
+    assert!(matches!(
+        LedgerState::from_snapshot(bad_ret),
         Err(LedgerError::CorruptSnapshot(_))
     ));
 }

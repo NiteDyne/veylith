@@ -48,80 +48,164 @@ pub fn current_unix_secs() -> u64 {
 }
 
 fn is_disallowed_bridge_ip(ip: std::net::IpAddr) -> bool {
-    let norm = match ip {
-        std::net::IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(v6)),
-        v4 => v4,
-    };
+    if crate::discovery::is_private_or_internal_ip(&ip) || crate::discovery::is_loopback_ip(&ip) {
+        return true;
+    }
+    let norm = crate::discovery::canonical_ip(ip);
     match norm {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
+            let o = v4.octets();
+            v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+                || o[0] == 0
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
+            let s = v6.segments();
+            v6.is_unspecified()
                 || v6.is_multicast()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
         }
     }
 }
 
-fn is_valid_bridge_endpoint(endpoint: &str) -> bool {
-    if endpoint.is_empty()
-        || endpoint.len() > MAX_BRIDGE_ENDPOINT_LEN
-        || endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
         return false;
     }
-    if let Ok(sa) = endpoint.parse::<std::net::SocketAddr>() {
-        return sa.port() != 0 && !is_disallowed_bridge_ip(sa.ip());
-    }
-    let without_scheme = endpoint
-        .strip_prefix("https://")
-        .or_else(|| endpoint.strip_prefix("wss://"))
-        .or_else(|| endpoint.strip_prefix("http://"))
-        .or_else(|| endpoint.strip_prefix("ws://"))
-        .unwrap_or(endpoint);
-    let authority = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split('@')
-        .next_back()
-        .unwrap_or("");
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((h, _)) => h,
-            None => return false,
-        }
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if p.parse::<u16>().ok().is_some_and(|port| port == 0) {
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return false;
         }
-        h
-    } else {
-        authority
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower != "localhost" && !lower.ends_with(".localhost") && !lower.ends_with(".local")
+}
+
+/// Validates and normalizes `(endpoint, transport)` to `(canonical_host, port)` for duplicate checks.
+fn normalize_and_validate_bridge_endpoint(
+    endpoint: &str,
+    transport: &str,
+) -> Option<(String, u16)> {
+    if !is_valid_bridge_transport(transport)
+        || endpoint.is_empty()
+        || endpoint.len() > MAX_BRIDGE_ENDPOINT_LEN
+        || endpoint.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+        || endpoint.contains('@')
+        || endpoint.contains('?')
+        || endpoint.contains('#')
+        || endpoint.contains('\\')
+    {
+        return None;
+    }
+
+    let (has_scheme, rest) = match transport {
+        "https" => {
+            if let Some(s) = endpoint.strip_prefix("https://") {
+                (true, s)
+            } else if endpoint.contains("://") {
+                return None;
+            } else {
+                (false, endpoint)
+            }
+        }
+        "wss" => {
+            if let Some(s) = endpoint.strip_prefix("wss://") {
+                (true, s)
+            } else if endpoint.contains("://") {
+                return None;
+            } else {
+                (false, endpoint)
+            }
+        }
+        "obfs-bridge" | "quic" => {
+            if endpoint.contains("://") || endpoint.contains('/') {
+                return None;
+            }
+            (false, endpoint)
+        }
+        _ => return None,
     };
-    if host.is_empty() {
-        return false;
+
+    let (authority, _path) = match rest.split_once('/') {
+        Some((auth, path)) => {
+            if !has_scheme {
+                return None;
+            }
+            (auth, Some(path))
+        }
+        None => (rest, None),
+    };
+    if authority.is_empty() {
+        return None;
     }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-        return false;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return !is_disallowed_bridge_ip(ip);
-    }
-    true
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (h, tail) = after_open.split_once(']')?;
+        let ip = h.parse::<std::net::Ipv6Addr>().ok()?;
+        if is_disallowed_bridge_ip(std::net::IpAddr::V6(ip)) {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            if has_scheme {
+                443
+            } else {
+                return None;
+            }
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let p = p_str.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        } else {
+            return None;
+        };
+        (ip.to_string(), port)
+    } else {
+        let (h, port) = match authority.rsplit_once(':') {
+            Some((h, p_str)) => {
+                if h.contains(':') {
+                    return None;
+                }
+                let p = p_str.parse::<u16>().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                (h, p)
+            }
+            None => {
+                if !has_scheme {
+                    return None;
+                }
+                (authority, 443)
+            }
+        };
+        if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+            if is_disallowed_bridge_ip(ip) {
+                return None;
+            }
+            (crate::discovery::canonical_ip(ip).to_string(), port)
+        } else {
+            if !is_valid_dns_hostname(h) {
+                return None;
+            }
+            let canonical = h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase();
+            (canonical, port)
+        }
+    };
+
+    Some((host, port))
 }
 
 fn is_valid_bridge_transport(transport: &str) -> bool {
@@ -165,14 +249,14 @@ impl BridgeTicket {
                 "bridge ticket onion_pubkey is invalid or identity",
             )));
         }
-        if !is_valid_bridge_endpoint(&endpoint) {
-            return Err(NetError::Serialization(String::from(
-                "bridge ticket endpoint must be 1..=128 printable non-whitespace ASCII/UTF-8 bytes",
-            )));
-        }
         if !is_valid_bridge_transport(&transport) {
             return Err(NetError::Serialization(String::from(
                 "unsupported bridge transport identifier",
+            )));
+        }
+        if normalize_and_validate_bridge_endpoint(&endpoint, &transport).is_none() {
+            return Err(NetError::Serialization(String::from(
+                "bridge ticket endpoint is malformed or targets a disallowed address",
             )));
         }
         if ttl_secs == 0 || ttl_secs > MAX_BRIDGE_TICKET_TTL_SECS {
@@ -212,8 +296,7 @@ impl BridgeTicket {
         if self.version != BRIDGE_TICKET_VERSION
             || !is_valid_non_identity_point(&self.bridge_pubkey)
             || !is_valid_non_identity_point(&self.onion_pubkey)
-            || !is_valid_bridge_endpoint(&self.endpoint)
-            || !is_valid_bridge_transport(&self.transport)
+            || normalize_and_validate_bridge_endpoint(&self.endpoint, &self.transport).is_none()
         {
             return false;
         }
@@ -270,8 +353,18 @@ impl BridgeDirectory {
             )));
         }
         self.purge_expired(now_unix);
+        let Some(new_norm) =
+            normalize_and_validate_bridge_endpoint(&ticket.endpoint, &ticket.transport)
+        else {
+            return Err(NetError::InvalidTransaction(String::from(
+                "invalid bridge ticket endpoint",
+            )));
+        };
         if self.entries.iter().any(|(pk, existing)| {
-            *pk != ticket.bridge_pubkey && existing.endpoint.eq_ignore_ascii_case(&ticket.endpoint)
+            *pk != ticket.bridge_pubkey
+                && normalize_and_validate_bridge_endpoint(&existing.endpoint, &existing.transport)
+                    .as_ref()
+                    == Some(&new_norm)
         }) {
             return Err(NetError::InvalidTransaction(String::from(
                 "bridge endpoint already registered by another key",
@@ -478,5 +571,66 @@ mod tests {
 
         // Once earlier entries expire, new registrations are accepted again.
         assert!(dir.announce(sybil_t, now + 200).is_ok());
+    }
+
+    #[test]
+    fn bridge_endpoint_validation_rejects_schemes_private_ipv6_and_normalized_duplicates() {
+        let mut rng = DeterministicRng::from_seed(7801);
+        let k1 = BridgeKeypair::generate(&mut rng);
+        let k2 = BridgeKeypair::generate(&mut rng);
+        let onion = OnionKeypair::generate(&mut rng);
+        let now = 1_750_000_000u64;
+
+        for (ep, tr) in [
+            ("HTTPS://127.0.0.1:443", "https"),
+            ("http://relay.example:80", "https"),
+            ("ws://relay.example:80", "wss"),
+            ("javascript:alert(1)", "https"),
+            ("https://localhost.:443/x", "https"),
+            ("https://[::127.0.0.1]:443", "https"),
+            ("https://198.18.0.1:443", "https"),
+            ("https://relay.example/x", "obfs-bridge"),
+            ("https://user@relay.example:443", "https"),
+        ] {
+            assert!(
+                BridgeTicket::sign(
+                    &mut rng,
+                    &k1,
+                    onion.public(),
+                    String::from(ep),
+                    String::from(tr),
+                    now,
+                    600,
+                )
+                .is_err(),
+                "must reject malformed bridge endpoint '{ep}' for '{tr}'"
+            );
+        }
+
+        let mut dir = BridgeDirectory::default();
+        let t1 = BridgeTicket::sign(
+            &mut rng,
+            &k1,
+            onion.public(),
+            String::from("https://Front.Example.Net/path"),
+            String::from("https"),
+            now,
+            600,
+        )
+        .unwrap();
+        dir.announce(t1, now).unwrap();
+
+        // Equivalent normalized (host, port) under another key must be rejected.
+        let t2 = BridgeTicket::sign(
+            &mut rng,
+            &k2,
+            onion.public(),
+            String::from("front.example.net.:443"),
+            String::from("https"),
+            now,
+            600,
+        )
+        .unwrap();
+        assert!(dir.announce(t2, now).is_err());
     }
 }

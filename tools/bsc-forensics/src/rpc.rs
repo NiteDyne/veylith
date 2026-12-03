@@ -55,6 +55,8 @@ struct RpcErrorBody {
 
 #[derive(Deserialize)]
 struct RpcEnvelope {
+    jsonrpc: Option<String>,
+    id: Option<serde_json::Value>,
     result: Option<Vec<RpcLogEntry>>,
     error: Option<RpcErrorBody>,
 }
@@ -204,8 +206,17 @@ fn read_http_response(stream: &mut dyn Read) -> Result<(u16, Vec<u8>), String> {
                     }
                 }
                 content_len = Some(parsed);
-            } else if key == "transfer-encoding" && val.contains("chunked") {
-                is_chunked = true;
+            } else if key == "transfer-encoding" {
+                for token in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if token == "chunked" {
+                        if is_chunked {
+                            return Err(String::from("duplicate chunked Transfer-Encoding"));
+                        }
+                        is_chunked = true;
+                    } else if token != "identity" {
+                        return Err(format!("unsupported Transfer-Encoding '{token}'"));
+                    }
+                }
             }
         }
     }
@@ -269,7 +280,11 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| String::from("invalid hex chunk size"))?;
         pos += rel_end + 2;
         if chunk_len == 0 {
-            return Ok(out);
+            let tail = &raw[pos..];
+            if tail == b"\r\n" || tail.ends_with(b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err(String::from("truncated chunked body terminator"));
         }
         let chunk_end = pos
             .checked_add(chunk_len)
@@ -294,10 +309,15 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn post_json_rpc(url: &ParsedUrl, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let host_header = if (url.is_https && url.port == 443) || (!url.is_https && url.port == 80) {
-        url.host.clone()
+    let formatted_host = if url.host.contains(':') {
+        format!("[{}]", url.host)
     } else {
-        format!("{}:{}", url.host, url.port)
+        url.host.clone()
+    };
+    let host_header = if (url.is_https && url.port == 443) || (!url.is_https && url.port == 80) {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{}", url.port)
     };
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -478,9 +498,10 @@ pub fn fetch_archive_dataset(
 
     while cursor <= cfg.cutoff_block {
         let to_block = cursor.saturating_add(cur_chunk - 1).min(cfg.cutoff_block);
+        let sent_req_id = req_id;
         let body_json = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": req_id,
+            "id": sent_req_id,
             "method": "eth_getLogs",
             "params": [{
                 "fromBlock": format!("0x{cursor:x}"),
@@ -500,7 +521,12 @@ pub fn fetch_archive_dataset(
             match post_json_rpc(&url, &payload) {
                 Ok(bytes) => match serde_json::from_slice::<RpcEnvelope>(&bytes) {
                     Ok(env) => {
-                        if let Some(err) = env.error {
+                        if env.jsonrpc.as_deref() != Some("2.0")
+                            || env.id.as_ref().and_then(serde_json::Value::as_u64)
+                                != Some(sent_req_id)
+                        {
+                            last_err = String::from("JSON-RPC response version or id mismatch");
+                        } else if let Some(err) = env.error {
                             let msg_l = err.message.to_ascii_lowercase();
                             if (err.code == -32005
                                 || err.code == -32602
@@ -568,9 +594,10 @@ pub fn fetch_archive_dataset(
             let topic0 = topic0_raw.to_ascii_lowercase();
 
             if log_addr == token_addr && topic0 == ERC20_TRANSFER_TOPIC0 {
-                if log.topics.len() < 3 {
+                if log.topics.len() != 3 {
                     return Err(format!(
-                        "ERC-20 Transfer log at block {block_number} missing topics"
+                        "ERC-20 Transfer log at block {block_number} has {} topics (expected 3)",
+                        log.topics.len()
                     ));
                 }
                 let from = decode_topic_address(&log.topics[1])?;
@@ -587,9 +614,10 @@ pub fn fetch_archive_dataset(
                 (&presale_addr, &presale_topic0)
             {
                 if &log_addr == pa && &topic0 == expected_topic0 {
-                    if log.topics.len() < 2 {
+                    if log.topics.len() != 2 {
                         return Err(format!(
-                            "presale event log at block {block_number} missing buyer topic"
+                            "presale event log at block {block_number} has {} topics (expected 2)",
+                            log.topics.len()
                         ));
                     }
                     let buyer = decode_topic_address(&log.topics[1])?;
@@ -800,7 +828,17 @@ mod tests {
 
         assert!(decode_chunked_body(b"4\r\nabcdXX0\r\n\r\n").is_err());
         assert!(decode_chunked_body(b"ffffffffffffffff\r\nabcd\r\n").is_err());
+        assert!(decode_chunked_body(b"2\r\nok\r\n0\r\n").is_err());
         assert_eq!(decode_chunked_body(b"2\r\nok\r\n0\r\n\r\n").unwrap(), b"ok");
+        assert_eq!(
+            decode_chunked_body(b"2\r\nok\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(),
+            b"ok"
+        );
+
+        let mut bad_te = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}".as_slice(),
+        );
+        assert!(read_http_response(&mut bad_te).is_err());
     }
 
     #[test]

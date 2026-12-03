@@ -9,9 +9,10 @@
 //! For each hidden spend `(spend_sk, value, asset_tag, rho, rcm, leaf_index, siblings[0..32])`:
 //! 1. **Key derivation (`PK` row):** `owner_pk = Poseidon2(spend_sk[0..4], 0..0, DOMAIN_PK, 0..0)[0..4]`
 //! 2. **Note commitment (`CM` row):** `cm = Poseidon2(owner_pk[0..4], value, asset_tag, rho, rcm, DOMAIN_NOTE, 0..0)[0..4]`
-//! 3. **Nullifier binding (`NF` row):** `nf = Poseidon2(spend_sk[0..4], cm[0..4], DOMAIN_NF, rho, 0, 0)[0..4]`
-//!    folded into dual BLAKE3-seeded Schwartz-Zippel public accumulators (`nf_acc1`, `nf_acc2`) bound
-//!    to the ordered `nullifiers` vector verified externally for uniqueness.
+//! 3. **Nullifier binding (`NF` + `NF_ABSORB` rows):**
+//!    `nf = Poseidon2(spend_sk[0..4], cm[0..4], DOMAIN_NF, rho, 0, 0)[0..4]` is absorbed into an
+//!    in-circuit 256-bit cryptographic Poseidon2-12 rolling sponge (`init_nf_digest -> final_nf_digest`)
+//!    via `DOMAIN_NF_SPONGE`, bound to the ordered `nullifiers` vector verified externally for uniqueness.
 //! 4. **Full-chain depth-32 Merkle path (`32` rows):** starting from `cur = cm` at `level = 0`, hashes
 //!    `(cur, sibling)` or `(sibling, cur)` per hidden `dir_bit` under `DOMAIN_NODE` all the way to
 //!    `level == 31`, asserting the resulting digest equals the public `fcmp_root`.
@@ -40,13 +41,13 @@ pub type FcmpDigest = [u64; 4];
 
 /// Depth of the global Full-Chain Membership Proof tree (`2^32` note capacity).
 pub const FCMP_TREE_DEPTH: usize = 32;
-/// Number of Poseidon2 permutation rows consumed by each complete spend (`PK + CM + NF + 32 Merkle`).
-pub const FCMP_ROWS_PER_SPEND: usize = 3 + FCMP_TREE_DEPTH;
-/// Minimum STARK trace height for `VeyFcmpAir` (`2^6 = 64 >= 35`).
+/// Number of Poseidon2 permutation rows consumed by each complete spend (`PK + CM + NF + NF_ABSORB + 32 Merkle`).
+pub const FCMP_ROWS_PER_SPEND: usize = 4 + FCMP_TREE_DEPTH;
+/// Minimum STARK trace height for `VeyFcmpAir` (`2^6 = 64 >= 36`).
 pub const MIN_FCMP_TRACE_ROWS: usize = 64;
 /// Maximum STARK trace height supported by `VeyFcmpAir` (`2^12 = 4,096` rows).
 pub const MAX_FCMP_TRACE_ROWS: usize = 4_096;
-/// Maximum spends provable inside a single `VeyFcmpAir` proof (`floor(4096 / 35) = 117`).
+/// Maximum spends provable inside a single `VeyFcmpAir` proof (`floor(4096 / 36) = 113`).
 pub const MAX_FCMP_BATCH_SPENDS: usize = MAX_FCMP_TRACE_ROWS / FCMP_ROWS_PER_SPEND;
 
 /// Domain tag for owner key derivation (`Poseidon2(spend_sk, DOMAIN_PK)`).
@@ -57,33 +58,34 @@ pub const DOMAIN_NOTE: u64 = 0x5659_4C54_5F43_4D02;
 pub const DOMAIN_NF: u64 = 0x5659_4C54_5F4E_4603;
 /// Domain tag for internal Merkle compression (`Poseidon2(left, right, DOMAIN_NODE)`).
 pub const DOMAIN_NODE: u64 = 0x5659_4C54_5F4E_4404;
+/// Domain tag for rolling 256-bit nullifier sponge absorption (`Poseidon2(nf_digest, nf, DOMAIN_NF_SPONGE)`).
+pub const DOMAIN_NF_SPONGE: u64 = 0x5659_4C54_5F4E_5305;
 
 const COL_IS_PK: usize = 0;
 const COL_IS_CM: usize = 1;
 const COL_IS_NF: usize = 2;
-const COL_IS_MERKLE: usize = 3;
-const COL_IS_PAD: usize = 4;
-const COL_IS_LAST_MERKLE: usize = 5;
-const COL_MERKLE_LEVEL: usize = 6;
-const COL_DIR_BIT: usize = 7;
-const COL_SK_0: usize = 8; // 8..12
-const COL_PK_0: usize = 12; // 12..16
-const COL_CM_0: usize = 16; // 16..20
-const COL_CUR_0: usize = 20; // 20..24
-const COL_SIB_0: usize = 24; // 24..28
-const COL_VALUE: usize = 28;
-const COL_ASSET: usize = 29;
-const COL_RHO: usize = 30;
-const COL_RCM: usize = 31;
-const COL_ACC1_BEFORE: usize = 32;
-const COL_ACC1_AFTER: usize = 33;
-const COL_ACC2_BEFORE: usize = 34;
-const COL_ACC2_AFTER: usize = 35;
-const COL_COUNT_BEFORE: usize = 36;
-const COL_COUNT_AFTER: usize = 37;
-const COL_PIN_0: usize = 38; // 38..286 (248 Poseidon2 columns)
-const NUM_FCMP_COLS: usize = COL_PIN_0 + POSEIDON_TOTAL_COLS; // 286
-const NUM_FCMP_PUBLIC_VALUES: usize = 19;
+const COL_IS_NF_ABSORB: usize = 3;
+const COL_IS_MERKLE: usize = 4;
+const COL_IS_PAD: usize = 5;
+const COL_IS_LAST_MERKLE: usize = 6;
+const COL_MERKLE_LEVEL: usize = 7;
+const COL_DIR_BIT: usize = 8;
+const COL_SK_0: usize = 9; // 9..13
+const COL_PK_0: usize = 13; // 13..17
+const COL_CM_0: usize = 17; // 17..21
+const COL_CUR_0: usize = 21; // 21..25
+const COL_SIB_0: usize = 25; // 25..29
+const COL_VALUE: usize = 29;
+const COL_ASSET: usize = 30;
+const COL_RHO: usize = 31;
+const COL_RCM: usize = 32;
+const COL_NF_DIG_BEFORE_0: usize = 33; // 33..37
+const COL_NF_DIG_AFTER_0: usize = 37; // 37..41
+const COL_COUNT_BEFORE: usize = 41;
+const COL_COUNT_AFTER: usize = 42;
+const COL_PIN_0: usize = 43; // 43..291 (248 Poseidon2 columns)
+const NUM_FCMP_COLS: usize = COL_PIN_0 + POSEIDON_TOTAL_COLS; // 291
+const NUM_FCMP_PUBLIC_VALUES: usize = 14;
 
 /// Canonicalize an arbitrary `u64` into `[0, GOLDILOCKS_MODULUS)`.
 #[must_use]
@@ -369,37 +371,12 @@ impl Drop for FcmpSpendWitness {
     }
 }
 
-/// Independent Fiat-Shamir mixing challenges derived for the dual 64-bit Goldilocks accumulators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FcmpMixParams {
-    pub alpha: u64,
-    pub alpha2: u64,
-    pub alpha3: u64,
-    pub rho1: u64,
-    pub delta: u64,
-    pub delta2: u64,
-    pub delta3: u64,
-    pub rho2: u64,
-    pub beta: u64,
-}
-
 /// Public statement proved by a `FcmpBatchProof`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FcmpPublicInputs {
     pub fcmp_root: FcmpDigest,
-    pub init_nf_acc1: u64,
-    pub final_nf_acc1: u64,
-    pub init_nf_acc2: u64,
-    pub final_nf_acc2: u64,
-    pub mix_alpha: u64,
-    pub mix_alpha2: u64,
-    pub mix_alpha3: u64,
-    pub mix_rho1: u64,
-    pub mix_delta: u64,
-    pub mix_delta2: u64,
-    pub mix_delta3: u64,
-    pub mix_rho2: u64,
-    pub mix_beta: u64,
+    pub init_nf_digest: FcmpDigest,
+    pub final_nf_digest: FcmpDigest,
     pub spend_count: u64,
     pub trace_rows: usize,
 }
@@ -420,99 +397,36 @@ impl FcmpBatchProof {
     }
 }
 
-fn non_zero_fe_from_xof(xof: &mut blake3::OutputReader) -> u64 {
-    let mut buf = [0u8; 8];
-    loop {
-        xof.fill(&mut buf);
-        let v = u64::from_le_bytes(buf);
-        if (2..GOLDILOCKS_MODULUS).contains(&v) {
-            return v;
-        }
-    }
-}
-
-/// Derive independent canonical Goldilocks mixing challenges `(alpha, rho1, delta, rho2, beta)`
-/// bound to all public statement inputs including the full `nullifiers` sequence.
-/// Independent per-accumulator limb (`alpha` vs `delta`) and rolling (`rho1` vs `rho2`)
-/// challenges prevent both palindromic collapse and cross-spend algebraic cancellation.
+/// Absorb one 256-bit nullifier into the rolling 256-bit Poseidon2-12 nullifier sponge.
 #[must_use]
-pub fn derive_fcmp_mix(
-    fcmp_root: FcmpDigest,
-    init_nf_acc1: u64,
-    init_nf_acc2: u64,
-    spend_count: u64,
-    trace_rows: usize,
+pub fn absorb_fcmp_nullifier(prev_digest: FcmpDigest, nf: FcmpDigest) -> FcmpDigest {
+    let mut state = [Goldilocks::ZERO; POSEIDON_WIDTH];
+    for i in 0..4 {
+        state[i] = Goldilocks::new(prev_digest[i]);
+        state[4 + i] = Goldilocks::new(nf[i]);
+    }
+    state[8] = Goldilocks::new(DOMAIN_NF_SPONGE);
+    let out = poseidon2_12_block(state);
+    [
+        out[0].as_canonical_u64(),
+        out[1].as_canonical_u64(),
+        out[2].as_canonical_u64(),
+        out[3].as_canonical_u64(),
+    ]
+}
+
+/// Compute the final 256-bit rolling Poseidon2-12 nullifier sponge digest over `nullifiers`.
+pub fn compute_fcmp_nullifier_digest(
+    init_nf_digest: FcmpDigest,
     nullifiers: &[FcmpDigest],
-) -> FcmpMixParams {
-    let mut h = blake3::Hasher::new();
-    h.update(b"veylith-fcmp-stark-mix-v3");
-    for limb in fcmp_root {
-        h.update(&limb.to_le_bytes());
-    }
-    h.update(&init_nf_acc1.to_le_bytes());
-    h.update(&init_nf_acc2.to_le_bytes());
-    h.update(&spend_count.to_le_bytes());
-    h.update(&(trace_rows as u64).to_le_bytes());
-    h.update(&(nullifiers.len() as u64).to_le_bytes());
+) -> Result<FcmpDigest, ProverError> {
+    validate_digest("init_nf_digest", &init_nf_digest)?;
+    let mut cur = init_nf_digest;
     for nf in nullifiers {
-        for limb in nf {
-            h.update(&limb.to_le_bytes());
-        }
+        validate_digest("nullifier", nf)?;
+        cur = absorb_fcmp_nullifier(cur, *nf);
     }
-    let mut xof = h.finalize_xof();
-
-    let alpha = non_zero_fe_from_xof(&mut xof);
-    let rho1 = non_zero_fe_from_xof(&mut xof);
-    let delta = non_zero_fe_from_xof(&mut xof);
-    let rho2 = non_zero_fe_from_xof(&mut xof);
-    let beta = non_zero_fe_from_xof(&mut xof);
-    let a = Goldilocks::new(alpha);
-    let a2 = a * a;
-    let a3 = a2 * a;
-    let d = Goldilocks::new(delta);
-    let d2 = d * d;
-    let d3 = d2 * d;
-    FcmpMixParams {
-        alpha,
-        alpha2: a2.as_canonical_u64(),
-        alpha3: a3.as_canonical_u64(),
-        rho1,
-        delta,
-        delta2: d2.as_canonical_u64(),
-        delta3: d3.as_canonical_u64(),
-        rho2,
-        beta,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct MixChallenges {
-    alpha: Goldilocks,
-    alpha2: Goldilocks,
-    alpha3: Goldilocks,
-    rho1: Goldilocks,
-    delta: Goldilocks,
-    delta2: Goldilocks,
-    delta3: Goldilocks,
-    rho2: Goldilocks,
-    beta: Goldilocks,
-}
-
-fn fold_nullifier_step(
-    acc1: Goldilocks,
-    acc2: Goldilocks,
-    nf: FcmpDigest,
-    mix: &MixChallenges,
-) -> (Goldilocks, Goldilocks) {
-    let n0 = Goldilocks::new(nf[0]);
-    let n1 = Goldilocks::new(nf[1]);
-    let n2 = Goldilocks::new(nf[2]);
-    let n3 = Goldilocks::new(nf[3]);
-    let comb1 = n0 + n1 * mix.alpha + n2 * mix.alpha2 + n3 * mix.alpha3;
-    let comb2 = n0 + n1 * mix.delta + n2 * mix.delta2 + n3 * mix.delta3;
-    let next1 = acc1 * mix.rho1 + comb1 * mix.beta + Goldilocks::ONE;
-    let next2 = acc2 * mix.rho2 + comb2 * mix.beta + Goldilocks::TWO;
-    (next1, next2)
+    Ok(cur)
 }
 
 struct FcmpTraceBundle {
@@ -555,21 +469,10 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         let pis = builder.public_values();
 
         let pi_root: [AB::Expr; 4] = core::array::from_fn(|i| pis[i].into());
-        let pi_init_acc1: AB::Expr = pis[4].into();
-        let pi_final_acc1: AB::Expr = pis[5].into();
-        let pi_init_acc2: AB::Expr = pis[6].into();
-        let pi_final_acc2: AB::Expr = pis[7].into();
-        let pi_alpha: AB::Expr = pis[8].into();
-        let pi_alpha2: AB::Expr = pis[9].into();
-        let pi_alpha3: AB::Expr = pis[10].into();
-        let pi_rho1: AB::Expr = pis[11].into();
-        let pi_delta: AB::Expr = pis[12].into();
-        let pi_delta2: AB::Expr = pis[13].into();
-        let pi_delta3: AB::Expr = pis[14].into();
-        let pi_rho2: AB::Expr = pis[15].into();
-        let pi_beta: AB::Expr = pis[16].into();
-        let pi_spend_count: AB::Expr = pis[17].into();
-        let pi_zero: AB::Expr = pis[18].into();
+        let pi_init_nf_dig: [AB::Expr; 4] = core::array::from_fn(|i| pis[4 + i].into());
+        let pi_final_nf_dig: [AB::Expr; 4] = core::array::from_fn(|i| pis[8 + i].into());
+        let pi_spend_count: AB::Expr = pis[12].into();
+        let pi_zero: AB::Expr = pis[13].into();
 
         // Execute exact 30-round Goldilocks Poseidon2-12 permutation on every row.
         let pose_out = eval_poseidon2_in_circuit(builder, local);
@@ -578,6 +481,7 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         let is_pk: AB::Expr = local[COL_IS_PK].into();
         let is_cm: AB::Expr = local[COL_IS_CM].into();
         let is_nf: AB::Expr = local[COL_IS_NF].into();
+        let is_nf_absorb: AB::Expr = local[COL_IS_NF_ABSORB].into();
         let is_merkle: AB::Expr = local[COL_IS_MERKLE].into();
         let is_pad: AB::Expr = local[COL_IS_PAD].into();
         let is_last_merkle: AB::Expr = local[COL_IS_LAST_MERKLE].into();
@@ -586,13 +490,19 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         builder.assert_bool(local[COL_IS_PK]);
         builder.assert_bool(local[COL_IS_CM]);
         builder.assert_bool(local[COL_IS_NF]);
+        builder.assert_bool(local[COL_IS_NF_ABSORB]);
         builder.assert_bool(local[COL_IS_MERKLE]);
         builder.assert_bool(local[COL_IS_PAD]);
         builder.assert_bool(local[COL_IS_LAST_MERKLE]);
         builder.assert_bool(local[COL_DIR_BIT]);
 
         builder.assert_eq(
-            is_pk.clone() + is_cm.clone() + is_nf.clone() + is_merkle.clone() + is_pad.clone(),
+            is_pk.clone()
+                + is_cm.clone()
+                + is_nf.clone()
+                + is_nf_absorb.clone()
+                + is_merkle.clone()
+                + is_pad.clone(),
             AB::Expr::ONE,
         );
         builder.assert_zero(is_last_merkle.clone() * (AB::Expr::ONE - is_merkle.clone()));
@@ -605,6 +515,7 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         let d_cm = AB::Expr::from_u64(DOMAIN_NOTE);
         let d_nf = AB::Expr::from_u64(DOMAIN_NF);
         let d_nd = AB::Expr::from_u64(DOMAIN_NODE);
+        let d_ns = AB::Expr::from_u64(DOMAIN_NF_SPONGE);
 
         // Route Poseidon2 inputs per active phase (`in[0..12]`).
         for i in 0..4 {
@@ -615,6 +526,7 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
             let cm_i: AB::Expr = local[COL_CM_0 + i].into();
             let cur_i: AB::Expr = local[COL_CUR_0 + i].into();
             let sib_i: AB::Expr = local[COL_SIB_0 + i].into();
+            let nfd_i: AB::Expr = local[COL_NF_DIG_BEFORE_0 + i].into();
 
             // PK phase
             builder.assert_zero(is_pk.clone() * (pin_i.clone() - sk_i.clone()));
@@ -624,6 +536,9 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
             // NF phase
             builder.assert_zero(is_nf.clone() * (pin_i.clone() - sk_i));
             builder.assert_zero(is_nf.clone() * (pin_4i.clone() - cm_i));
+            // NF_ABSORB phase: absorb latched `nf` (in `COL_SIB_0..4`) into rolling 256-bit sponge
+            builder.assert_zero(is_nf_absorb.clone() * (pin_i.clone() - nfd_i));
+            builder.assert_zero(is_nf_absorb.clone() * (pin_4i.clone() - sib_i.clone()));
             // Merkle phase: conditional left/right swap (max degree 3!)
             let left_i = cur_i.clone() + dir_bit.clone() * (sib_i.clone() - cur_i.clone());
             let right_i = sib_i.clone() + dir_bit.clone() * (cur_i - sib_i);
@@ -645,6 +560,7 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         let expected_dom8 = is_pk.clone() * d_pk
             + is_cm.clone() * d_cm
             + is_nf.clone() * d_nf
+            + is_nf_absorb.clone() * d_ns
             + is_merkle.clone() * d_nd;
         builder.assert_eq(local[COL_PIN_0 + 8], expected_dom8);
         builder.assert_eq(local[COL_PIN_0 + 9], is_nf.clone() * local[COL_RHO].into());
@@ -662,37 +578,25 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
             local[COL_COUNT_BEFORE].into() + is_last_merkle.clone(),
         );
 
-        // Nullifier rolling digests accumulate exclusively on `is_nf == 1` rows
-        // using independent limb (`alpha` vs `delta`) and rolling (`rho1` vs `rho2`) challenges.
-        let comb1 = pose_out[0].clone()
-            + pose_out[1].clone() * pi_alpha
-            + pose_out[2].clone() * pi_alpha2
-            + pose_out[3].clone() * pi_alpha3;
-        let comb2 = pose_out[0].clone()
-            + pose_out[1].clone() * pi_delta
-            + pose_out[2].clone() * pi_delta2
-            + pose_out[3].clone() * pi_delta3;
-
-        let step1 =
-            local[COL_ACC1_BEFORE].into() * pi_rho1 + comb1 * pi_beta.clone() + AB::Expr::ONE;
-        let step2 = local[COL_ACC2_BEFORE].into() * pi_rho2 + comb2 * pi_beta + AB::Expr::TWO;
-        let not_nf = AB::Expr::ONE - is_nf.clone();
-        builder.assert_zero(
-            is_nf.clone() * (local[COL_ACC1_AFTER].into() - step1)
-                + not_nf.clone() * (local[COL_ACC1_AFTER].into() - local[COL_ACC1_BEFORE].into()),
-        );
-        builder.assert_zero(
-            is_nf.clone() * (local[COL_ACC2_AFTER].into() - step2)
-                + not_nf * (local[COL_ACC2_AFTER].into() - local[COL_ACC2_BEFORE].into()),
-        );
+        // 256-bit cryptographic Poseidon2-12 nullifier sponge updates exclusively on `is_nf_absorb == 1`.
+        let not_nf_absorb = AB::Expr::ONE - is_nf_absorb.clone();
+        for (i, pose_i) in pose_out.iter().enumerate().take(4) {
+            let dig_before: AB::Expr = local[COL_NF_DIG_BEFORE_0 + i].into();
+            let dig_after: AB::Expr = local[COL_NF_DIG_AFTER_0 + i].into();
+            builder.assert_zero(
+                is_nf_absorb.clone() * (dig_after.clone() - pose_i.clone())
+                    + not_nf_absorb.clone() * (dig_after - dig_before),
+            );
+        }
 
         // Strict deterministic FSM transitions (`when_transition`).
         let is_mid_merkle = is_merkle - is_last_merkle.clone();
         let mut wt = builder.when_transition();
 
-        // Accumulator & spend-count continuity.
-        wt.assert_eq(next[COL_ACC1_BEFORE], local[COL_ACC1_AFTER]);
-        wt.assert_eq(next[COL_ACC2_BEFORE], local[COL_ACC2_AFTER]);
+        // Sponge digest & spend-count continuity.
+        for i in 0..4 {
+            wt.assert_eq(next[COL_NF_DIG_BEFORE_0 + i], local[COL_NF_DIG_AFTER_0 + i]);
+        }
         wt.assert_eq(next[COL_COUNT_BEFORE], local[COL_COUNT_AFTER]);
 
         // PK -> CM
@@ -719,12 +623,21 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         }
         wt.assert_zero(is_cm * (next[COL_RHO].into() - local[COL_RHO].into()));
 
-        // NF -> Merkle level 0
-        wt.assert_zero(is_nf.clone() * (next[COL_IS_MERKLE].into() - AB::Expr::ONE));
-        wt.assert_zero(is_nf.clone() * next[COL_MERKLE_LEVEL].into());
+        // NF -> NF_ABSORB (latch derived nullifier into `COL_SIB_0..4` while preserving `cur = cm`)
+        wt.assert_zero(is_nf.clone() * (next[COL_IS_NF_ABSORB].into() - AB::Expr::ONE));
         for i in 0..4 {
             wt.assert_zero(
                 is_nf.clone() * (next[COL_CUR_0 + i].into() - local[COL_CUR_0 + i].into()),
+            );
+            wt.assert_zero(is_nf.clone() * (next[COL_SIB_0 + i].into() - pose_out[i].clone()));
+        }
+
+        // NF_ABSORB -> Merkle level 0 (preserve `cur = cm`)
+        wt.assert_zero(is_nf_absorb.clone() * (next[COL_IS_MERKLE].into() - AB::Expr::ONE));
+        wt.assert_zero(is_nf_absorb.clone() * next[COL_MERKLE_LEVEL].into());
+        for i in 0..4 {
+            wt.assert_zero(
+                is_nf_absorb.clone() * (next[COL_CUR_0 + i].into() - local[COL_CUR_0 + i].into()),
             );
         }
 
@@ -751,8 +664,9 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
         // First-row & last-row boundaries.
         let mut wf = builder.when_first_row();
         wf.assert_eq(local[COL_IS_PK], AB::Expr::ONE);
-        wf.assert_eq(local[COL_ACC1_BEFORE], pi_init_acc1);
-        wf.assert_eq(local[COL_ACC2_BEFORE], pi_init_acc2);
+        for (i, init_i) in pi_init_nf_dig.into_iter().enumerate() {
+            wf.assert_eq(local[COL_NF_DIG_BEFORE_0 + i], init_i);
+        }
         wf.assert_eq(local[COL_COUNT_BEFORE], pi_zero);
 
         let mut wl = builder.when_last_row();
@@ -760,8 +674,9 @@ impl<AB: AirBuilder> Air<AB> for VeyFcmpAir {
             local[COL_IS_PAD].into() + local[COL_IS_LAST_MERKLE].into(),
             AB::Expr::ONE,
         );
-        wl.assert_eq(local[COL_ACC1_AFTER], pi_final_acc1);
-        wl.assert_eq(local[COL_ACC2_AFTER], pi_final_acc2);
+        for (i, final_i) in pi_final_nf_dig.into_iter().enumerate() {
+            wl.assert_eq(local[COL_NF_DIG_AFTER_0 + i], final_i);
+        }
         wl.assert_eq(local[COL_COUNT_AFTER], pi_spend_count);
     }
 }
@@ -794,8 +709,8 @@ pub fn validate_fcmp_public_inputs(
         )));
     }
     if pis.spend_count as usize * FCMP_ROWS_PER_SPEND > pis.trace_rows {
-        return Err(ProverError::InvalidPublicInputs(String::from(
-            "spend_count * 35 exceeds trace_rows",
+        return Err(ProverError::InvalidPublicInputs(format!(
+            "spend_count * {FCMP_ROWS_PER_SPEND} exceeds trace_rows"
         )));
     }
     if nullifiers.len() != pis.spend_count as usize {
@@ -806,6 +721,8 @@ pub fn validate_fcmp_public_inputs(
         )));
     }
     validate_digest("fcmp_root", &pis.fcmp_root)?;
+    validate_digest("init_nf_digest", &pis.init_nf_digest)?;
+    validate_digest("final_nf_digest", &pis.final_nf_digest)?;
     for (idx, nf) in nullifiers.iter().enumerate() {
         validate_digest("nullifier", nf)?;
         if nullifiers[..idx].contains(nf) {
@@ -815,72 +732,10 @@ pub fn validate_fcmp_public_inputs(
         }
     }
 
-    for (label, val) in [
-        ("init_nf_acc1", pis.init_nf_acc1),
-        ("final_nf_acc1", pis.final_nf_acc1),
-        ("init_nf_acc2", pis.init_nf_acc2),
-        ("final_nf_acc2", pis.final_nf_acc2),
-        ("mix_alpha", pis.mix_alpha),
-        ("mix_alpha2", pis.mix_alpha2),
-        ("mix_alpha3", pis.mix_alpha3),
-        ("mix_rho1", pis.mix_rho1),
-        ("mix_delta", pis.mix_delta),
-        ("mix_delta2", pis.mix_delta2),
-        ("mix_delta3", pis.mix_delta3),
-        ("mix_rho2", pis.mix_rho2),
-        ("mix_beta", pis.mix_beta),
-    ] {
-        if val >= GOLDILOCKS_MODULUS {
-            return Err(ProverError::InvalidPublicInputs(format!(
-                "{label} ({val}) is not canonical modulo Goldilocks"
-            )));
-        }
-    }
-
-    let expected_mix = derive_fcmp_mix(
-        pis.fcmp_root,
-        pis.init_nf_acc1,
-        pis.init_nf_acc2,
-        pis.spend_count,
-        pis.trace_rows,
-        nullifiers,
-    );
-    if pis.mix_alpha != expected_mix.alpha
-        || pis.mix_alpha2 != expected_mix.alpha2
-        || pis.mix_alpha3 != expected_mix.alpha3
-        || pis.mix_rho1 != expected_mix.rho1
-        || pis.mix_delta != expected_mix.delta
-        || pis.mix_delta2 != expected_mix.delta2
-        || pis.mix_delta3 != expected_mix.delta3
-        || pis.mix_rho2 != expected_mix.rho2
-        || pis.mix_beta != expected_mix.beta
-    {
+    let expected_final = compute_fcmp_nullifier_digest(pis.init_nf_digest, nullifiers)?;
+    if expected_final != pis.final_nf_digest {
         return Err(ProverError::InvalidPublicInputs(String::from(
-            "FCMP mix challenges mismatch canonical derivation",
-        )));
-    }
-
-    let mix = MixChallenges {
-        alpha: Goldilocks::new(pis.mix_alpha),
-        alpha2: Goldilocks::new(pis.mix_alpha2),
-        alpha3: Goldilocks::new(pis.mix_alpha3),
-        rho1: Goldilocks::new(pis.mix_rho1),
-        delta: Goldilocks::new(pis.mix_delta),
-        delta2: Goldilocks::new(pis.mix_delta2),
-        delta3: Goldilocks::new(pis.mix_delta3),
-        rho2: Goldilocks::new(pis.mix_rho2),
-        beta: Goldilocks::new(pis.mix_beta),
-    };
-
-    let mut acc1 = Goldilocks::new(pis.init_nf_acc1);
-    let mut acc2 = Goldilocks::new(pis.init_nf_acc2);
-    for &nf in nullifiers {
-        (acc1, acc2) = fold_nullifier_step(acc1, acc2, nf, &mix);
-    }
-    if acc1.as_canonical_u64() != pis.final_nf_acc1 || acc2.as_canonical_u64() != pis.final_nf_acc2
-    {
-        return Err(ProverError::InvalidPublicInputs(String::from(
-            "public nullifiers list does not fold to final_nf_acc1/final_nf_acc2",
+            "public nullifiers list does not hash to final_nf_digest",
         )));
     }
 
@@ -889,19 +744,14 @@ pub fn validate_fcmp_public_inputs(
         Goldilocks::new(pis.fcmp_root[1]),
         Goldilocks::new(pis.fcmp_root[2]),
         Goldilocks::new(pis.fcmp_root[3]),
-        Goldilocks::new(pis.init_nf_acc1),
-        Goldilocks::new(pis.final_nf_acc1),
-        Goldilocks::new(pis.init_nf_acc2),
-        Goldilocks::new(pis.final_nf_acc2),
-        Goldilocks::new(pis.mix_alpha),
-        Goldilocks::new(pis.mix_alpha2),
-        Goldilocks::new(pis.mix_alpha3),
-        Goldilocks::new(pis.mix_rho1),
-        Goldilocks::new(pis.mix_delta),
-        Goldilocks::new(pis.mix_delta2),
-        Goldilocks::new(pis.mix_delta3),
-        Goldilocks::new(pis.mix_rho2),
-        Goldilocks::new(pis.mix_beta),
+        Goldilocks::new(pis.init_nf_digest[0]),
+        Goldilocks::new(pis.init_nf_digest[1]),
+        Goldilocks::new(pis.init_nf_digest[2]),
+        Goldilocks::new(pis.init_nf_digest[3]),
+        Goldilocks::new(pis.final_nf_digest[0]),
+        Goldilocks::new(pis.final_nf_digest[1]),
+        Goldilocks::new(pis.final_nf_digest[2]),
+        Goldilocks::new(pis.final_nf_digest[3]),
         Goldilocks::new(pis.spend_count),
         Goldilocks::ZERO,
     ])
@@ -911,8 +761,7 @@ pub fn validate_fcmp_public_inputs(
 fn build_fcmp_trace_and_inputs(
     spends: &[FcmpSpendWitness],
     expected_root: FcmpDigest,
-    init_nf_acc1: u64,
-    init_nf_acc2: u64,
+    init_nf_digest: FcmpDigest,
 ) -> Result<FcmpTraceBundle, ProverError> {
     if spends.is_empty() {
         return Err(ProverError::EmptyBatch);
@@ -924,18 +773,12 @@ fn build_fcmp_trace_and_inputs(
         });
     }
     validate_digest("expected_root", &expected_root)?;
-    if init_nf_acc1 >= GOLDILOCKS_MODULUS || init_nf_acc2 >= GOLDILOCKS_MODULUS {
-        return Err(ProverError::InvalidPublicInputs(String::from(
-            "initial nullifier accumulator exceeds Goldilocks modulus",
-        )));
-    }
+    validate_digest("init_nf_digest", &init_nf_digest)?;
 
     let min_rows = spends.len() * FCMP_ROWS_PER_SPEND;
     let trace_rows = min_rows.next_power_of_two().max(MIN_FCMP_TRACE_ROWS);
     let spend_count = spends.len() as u64;
 
-    // Pass 1: validate witnesses, Merkle paths, and unique nullifiers before deriving Fiat-Shamir
-    // mixing challenges so challenges depend on the full public nullifier set.
     let mut nullifiers = Vec::with_capacity(spends.len());
     let mut prepared = Vec::with_capacity(spends.len());
     for (spend_idx, w) in spends.iter().enumerate() {
@@ -975,30 +818,9 @@ fn build_fcmp_trace_and_inputs(
         prepared.push((w, pk, cm));
     }
 
-    let mix_params = derive_fcmp_mix(
-        expected_root,
-        init_nf_acc1,
-        init_nf_acc2,
-        spend_count,
-        trace_rows,
-        &nullifiers,
-    );
-
-    let mix = MixChallenges {
-        alpha: Goldilocks::new(mix_params.alpha),
-        alpha2: Goldilocks::new(mix_params.alpha2),
-        alpha3: Goldilocks::new(mix_params.alpha3),
-        rho1: Goldilocks::new(mix_params.rho1),
-        delta: Goldilocks::new(mix_params.delta),
-        delta2: Goldilocks::new(mix_params.delta2),
-        delta3: Goldilocks::new(mix_params.delta3),
-        rho2: Goldilocks::new(mix_params.rho2),
-        beta: Goldilocks::new(mix_params.beta),
-    };
-
     let mut values = Goldilocks::zero_vec(trace_rows * NUM_FCMP_COLS);
-    let mut cur_acc1 = Goldilocks::new(init_nf_acc1);
-    let mut cur_acc2 = Goldilocks::new(init_nf_acc2);
+    let mut cur_nf_dig: [Goldilocks; 4] =
+        core::array::from_fn(|i| Goldilocks::new(init_nf_digest[i]));
     let mut cur_count = 0u64;
     let mut row_idx = 0usize;
 
@@ -1009,15 +831,13 @@ fn build_fcmp_trace_and_inputs(
             slice[COL_IS_PK] = Goldilocks::ONE;
             for i in 0..4 {
                 slice[COL_SK_0 + i] = Goldilocks::new(w.spend_sk[i]);
+                slice[COL_NF_DIG_BEFORE_0 + i] = cur_nf_dig[i];
+                slice[COL_NF_DIG_AFTER_0 + i] = cur_nf_dig[i];
             }
             slice[COL_VALUE] = Goldilocks::new(w.value);
             slice[COL_ASSET] = Goldilocks::new(w.asset_tag);
             slice[COL_RHO] = Goldilocks::new(w.rho);
             slice[COL_RCM] = Goldilocks::new(w.rcm);
-            slice[COL_ACC1_BEFORE] = cur_acc1;
-            slice[COL_ACC1_AFTER] = cur_acc1;
-            slice[COL_ACC2_BEFORE] = cur_acc2;
-            slice[COL_ACC2_AFTER] = cur_acc2;
             slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
             slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
 
@@ -1037,15 +857,13 @@ fn build_fcmp_trace_and_inputs(
             for i in 0..4 {
                 slice[COL_SK_0 + i] = Goldilocks::new(w.spend_sk[i]);
                 slice[COL_PK_0 + i] = Goldilocks::new(pk[i]);
+                slice[COL_NF_DIG_BEFORE_0 + i] = cur_nf_dig[i];
+                slice[COL_NF_DIG_AFTER_0 + i] = cur_nf_dig[i];
             }
             slice[COL_VALUE] = Goldilocks::new(w.value);
             slice[COL_ASSET] = Goldilocks::new(w.asset_tag);
             slice[COL_RHO] = Goldilocks::new(w.rho);
             slice[COL_RCM] = Goldilocks::new(w.rcm);
-            slice[COL_ACC1_BEFORE] = cur_acc1;
-            slice[COL_ACC1_AFTER] = cur_acc1;
-            slice[COL_ACC2_BEFORE] = cur_acc2;
-            slice[COL_ACC2_AFTER] = cur_acc2;
             slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
             slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
 
@@ -1063,6 +881,7 @@ fn build_fcmp_trace_and_inputs(
         }
 
         // Row 2: NF
+        let derived_nf: [Goldilocks; 4];
         {
             let slice = &mut values[row_idx * NUM_FCMP_COLS..(row_idx + 1) * NUM_FCMP_COLS];
             slice[COL_IS_NF] = Goldilocks::ONE;
@@ -1070,8 +889,12 @@ fn build_fcmp_trace_and_inputs(
                 slice[COL_SK_0 + i] = Goldilocks::new(w.spend_sk[i]);
                 slice[COL_CM_0 + i] = Goldilocks::new(cm[i]);
                 slice[COL_CUR_0 + i] = Goldilocks::new(cm[i]);
+                slice[COL_NF_DIG_BEFORE_0 + i] = cur_nf_dig[i];
+                slice[COL_NF_DIG_AFTER_0 + i] = cur_nf_dig[i];
             }
             slice[COL_RHO] = Goldilocks::new(w.rho);
+            slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
+            slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
 
             let mut pin = [Goldilocks::ZERO; POSEIDON_WIDTH];
             for i in 0..4 {
@@ -1080,26 +903,33 @@ fn build_fcmp_trace_and_inputs(
             }
             pin[8] = Goldilocks::new(DOMAIN_NF);
             pin[9] = Goldilocks::new(w.rho);
-            let out_nf = fill_poseidon2_witness_row(slice, pin);
-            let computed_nf = [
-                out_nf[0].as_canonical_u64(),
-                out_nf[1].as_canonical_u64(),
-                out_nf[2].as_canonical_u64(),
-                out_nf[3].as_canonical_u64(),
-            ];
-            let (next_acc1, next_acc2) = fold_nullifier_step(cur_acc1, cur_acc2, computed_nf, &mix);
-            slice[COL_ACC1_BEFORE] = cur_acc1;
-            slice[COL_ACC1_AFTER] = next_acc1;
-            slice[COL_ACC2_BEFORE] = cur_acc2;
-            slice[COL_ACC2_AFTER] = next_acc2;
-            slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
-            slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
-            cur_acc1 = next_acc1;
-            cur_acc2 = next_acc2;
+            derived_nf = fill_poseidon2_witness_row(slice, pin);
             row_idx += 1;
         }
 
-        // Rows 3..34: 32 Merkle compression levels
+        // Row 3: NF_ABSORB (absorb derived nullifier into 256-bit Poseidon2-12 rolling sponge)
+        {
+            let slice = &mut values[row_idx * NUM_FCMP_COLS..(row_idx + 1) * NUM_FCMP_COLS];
+            slice[COL_IS_NF_ABSORB] = Goldilocks::ONE;
+            for i in 0..4 {
+                slice[COL_CUR_0 + i] = Goldilocks::new(cm[i]);
+                slice[COL_SIB_0 + i] = derived_nf[i];
+                slice[COL_NF_DIG_BEFORE_0 + i] = cur_nf_dig[i];
+            }
+            slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
+            slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
+
+            let mut pin = [Goldilocks::ZERO; POSEIDON_WIDTH];
+            pin[..4].copy_from_slice(&cur_nf_dig);
+            pin[4..8].copy_from_slice(&derived_nf);
+            pin[8] = Goldilocks::new(DOMAIN_NF_SPONGE);
+            let next_dig = fill_poseidon2_witness_row(slice, pin);
+            slice[COL_NF_DIG_AFTER_0..COL_NF_DIG_AFTER_0 + 4].copy_from_slice(&next_dig);
+            cur_nf_dig = next_dig;
+            row_idx += 1;
+        }
+
+        // Rows 4..35: 32 Merkle compression levels
         let mut cur_node = cm;
         for level in 0..FCMP_TREE_DEPTH {
             let dir_bit = ((w.path.leaf_index >> level) & 1) as u64;
@@ -1123,11 +953,9 @@ fn build_fcmp_trace_and_inputs(
             for i in 0..4 {
                 slice[COL_CUR_0 + i] = Goldilocks::new(cur_node[i]);
                 slice[COL_SIB_0 + i] = Goldilocks::new(sib[i]);
+                slice[COL_NF_DIG_BEFORE_0 + i] = cur_nf_dig[i];
+                slice[COL_NF_DIG_AFTER_0 + i] = cur_nf_dig[i];
             }
-            slice[COL_ACC1_BEFORE] = cur_acc1;
-            slice[COL_ACC1_AFTER] = cur_acc1;
-            slice[COL_ACC2_BEFORE] = cur_acc2;
-            slice[COL_ACC2_AFTER] = cur_acc2;
             slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
             if is_last {
                 cur_count += 1;
@@ -1156,31 +984,19 @@ fn build_fcmp_trace_and_inputs(
     while row_idx < trace_rows {
         let slice = &mut values[row_idx * NUM_FCMP_COLS..(row_idx + 1) * NUM_FCMP_COLS];
         slice[COL_IS_PAD] = Goldilocks::ONE;
-        slice[COL_ACC1_BEFORE] = cur_acc1;
-        slice[COL_ACC1_AFTER] = cur_acc1;
-        slice[COL_ACC2_BEFORE] = cur_acc2;
-        slice[COL_ACC2_AFTER] = cur_acc2;
+        slice[COL_NF_DIG_BEFORE_0..COL_NF_DIG_BEFORE_0 + 4].copy_from_slice(&cur_nf_dig);
+        slice[COL_NF_DIG_AFTER_0..COL_NF_DIG_AFTER_0 + 4].copy_from_slice(&cur_nf_dig);
         slice[COL_COUNT_BEFORE] = Goldilocks::new(cur_count);
         slice[COL_COUNT_AFTER] = Goldilocks::new(cur_count);
         let _ = fill_poseidon2_witness_row(slice, zero_pin);
         row_idx += 1;
     }
 
+    let final_nf_digest = core::array::from_fn(|i| cur_nf_dig[i].as_canonical_u64());
     let public_inputs = FcmpPublicInputs {
         fcmp_root: expected_root,
-        init_nf_acc1,
-        final_nf_acc1: cur_acc1.as_canonical_u64(),
-        init_nf_acc2,
-        final_nf_acc2: cur_acc2.as_canonical_u64(),
-        mix_alpha: mix_params.alpha,
-        mix_alpha2: mix_params.alpha2,
-        mix_alpha3: mix_params.alpha3,
-        mix_rho1: mix_params.rho1,
-        mix_delta: mix_params.delta,
-        mix_delta2: mix_params.delta2,
-        mix_delta3: mix_params.delta3,
-        mix_rho2: mix_params.rho2,
-        mix_beta: mix_params.beta,
+        init_nf_digest,
+        final_nf_digest,
         spend_count,
         trace_rows,
     };
@@ -1198,10 +1014,9 @@ fn build_fcmp_trace_and_inputs(
 pub fn prove_fcmp_batch_raw(
     spends: &[FcmpSpendWitness],
     expected_root: FcmpDigest,
-    init_nf_acc1: u64,
-    init_nf_acc2: u64,
+    init_nf_digest: FcmpDigest,
 ) -> Result<(RawStarkProof, FcmpPublicInputs, Vec<FcmpDigest>), ProverError> {
-    let bundle = build_fcmp_trace_and_inputs(spends, expected_root, init_nf_acc1, init_nf_acc2)?;
+    let bundle = build_fcmp_trace_and_inputs(spends, expected_root, init_nf_digest)?;
     let config = default_stark_config();
     let proof = prove(&config, &VeyFcmpAir, bundle.trace, &bundle.pis_vec)
         .map_err(|err| ProverError::ProvingFailed(format!("{err:?}")))?;
@@ -1231,11 +1046,10 @@ pub fn verify_fcmp_batch_raw(
 pub fn prove_fcmp_batch(
     spends: &[FcmpSpendWitness],
     expected_root: FcmpDigest,
-    init_nf_acc1: u64,
-    init_nf_acc2: u64,
+    init_nf_digest: FcmpDigest,
 ) -> Result<FcmpBatchProof, ProverError> {
     let (raw_proof, public_inputs, nullifiers) =
-        prove_fcmp_batch_raw(spends, expected_root, init_nf_acc1, init_nf_acc2)?;
+        prove_fcmp_batch_raw(spends, expected_root, init_nf_digest)?;
     let proof_json = serde_json::to_vec(&raw_proof)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
     Ok(FcmpBatchProof {
@@ -1356,8 +1170,8 @@ mod tests {
             path: tree.prove(idx).expect("path after full epoch append"),
         }];
 
-        let proof =
-            prove_fcmp_batch(&witnesses, tree.root(), 7, 11).expect("prove single depth-32 FCMP");
+        let proof = prove_fcmp_batch(&witnesses, tree.root(), [7, 11, 13, 17])
+            .expect("prove single depth-32 FCMP");
         assert_eq!(proof.public_inputs.trace_rows, 64);
         assert_eq!(proof.public_inputs.spend_count, 1);
         assert_eq!(proof.nullifiers.len(), 1);
@@ -1388,7 +1202,8 @@ mod tests {
             })
             .collect();
 
-        let proof = prove_fcmp_batch(&spends, tree.root(), 19, 31).expect("prove 16-spend FCMP");
+        let proof =
+            prove_fcmp_batch(&spends, tree.root(), [19, 31, 37, 41]).expect("prove 16-spend FCMP");
         assert_eq!(proof.public_inputs.spend_count, 16);
         assert_eq!(proof.public_inputs.trace_rows, 1024);
 
@@ -1417,17 +1232,19 @@ mod tests {
             path: path0.clone(),
         };
 
+        let init_dig = [1, 2, 3, 4];
         let mut wrong_sk = valid_w.clone();
         wrong_sk.spend_sk[0] = canonical_fe(wrong_sk.spend_sk[0] + 1);
-        assert!(prove_fcmp_batch(&[wrong_sk], root, 1, 2).is_err());
+        assert!(prove_fcmp_batch(&[wrong_sk], root, init_dig).is_err());
 
         let mut wrong_sib = valid_w.clone();
         wrong_sib.path.siblings[17][0] = canonical_fe(wrong_sib.path.siblings[17][0] + 1);
-        assert!(prove_fcmp_batch(&[wrong_sib], root, 1, 2).is_err());
+        assert!(prove_fcmp_batch(&[wrong_sib], root, init_dig).is_err());
 
-        assert!(prove_fcmp_batch(&[valid_w.clone(), valid_w.clone()], root, 1, 2).is_err());
+        assert!(prove_fcmp_batch(&[valid_w.clone(), valid_w.clone()], root, init_dig).is_err());
 
-        let (raw, pis, nfs) = prove_fcmp_batch_raw(&[valid_w], root, 1, 2).expect("prove valid");
+        let (raw, pis, nfs) =
+            prove_fcmp_batch_raw(&[valid_w], root, init_dig).expect("prove valid");
         let mut bad_root_pis = pis.clone();
         bad_root_pis.fcmp_root[0] = canonical_fe(bad_root_pis.fcmp_root[0] + 1);
         assert!(verify_fcmp_batch_raw(&raw, &bad_root_pis, &nfs).is_err());
@@ -1435,34 +1252,23 @@ mod tests {
         let mut bad_nfs = nfs.clone();
         bad_nfs[0][0] = canonical_fe(bad_nfs[0][0] + 1);
         assert_ne!(
-            derive_fcmp_mix(root, 1, 2, 1, 64, &nfs),
-            derive_fcmp_mix(root, 1, 2, 1, 64, &bad_nfs)
+            compute_fcmp_nullifier_digest(init_dig, &nfs).unwrap(),
+            compute_fcmp_nullifier_digest(init_dig, &bad_nfs).unwrap()
         );
         assert!(verify_fcmp_batch_raw(&raw, &pis, &bad_nfs).is_err());
 
-        // Independent challenges prevent cross-spend acc1 cancellation (`d0=[1,0,0,0], d1=[0,p-1,0,0]`).
+        // Non-linear Poseidon2-12 sponge rejects cross-spend order swaps and additive perturbations.
         let nf0 = [100u64, 200, 300, 400];
         let nf1 = [500u64, 600, 700, 800];
+        let d_ab = compute_fcmp_nullifier_digest(init_dig, &[nf0, nf1]).unwrap();
+        let d_ba = compute_fcmp_nullifier_digest(init_dig, &[nf1, nf0]).unwrap();
+        assert_ne!(d_ab, d_ba);
         let forged0 = [101u64, 200, 300, 400];
         let forged1 = [500u64, 599, 700, 800];
-        let mp = derive_fcmp_mix(root, 1, 2, 2, 128, &[nf0, nf1]);
-        let mc = MixChallenges {
-            alpha: Goldilocks::new(mp.alpha),
-            alpha2: Goldilocks::new(mp.alpha2),
-            alpha3: Goldilocks::new(mp.alpha3),
-            rho1: Goldilocks::new(mp.rho1),
-            delta: Goldilocks::new(mp.delta),
-            delta2: Goldilocks::new(mp.delta2),
-            delta3: Goldilocks::new(mp.delta3),
-            rho2: Goldilocks::new(mp.rho2),
-            beta: Goldilocks::new(mp.beta),
-        };
-        let (a1, a2) = fold_nullifier_step(Goldilocks::ONE, Goldilocks::TWO, nf0, &mc);
-        let (a1, a2) = fold_nullifier_step(a1, a2, nf1, &mc);
-        let (f1, f2) = fold_nullifier_step(Goldilocks::ONE, Goldilocks::TWO, forged0, &mc);
-        let (f1, f2) = fold_nullifier_step(f1, f2, forged1, &mc);
-        assert_ne!(a1, f1, "acc1 must not cancel across spends");
-        assert_ne!(a2, f2, "acc2 must not cancel across spends");
+        assert_ne!(
+            d_ab,
+            compute_fcmp_nullifier_digest(init_dig, &[forged0, forged1]).unwrap()
+        );
 
         let mut bad_deg = raw;
         bad_deg.degree_bits += 1;
@@ -1485,7 +1291,7 @@ mod tests {
             rcm,
             path: tree.prove(idx).expect("path"),
         };
-        let mut proof = prove_fcmp_batch(&[w], tree.root(), 3, 5).expect("prove");
+        let mut proof = prove_fcmp_batch(&[w], tree.root(), [3, 5, 7, 9]).expect("prove");
         assert!(verify_fcmp_batch(&proof).is_ok());
 
         let mut flipped = false;

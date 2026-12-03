@@ -1977,16 +1977,42 @@ fn verify_attack_check_20_pool_freeze(rng: &mut DeterministicRng, victim_root: [
         .expect("seed shielded pool");
 
     let pq_seed = [0x99u8; 32];
-    let rec_amt = 120 * MOTES_PER_VYLT;
+    let rec_amt = seed_val;
     let rec_cm = compute_pq_recovery_commitment(&pq_seed, &claim_kp.public_key(), rec_amt);
+    let (rec_sk, _) = recipient
+        .recover_output(&ledger.committed_outputs[0].output.stealth)
+        .expect("recover seeded note");
+    let reg_anchor = ledger.accumulator.root();
+    let pq_proof = veylith_ledger::PqRecoveryRegistrationProof::prove(
+        rng,
+        reg_anchor,
+        0,
+        &ledger.committed_outputs[0].output,
+        rec_sk,
+        blind,
+        ledger.accumulator.prove(0).expect("merkle proof"),
+        rec_cm,
+        rec_amt,
+    );
     ledger
-        .register_pq_recovery_commitment(rec_cm, [0x91u8; 32], rec_amt)
+        .register_pq_recovery_commitment(rec_cm, rec_amt, &pq_proof)
         .expect("register valid PQ recovery commitment");
 
+    let forged_inflated = veylith_ledger::PqRecoveryRegistrationProof::prove(
+        rng,
+        reg_anchor,
+        0,
+        &ledger.committed_outputs[0].output,
+        rec_sk,
+        blind,
+        ledger.accumulator.prove(0).expect("merkle proof"),
+        [0xAAu8; 32],
+        seed_val + 1,
+    );
     let err_over_reg = ledger
-        .register_pq_recovery_commitment([0xAAu8; 32], [0x92u8; 32], seed_val)
+        .register_pq_recovery_commitment([0xAAu8; 32], seed_val + 1, &forged_inflated)
         .unwrap_err();
-    assert_eq!(err_over_reg, LedgerError::ShieldedPoolUnderflow);
+    assert_eq!(err_over_reg, LedgerError::InvalidBalanceProof);
 
     ledger
         .freeze_shielded_pool(1)
@@ -3062,8 +3088,8 @@ fn run_fcmp_benchmark(seed: u64) {
             .collect();
 
         let t_prove = Instant::now();
-        let (raw_proof, pis, nfs) =
-            prove_fcmp_batch_raw(&spends, root, 17, 29).expect("prove depth-32 FCMP batch");
+        let (raw_proof, pis, nfs) = prove_fcmp_batch_raw(&spends, root, [17, 29, 43, 59])
+            .expect("prove depth-32 FCMP batch");
         let prove_dt = t_prove.elapsed();
         let proof_bytes = serde_json::to_vec(&raw_proof)
             .expect("serialize FCMP proof")

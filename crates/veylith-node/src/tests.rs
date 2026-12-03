@@ -4421,3 +4421,132 @@ fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_a
         "expected tightened route limit rejection before EOF, got: {ws_err}"
     );
 }
+
+#[test]
+fn checkpoint_blocks_single_validator_quorum_bypass_frontier_skip_and_ws_non_binary() {
+    use veylith_consensus::{empty_batch_root, DagHeader};
+    use veylith_crypto::DeterministicRng;
+
+    let cfg = NodeConfig {
+        seed: 9601,
+        mode: NodeMode::Demo,
+        epoch_rounds: Some(16),
+        ..NodeConfig::default()
+    };
+    let mut producer = NodeEngine::new_with_config(cfg.clone(), None).expect("bootstrap producer");
+    let mut consumer = NodeEngine::new_with_config(cfg, None).expect("bootstrap consumer");
+
+    // Advance 3 rounds so producer has a valid multi-round checkpoint.
+    for _ in 0..3 {
+        let _ = producer.advance_round(&[]).expect("advance round");
+    }
+    let valid_bundle = producer.export_checkpoint_bundle().expect("export valid");
+
+    // 1. CRITICAL: Single Byzantine validator strips other 3 validators from snapshot.stakes and signs alone.
+    let mut forged = valid_bundle.clone();
+    let byz = producer.validators[0].clone();
+    forged
+        .snapshot
+        .stakes
+        .retain(|s| s.burn_commitment == byz.burn_commitment);
+    forged.dag_headers.clear();
+    forged.summary.next_round = consumer.next_round;
+    forged.summary.executed_anchor_count = 0;
+    forged.summary.executed_headers_root =
+        NodeEngine::compute_executed_headers_root(&std::collections::HashSet::new());
+    forged.bundle_digest = NodeEngine::compute_checkpoint_bundle_digest(
+        forged.version,
+        &forged.summary,
+        &forged.snapshot,
+        &forged.dag_headers,
+    )
+    .expect("recompute forged bundle digest");
+    let mut rng = DeterministicRng::from_seed(9601);
+    let forged_state_digest = NodeEngine::compute_checkpoint_state_digest(
+        forged.version,
+        &forged.summary,
+        &forged.snapshot,
+    )
+    .expect("recompute forged state digest");
+    let (r, s) = byz.sign_checkpoint(&mut rng, &forged_state_digest);
+    forged.attestations = vec![CheckpointAttestation {
+        validator_burn_commitment: byz.burn_commitment,
+        sig_r: r,
+        sig_s: s,
+    }];
+    let err = consumer
+        .import_verified_checkpoint(forged)
+        .expect_err("single-validator committee shrinkage bypass MUST be rejected");
+    assert!(
+        err.contains("same-epoch checkpoint committee mismatches")
+            || err.contains("trusted local committee"),
+        "unexpected error: {err}"
+    );
+
+    // 2. HIGH: Injecting a single uncertified frontier header at round `next_round` must not advance next_round.
+    let mut frontier_bundle = valid_bundle.clone();
+    let frontier_r = frontier_bundle.summary.next_round;
+    let prev_parents: Vec<[u8; 32]> = frontier_bundle
+        .dag_headers
+        .iter()
+        .filter(|h| h.round == frontier_r - 1)
+        .map(DagHeader::digest)
+        .collect();
+    let br = empty_batch_root(producer.epoch, frontier_r);
+    let d_frontier = DagHeader::compute_digest(
+        veylith_consensus::DAG_HEADER_SUITE_V1_TRAPDOOR,
+        producer.epoch,
+        frontier_r,
+        &byz.burn_commitment,
+        &prev_parents,
+        &br,
+    );
+    let sched0 = byz
+        .prepare_epoch(producer.epoch, producer.epoch_rounds)
+        .expect("sched0");
+    let sig_f = byz
+        .sign_round_header(&sched0, frontier_r, d_frontier)
+        .expect("sign frontier");
+    let uncertified_hdr = DagHeader::new(
+        producer.epoch,
+        frontier_r,
+        byz.burn_commitment,
+        prev_parents,
+        br,
+        sig_f,
+    );
+    frontier_bundle.dag_headers.push(uncertified_hdr);
+    frontier_bundle.bundle_digest = NodeEngine::compute_checkpoint_bundle_digest(
+        frontier_bundle.version,
+        &frontier_bundle.summary,
+        &frontier_bundle.snapshot,
+        &frontier_bundle.dag_headers,
+    )
+    .expect("recompute frontier bundle digest");
+    consumer
+        .import_verified_checkpoint(frontier_bundle)
+        .expect("valid quorum frontier import succeeds");
+    assert_eq!(
+        consumer.next_round, frontier_r,
+        "uncertified single frontier header at round {frontier_r} must not advance next_round"
+    );
+
+    // 3. LOW: Non-binary WebSocket data frame (OP_TEXT) on RPC WS route must reject before reading payload.
+    let mut text_wire = Vec::new();
+    text_wire.push(0x80 | http::ws::OP_TEXT);
+    text_wire.push(127);
+    text_wire.extend_from_slice(&(1024u64 * 1024).to_be_bytes());
+    let mut text_cur = std::io::Cursor::new(text_wire);
+    let text_err = http::ws::read_ws_frame_with_route_limit(
+        &mut text_cur,
+        MAX_HTTP_BODY_BYTES,
+        false,
+        rpc::node_route_max_body_bytes,
+        std::time::Instant::now() + http::WS_IDLE_TIMEOUT,
+    )
+    .expect_err("OP_TEXT on RPC WS must fail immediately before reading payload");
+    assert!(
+        text_err.contains("binary frames"),
+        "expected binary-frame rejection, got: {text_err}"
+    );
+}

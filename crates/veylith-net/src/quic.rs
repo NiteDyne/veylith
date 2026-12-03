@@ -187,20 +187,29 @@ fn build_quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig, [u8
         .map_err(|e| NetError::Io(format!("QUIC server crypto setup failed: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_crypto));
 
-    let mut transport_cfg = quinn::TransportConfig::default();
+    let mut server_transport = quinn::TransportConfig::default();
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS)) {
-        transport_cfg.max_idle_timeout(Some(idle));
+        server_transport.max_idle_timeout(Some(idle));
     }
-    transport_cfg.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport_cfg.max_concurrent_uni_streams(64u32.into());
-    transport_cfg.max_concurrent_bidi_streams(0u32.into());
-    let shared_transport = Arc::new(transport_cfg);
-    server_cfg.transport_config(Arc::clone(&shared_transport));
+    // Never send server keep-alive PINGs on inbound QUIC connections so silent peers hit idle teardown.
+    server_transport.keep_alive_interval(None);
+    server_transport.max_concurrent_uni_streams(64u32.into());
+    server_transport.max_concurrent_bidi_streams(0u32.into());
+    server_cfg.transport_config(Arc::new(server_transport));
+
+    let mut client_transport = quinn::TransportConfig::default();
+    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS)) {
+        client_transport.max_idle_timeout(Some(idle));
+    }
+    client_transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    client_transport.max_concurrent_uni_streams(64u32.into());
+    client_transport.max_concurrent_bidi_streams(0u32.into());
+    let client_transport = Arc::new(client_transport);
 
     let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.as_slice().to_vec()));
     let client_cfg = build_quic_client_config_with_cert(
         provider,
-        shared_transport,
+        client_transport,
         Some((cert_der, client_key)),
     )?;
     Ok((server_cfg, client_cfg, local_peer_id))
@@ -413,8 +422,10 @@ async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<
     .map_err(|_| NetError::Timeout)?
 }
 
-/// Maximum concurrent non-blocking outbound QUIC relay tasks spawned by `veylith-quic-dispatch`.
+/// Maximum concurrent non-blocking outbound QUIC relay tasks reserved for configured/pinned peers.
 const QUIC_MAX_INFLIGHT_OUTBOUND: usize = 64;
+/// Separate smaller outbound QUIC permit pool for unauthenticated PEX peers.
+const QUIC_PEX_MAX_INFLIGHT_OUTBOUND: usize = 16;
 
 /// Asynchronous `quinn` QUIC transport exposed synchronously to `P2pNode`.
 pub struct QuicTransport {
@@ -426,6 +437,7 @@ pub struct QuicTransport {
     endpoint: quinn::Endpoint,
     conns: Mutex<HashMap<SocketAddr, quinn::Connection>>,
     outbound_permits: Arc<tokio::sync::Semaphore>,
+    pex_outbound_permits: Arc<tokio::sync::Semaphore>,
     worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -503,6 +515,9 @@ impl QuicTransport {
             endpoint: endpoint.clone(),
             conns: Mutex::new(HashMap::new()),
             outbound_permits: Arc::new(tokio::sync::Semaphore::new(QUIC_MAX_INFLIGHT_OUTBOUND)),
+            pex_outbound_permits: Arc::new(tokio::sync::Semaphore::new(
+                QUIC_PEX_MAX_INFLIGHT_OUTBOUND,
+            )),
             worker_handle: Mutex::new(None),
         });
 
@@ -592,9 +607,11 @@ impl QuicTransport {
                         let conn_tx = tx_inbound.clone();
                         tokio::spawn(async move {
                             let _guard = guard;
-                            let conn = match incoming.await {
-                                Ok(c) => c,
-                                Err(_) => return,
+                            let conn = match tokio::time::timeout(MAX_P2P_FRAME_DURATION, incoming)
+                                .await
+                            {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(_)) | Err(_) => return,
                             };
                             if verify_peer_conn_identity(
                                 &conn,
@@ -609,6 +626,7 @@ impl QuicTransport {
                                 conn.close(4u32.into(), b"unauthenticated_peer");
                                 return;
                             }
+                            let mut last_activity = tokio::time::Instant::now();
                             while !conn_shutdown.load(Ordering::Acquire) {
                                 if conn_inner
                                     .lock()
@@ -616,6 +634,10 @@ impl QuicTransport {
                                     .unwrap_or(true)
                                 {
                                     conn.close(1u32.into(), b"banned");
+                                    break;
+                                }
+                                if last_activity.elapsed() >= crate::MAX_TCP_IDLE_DURATION {
+                                    conn.close(5u32.into(), b"idle_timeout");
                                     break;
                                 }
                                 let recv = match tokio::time::timeout(
@@ -630,6 +652,7 @@ impl QuicTransport {
                                 };
                                 match read_quic_frame(recv).await {
                                     Ok(msg) => {
+                                        last_activity = tokio::time::Instant::now();
                                         if conn_tx.try_send((peer_addr, msg)).is_err() {
                                             tokio::time::sleep(Duration::from_millis(5)).await;
                                         }
@@ -713,7 +736,19 @@ impl QuicTransport {
         if payload.is_empty() || payload.len() > MAX_P2P_FRAME_BYTES {
             return;
         }
-        let Ok(permit) = Arc::clone(&self.outbound_permits).try_acquire_owned() else {
+        let norm = canonical_sock_addr(target);
+        let is_protected = self.is_pinned_peer(&norm)
+            || self
+                .inner
+                .lock()
+                .map(|g| g.configured_peers.contains(&norm))
+                .unwrap_or(false);
+        let pool = if is_protected {
+            &self.outbound_permits
+        } else {
+            &self.pex_outbound_permits
+        };
+        let Ok(permit) = Arc::clone(pool).try_acquire_owned() else {
             return;
         };
         let handle = {
@@ -812,6 +847,9 @@ impl QuicTransport {
         {
             conn.close(4u32.into(), b"peer_id_mismatch");
             crate::penalize_identity_mismatch(&self.inner, &self.pinned_peers, cache_key);
+            if let Ok(mut g) = self.inner.lock() {
+                g.record_dial_result(cache_key, false);
+            }
             return Err(err);
         }
 

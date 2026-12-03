@@ -164,44 +164,6 @@ fn combine_hybrid_shared_secret_into(
     hasher.finalize_into(out);
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct SeededMlKemRng {
-    seed_bytes: [u8; 64],
-    offset: usize,
-}
-
-impl rand_core::RngCore for SeededMlKemRng {
-    fn next_u32(&mut self) -> u32 {
-        let mut buf = [0u8; 4];
-        self.fill_bytes(&mut buf);
-        u32::from_le_bytes(buf)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut buf = [0u8; 8];
-        self.fill_bytes(&mut buf);
-        u64::from_le_bytes(buf)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let _ = self.try_fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        let end = self
-            .offset
-            .checked_add(dest.len())
-            .filter(|&e| e <= self.seed_bytes.len())
-            .ok_or_else(|| rand_core::Error::from(core::num::NonZeroU32::MIN))?;
-        dest.copy_from_slice(&self.seed_bytes[self.offset..end]);
-        self.seed_bytes[self.offset..end].zeroize();
-        self.offset = end;
-        Ok(())
-    }
-}
-
-impl rand_core::CryptoRng for SeededMlKemRng {}
-
 /// Validated hybrid X25519 + ML-KEM-768 public key (`x25519_pk[32] || mlkem768_ek[1184]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridKemPublicKey {
@@ -507,12 +469,11 @@ impl HybridKemKeypair {
         let mut xof = hasher.finalize_xof();
 
         let mut x25519_sk = Zeroizing::new([0u8; X25519_SECRET_KEY_LEN]);
-        let mut mlkem_rng = SeededMlKemRng {
-            seed_bytes: [0u8; 64],
-            offset: 0,
-        };
+        let mut mlkem_d = Zeroizing::new([0u8; 32]);
+        let mut mlkem_z = Zeroizing::new([0u8; 32]);
         xof.fill(&mut *x25519_sk);
-        xof.fill(&mut mlkem_rng.seed_bytes);
+        xof.fill(&mut *mlkem_d);
+        xof.fill(&mut *mlkem_z);
 
         if is_all_zero_ct(&x25519_sk) {
             return Err(PqKemError::InvalidX25519Key);
@@ -521,8 +482,7 @@ impl HybridKemKeypair {
         if is_zero_x25519_output_ct(&x25519_pk) {
             return Err(PqKemError::InvalidX25519Key);
         }
-        let (mlkem_ek, mlkem_dk) = ml_kem_768::KG::try_keygen_with_rng(&mut mlkem_rng)
-            .map_err(PqKemError::MlKemFailure)?;
+        let (mlkem_ek, mlkem_dk) = ml_kem_768::KG::keygen_from_seed(*mlkem_d, *mlkem_z);
         let out_sk = core::mem::replace(&mut *x25519_sk, [0u8; X25519_SECRET_KEY_LEN]);
         x25519_sk.zeroize();
         Ok(Self {

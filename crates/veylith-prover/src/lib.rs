@@ -6,11 +6,12 @@
 //!   (`p = 2^64 - 2^32 + 1`), enforcing `in_motes == out_motes + fee_motes` via boolean bit
 //!   decompositions (`out_motes < 2^59`, `fee_motes < 2^40`), pool monotonicity, and an in-circuit
 //!   256-bit Poseidon2-12 cryptographic sponge chain (`init_digest -> final_digest`) over up to
-//!   `MAX_BATCH_ROWS` transitions.
+//!   `MAX_BATCH_TRANSITIONS` transitions.
 //! - `fcmp`: in-circuit depth-32 Poseidon2-12 Full-Chain Membership Proof AIR (`VeyFcmpAir`).
 //!
 //! Both circuits instantiate `TwoAdicFriPcs` over Goldilocks (`log_blowup = 2`, `num_queries = 56`,
-//! `query_proof_of_work_bits = 16`, `128`-bit conjectured FRI security).
+//! `query_proof_of_work_bits = 16`, `batch_proof_of_work_bits = 10`, `ood_proof_of_work_bits = 16`,
+//! `128`-bit conjectured FRI and OOD security).
 
 use std::fmt;
 
@@ -67,6 +68,10 @@ pub const FRI_LOG_BLOWUP: usize = 2;
 pub const FRI_NUM_QUERIES: usize = 56;
 /// FRI query PoW grinding bits (`query_proof_of_work_bits = 16`).
 pub const FRI_QUERY_POW_BITS: usize = 16;
+/// FRI batch-opening PoW grinding bits (`batch_proof_of_work_bits = 10`).
+pub const FRI_BATCH_POW_BITS: usize = 10;
+/// Out-of-domain sampling PoW grinding bits (`ood_proof_of_work_bits = 16`), lifting OOD soundness above 128 bits.
+pub const STARK_OOD_POW_BITS: usize = 16;
 /// Conjectured FRI soundness: `log_blowup * num_queries + query_pow_bits = 2 * 56 + 16 = 128` bits.
 pub const CONJECTURED_SOUNDNESS_BITS: usize = FRI_LOG_BLOWUP * FRI_NUM_QUERIES + FRI_QUERY_POW_BITS;
 /// Maximum accepted serialized STARK proof JSON byte length (`4 MiB`).
@@ -495,14 +500,14 @@ pub fn default_stark_config() -> VeyStarkConfig {
         log_final_poly_len: 0,
         max_log_arity: 1,
         num_queries: FRI_NUM_QUERIES,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: FRI_BATCH_POW_BITS,
         commit_proof_of_work_bits: 0,
         query_proof_of_work_bits: FRI_QUERY_POW_BITS,
         mmcs: challenge_mmcs,
     };
     let pcs = Pcs::new(Dft::default(), val_mmcs, fri_params);
     let challenger = Challenger::new(perm);
-    VeyStarkConfig::new(pcs, challenger)
+    VeyStarkConfig::new(pcs, challenger).with_ood_proof_of_work_bits(STARK_OOD_POW_BITS)
 }
 
 /// Convert validated `BatchPublicInputs` to canonical `Goldilocks` public values.

@@ -1685,6 +1685,10 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         configured_peers: HashSet::new(),
         peers: Vec::new(),
         pex_failures: HashMap::new(),
+        pex_cooldown: HashMap::new(),
+        pex_last_from: HashMap::new(),
+        peer_msg_rate: HashMap::new(),
+        committee_keys: HashSet::new(),
         bridge_keys: Arc::new(Mutex::new(HashMap::new())),
         router: DandelionRouter::new(1, DandelionConfig::default()),
         gate: PreVerifyGate::default(),
@@ -1713,6 +1717,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         tofu_peers: Arc::new(Mutex::new(quic::TofuCache::default())),
         inner: Arc::clone(&inner),
         inflight_outbound: Arc::new(AtomicUsize::new(0)),
+        pex_inflight_outbound: Arc::new(AtomicUsize::new(0)),
     };
     let srv_handle = std::thread::spawn(move || {
         let (sock, peer_addr) = listener.accept().unwrap();
@@ -2114,5 +2119,75 @@ fn checkpoint_attestation_dedup_ignores_unbound_meta_and_pex_failures_evict_only
     assert!(!node.is_banned(&rogue.local_addr()));
 
     rogue.shutdown();
+    node.shutdown();
+}
+
+#[test]
+fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldown() {
+    use std::collections::HashSet;
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+
+    // 1. adjust_with_floor with negative delta must never raise an already-banned peer above ban threshold.
+    let mut pt = PeerTable::default();
+    let target: SocketAddr = "203.0.113.10:9000".parse().unwrap();
+    for _ in 0..5 {
+        pt.adjust(target, PENALTY_INVALID_PAYLOAD);
+    }
+    assert!(pt.is_banned(&target));
+    let (score_after, banned_after) =
+        pt.adjust_with_floor(target, PENALTY_INVALID_PAYLOAD, BAN_SCORE_THRESHOLD + 1);
+    assert!(banned_after);
+    assert!(score_after <= BAN_SCORE_THRESHOLD);
+
+    // 2. Two IPv6 peers sharing a /64 prefix share ip_scores.
+    let v6_a: SocketAddr = "[2001:db8:abcd:1::1]:9000".parse().unwrap();
+    let v6_b: SocketAddr = "[2001:db8:abcd:1::9999]:9001".parse().unwrap();
+    for _ in 0..4 {
+        pt.adjust(v6_a, PENALTY_INVALID_PAYLOAD);
+    }
+    assert!(pt.is_banned(&v6_a));
+    assert!(pt.is_banned(&v6_b));
+
+    // 3. Evicted PEX peer enters negative cooldown and cannot be immediately re-injected.
+    let pex_dead: SocketAddr = "127.0.0.1:3".parse().unwrap();
+    let mut node =
+        P2pNode::spawn("127.0.0.1:0", 79, 1, DandelionConfig::default(), vec![]).unwrap();
+    assert_eq!(node.add_discovered_peers(vec![pex_dead]), 1);
+    let dummy_msg = WireMessage::PeerExchange(vec![]);
+    for _ in 0..3 {
+        let _ = node.sender.send_wire(&pex_dead, &dummy_msg);
+    }
+    assert!(!node.known_peers().contains(&pex_dead));
+    assert_eq!(node.add_discovered_peers(vec![pex_dead]), 0);
+
+    // 4. Non-committee DagHeaderBroadcast and CheckpointAttest are dropped & penalized when committee_keys set.
+    let mut rng = DeterministicRng::from_seed(7802);
+    let allowed_val = TrapdoorValidatorKey::generate(&mut rng);
+    let rogue_val = TrapdoorValidatorKey::generate(&mut rng);
+    let mut committee = HashSet::new();
+    committee.insert(allowed_val.burn_commitment);
+    node.set_committee_keys(committee);
+
+    let rogue_peer: SocketAddr = "198.51.100.44:9001".parse().unwrap();
+    let (sig_r, sig_s) = rogue_val.sign_checkpoint(&mut rng, &[0x55; 32]);
+    let rogue_att = P2pCheckpointAttestation {
+        epoch: 1,
+        next_round: 2,
+        bundle_digest: [0x55; 32],
+        validator_burn_commitment: rogue_val.burn_commitment,
+        sig_r,
+        sig_s,
+    };
+    for _ in 0..4 {
+        dispatch_inbound_wire_message(
+            WireMessage::CheckpointAttest(rogue_att),
+            rogue_peer,
+            &node.inner,
+            &node.sender,
+        );
+    }
+    assert!(node.is_banned(&rogue_peer));
+    assert!(node.inner.lock().unwrap().received_attestations.is_empty());
+
     node.shutdown();
 }

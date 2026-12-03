@@ -321,6 +321,14 @@ pub mod ws {
             if is_control && !fin {
                 return Err(String::from("fragmented WebSocket control frame rejected"));
             }
+            if route_limit.is_some() && !is_control {
+                if assembled_opcode.is_none() && opcode != OP_BINARY {
+                    return Err(String::from("RPC WebSocket requires binary frames"));
+                }
+                if assembled_opcode.is_some() && opcode != OP_CONT {
+                    return Err(String::from("unexpected WebSocket data opcode mid-message"));
+                }
+            }
 
             let len7 = head[1] & 0x7f;
             let payload_len: usize = match len7 {
@@ -1079,6 +1087,8 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
     let mut content_length: Option<usize> = None;
     let mut seen_host = false;
     let mut seen_origin = false;
+    let mut seen_fetch_site = false;
+    let mut seen_content_type = false;
     let mut headers = Vec::new();
     for line in lines {
         if line.contains(['\r', '\n']) {
@@ -1120,6 +1130,18 @@ fn read_http_head(stream: &mut ServerStream, deadline: Instant) -> Result<HttpHe
                 return Err(HttpHeadError::Malformed("duplicate Origin header"));
             }
             seen_origin = true;
+        }
+        if key.eq_ignore_ascii_case("sec-fetch-site") {
+            if seen_fetch_site {
+                return Err(HttpHeadError::Malformed("duplicate Sec-Fetch-Site header"));
+            }
+            seen_fetch_site = true;
+        }
+        if key.eq_ignore_ascii_case("content-type") {
+            if seen_content_type {
+                return Err(HttpHeadError::Malformed("duplicate Content-Type header"));
+            }
+            seen_content_type = true;
         }
         if key.eq_ignore_ascii_case("transfer-encoding") {
             return Err(HttpHeadError::Unsupported(
@@ -1362,6 +1384,26 @@ where
                     } else {
                         let _ = json_err(&mut stream, "403 Forbidden", "missing Host header");
                         return;
+                    }
+                }
+                if opt_ref.tls.is_some() {
+                    if let Some((_, origin_val)) = head
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                    {
+                        if !origin_val
+                            .trim()
+                            .to_ascii_lowercase()
+                            .starts_with("https://")
+                        {
+                            let _ = json_err(
+                                &mut stream,
+                                "403 Forbidden",
+                                "HTTPS listener requires https:// Origin",
+                            );
+                            return;
+                        }
                     }
                 }
 

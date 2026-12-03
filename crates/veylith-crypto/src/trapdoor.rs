@@ -198,15 +198,17 @@ pub fn verify_checkpoint_sig(
     )
 }
 
-/// Verifies a round header signature against the validator's anonymous `burn_commitment` and `epoch_slope_root`.
+/// Verifies a round header signature against the validator's anonymous `burn_commitment`,
+/// `expected_epoch`, and `epoch_slope_root`.
 pub fn verify_round_sig(
     burn_commitment: [u8; 32],
     epoch_slope_root: [u8; 32],
+    expected_epoch: u64,
     epoch_rounds: u64,
     header_digest: [u8; 32],
     sig: &RoundTrapdoorSig,
 ) -> bool {
-    if sig.round >= epoch_rounds {
+    if sig.epoch != expected_epoch || sig.round >= epoch_rounds {
         return false;
     }
     let Ok(round_idx) = usize::try_from(sig.round) else {
@@ -274,12 +276,14 @@ pub fn extract_burn_secret(
     if !verify_round_sig(
         burn_commitment,
         epoch_slope_root,
+        sig_a.epoch,
         epoch_rounds,
         digest_a,
         sig_a,
     ) || !verify_round_sig(
         burn_commitment,
         epoch_slope_root,
+        sig_a.epoch,
         epoch_rounds,
         digest_b,
         sig_b,

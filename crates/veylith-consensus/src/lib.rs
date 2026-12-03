@@ -1,6 +1,6 @@
 //! VeyDAG causal DAG-BFT ordering and VeilStake blind equivocation slashing.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -443,7 +443,19 @@ pub fn select_epoch_committee_with_vrf_proofs_for_epoch(
     }
 
     let mut ordered: Vec<usize> = (0..candidates.len()).collect();
-    ordered.sort_by_key(|&i| (candidates[i].0.validator_id, candidates[i].1));
+    ordered.sort_by_key(|&i| {
+        let (cand, vrf_pk, _) = &candidates[i];
+        let max_del = u128::from(cand.self_bond_motes) * u128::from(MAX_DELEGATION_MULTIPLE);
+        let eff_del = u128::from(cand.delegated_motes).min(max_del);
+        let eff_weight = u128::from(cand.self_bond_motes).saturating_add(eff_del);
+        (
+            cand.validator_id,
+            *vrf_pk,
+            eff_weight,
+            cand.self_bond_motes,
+            cand.delegated_motes,
+        )
+    });
 
     let mut seen_ids: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
     let mut seen_vrf_keys: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
@@ -499,7 +511,9 @@ pub struct VeyDag {
     pub committee: BTreeMap<[u8; 32], [u8; 32]>,
     pub headers: BTreeMap<(u64, [u8; 32]), DagHeader>,
     pub headers_by_digest: BTreeMap<[u8; 32], DagHeader>,
-    author_round_counts: BTreeMap<(u64, [u8; 32]), usize>,
+    author_round_digests: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
+    parent_ref_counts: HashMap<[u8; 32], usize>,
+    needed_parents_by_ref: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
     pub committed_anchors: Vec<CommittedAnchor>,
     pub committed_rounds: Vec<u64>,
 }
@@ -546,7 +560,9 @@ impl VeyDag {
             committee,
             headers: BTreeMap::new(),
             headers_by_digest: BTreeMap::new(),
-            author_round_counts: BTreeMap::new(),
+            author_round_digests: BTreeMap::new(),
+            parent_ref_counts: HashMap::new(),
+            needed_parents_by_ref: BTreeMap::new(),
             committed_anchors: Vec::new(),
             committed_rounds: Vec::new(),
         })
@@ -569,7 +585,7 @@ impl VeyDag {
         }
         let n = self.committee.len() as u64;
         let idx = if self.epoch_beacon == [0u8; 32] {
-            (round % n) as usize
+            ((round / WAVE_ROUNDS) % n) as usize
         } else {
             let d = hash32(
                 b"veylith.veydag.leader.v1",
@@ -589,6 +605,17 @@ impl VeyDag {
     /// Iterates over all retained headers including capped equivocating variants.
     pub fn all_headers(&self) -> impl Iterator<Item = &DagHeader> {
         self.headers_by_digest.values()
+    }
+
+    fn is_needed_parent(&self, round: u64, digest: &[u8; 32]) -> bool {
+        let Some(child_round) = round.checked_add(1) else {
+            return false;
+        };
+        let start = (child_round, [0u8; 32]);
+        let end = (child_round, [0xFFu8; 32]);
+        self.needed_parents_by_ref
+            .range(start..=end)
+            .any(|(_, parents)| parents.contains(digest))
     }
 
     /// Inserts an uncertified header; detects equivocation automatically and returns `SlashEvidence`.
@@ -624,6 +651,7 @@ impl VeyDag {
         if !verify_round_sig(
             header.author_burn_commitment,
             epoch_slope_root,
+            self.epoch,
             self.epoch_rounds,
             digest,
             &header.round_sig,
@@ -644,18 +672,20 @@ impl VeyDag {
             }
             let mut seen_parents = HashSet::with_capacity(header.parents.len());
             let mut seen_authors = HashSet::with_capacity(header.parents.len());
+            let mut missing_parent = false;
             for p in &header.parents {
                 if !seen_parents.insert(*p) {
                     return Err(ConsensusError::DuplicateParent);
                 }
-                let Some(parent_hdr) = self.headers_by_digest.get(p) else {
-                    return Err(ConsensusError::InvalidParent);
-                };
-                if parent_hdr.round != header.round - 1 {
-                    return Err(ConsensusError::InvalidParent);
-                }
-                if !seen_authors.insert(parent_hdr.author_burn_commitment) {
-                    return Err(ConsensusError::DuplicateParent);
+                if let Some(parent_hdr) = self.headers_by_digest.get(p) {
+                    if parent_hdr.round != header.round - 1 {
+                        return Err(ConsensusError::InvalidParent);
+                    }
+                    if !seen_authors.insert(parent_hdr.author_burn_commitment) {
+                        return Err(ConsensusError::DuplicateParent);
+                    }
+                } else {
+                    missing_parent = true;
                 }
             }
             if header.parents.len() < self.quorum() {
@@ -663,6 +693,14 @@ impl VeyDag {
                     required: self.quorum(),
                     got: header.parents.len(),
                 });
+            }
+            if missing_parent {
+                // Record missing parent digests from the first verified committee-signed header
+                // per (round, author) so referenced round r-1 equivocations are never dropped.
+                self.needed_parents_by_ref
+                    .entry((header.round, header.author_burn_commitment))
+                    .or_insert_with(|| header.parents.clone());
+                return Err(ConsensusError::InvalidParent);
             }
         }
 
@@ -674,14 +712,47 @@ impl VeyDag {
         if let Some(existing) = self.headers.get(&key).cloned() {
             let existing_digest = existing.digest();
             if existing_digest != digest {
-                // Retain up to MAX_HEADERS_PER_AUTHOR_ROUND headers per (round, author) in O(1)
-                // so honest r+1 parents referencing distinct equivocations are not dropped while bounding memory.
-                let stored_for_author_round =
-                    self.author_round_counts.get(&key).copied().unwrap_or(1);
-                if stored_for_author_round < MAX_HEADERS_PER_AUTHOR_ROUND {
+                let stored_len = self.author_round_digests.get(&key).map_or(1, Vec::len);
+                let is_needed = self.is_needed_parent(header.round, &digest);
+                let admit = if stored_len < MAX_HEADERS_PER_AUTHOR_ROUND {
+                    true
+                } else if is_needed {
+                    let evict_digest = self.author_round_digests.get(&key).and_then(|digests| {
+                        digests.iter().copied().find(|d| {
+                            *d != existing_digest
+                                && self.parent_ref_counts.get(d).copied().unwrap_or(0) == 0
+                                && !self.committed_anchors.iter().any(|a| a.digest == *d)
+                                && !self.is_needed_parent(header.round, d)
+                        })
+                    });
+                    if let Some(evicted) = evict_digest {
+                        if let Some(digests) = self.author_round_digests.get_mut(&key) {
+                            digests.retain(|d| *d != evicted);
+                        }
+                        if let Some(evicted_hdr) = self.headers_by_digest.remove(&evicted) {
+                            for p in &evicted_hdr.parents {
+                                if let Some(c) = self.parent_ref_counts.get_mut(p) {
+                                    *c = c.saturating_sub(1);
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        stored_len
+                            < MAX_HEADERS_PER_AUTHOR_ROUND.saturating_add(self.committee.len())
+                    }
+                } else {
+                    false
+                };
+                if admit {
+                    for p in &header.parents {
+                        *self.parent_ref_counts.entry(*p).or_insert(0) += 1;
+                    }
                     self.headers_by_digest.insert(digest, header.clone());
-                    self.author_round_counts
-                        .insert(key, stored_for_author_round.saturating_add(1));
+                    self.author_round_digests
+                        .entry(key)
+                        .or_insert_with(|| vec![existing_digest])
+                        .push(digest);
                     self.try_commit_anchors();
                 }
                 let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
@@ -712,9 +783,12 @@ impl VeyDag {
             return Ok(None);
         }
 
+        for p in &header.parents {
+            *self.parent_ref_counts.entry(*p).or_insert(0) += 1;
+        }
         self.headers_by_digest.insert(digest, header.clone());
         self.headers.insert(key, header);
-        self.author_round_counts.insert(key, 1);
+        self.author_round_digests.insert(key, vec![digest]);
         self.try_commit_anchors();
         Ok(None)
     }
@@ -2089,5 +2163,139 @@ mod tests {
         assert_eq!(picked_both.len(), 2);
         assert!(picked_both.contains(&cand_a.validator_id));
         assert!(picked_both.contains(&cand_b.validator_id));
+
+        // Duplicate validator_id with differing weights must tie-break identically in any input order.
+        let cand_a_heavy = StakeCandidate {
+            self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES * 20,
+            ..cand_a
+        };
+        let fwd = vec![
+            (cand_a, vrf_a.public(), proof_a),
+            (cand_a_heavy, vrf_a.public(), proof_a),
+            (cand_b, vrf_b.public(), proof_b),
+        ];
+        let mut rev = fwd.clone();
+        rev.reverse();
+        assert_eq!(
+            select_epoch_committee_with_vrf_proofs_for_epoch(7, &fwd, beacon, 1),
+            select_epoch_committee_with_vrf_proofs_for_epoch(7, &rev, beacon, 1)
+        );
+    }
+
+    #[test]
+    fn round_leader_rotates_all_validators_when_committee_divisible_by_wave_rounds() {
+        let mut rng = DeterministicRng::from_seed(5502);
+        let committee: Vec<EpochValidator> = (0..6)
+            .map(|_| {
+                let k = TrapdoorValidatorKey::generate(&mut rng);
+                let sched = k.prepare_epoch(1, 24).unwrap();
+                EpochValidator {
+                    burn_commitment: k.burn_commitment,
+                    epoch_slope_root: sched.epoch_slope_root,
+                }
+            })
+            .collect();
+        let dag = VeyDag::new(1, 24, committee).unwrap();
+        let mut seen = HashSet::new();
+        for wave in 0..6u64 {
+            seen.insert(dag.round_leader(wave * WAVE_ROUNDS).unwrap());
+        }
+        assert_eq!(seen.len(), 6);
+    }
+
+    #[test]
+    fn equivocation_decoy_flood_does_not_halt_liveness_for_referenced_parents() {
+        let mut rng = DeterministicRng::from_seed(5503);
+        let keys: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let scheds: Vec<_> = keys
+            .iter()
+            .map(|k| k.prepare_epoch(1, 12).unwrap())
+            .collect();
+        let committee: Vec<EpochValidator> = keys
+            .iter()
+            .zip(&scheds)
+            .map(|(k, s)| EpochValidator {
+                burn_commitment: k.burn_commitment,
+                epoch_slope_root: s.epoch_slope_root,
+            })
+            .collect();
+        let mut v0 = VeyDag::new(1, 12, committee).unwrap();
+
+        let make_hdr = |idx: usize, round: u64, parents: Vec<[u8; 32]>, salt: u8| {
+            let batch_root = [salt; 32];
+            let digest = DagHeader::compute_digest(
+                DAG_HEADER_SUITE_V1_TRAPDOOR,
+                1,
+                round,
+                &keys[idx].burn_commitment,
+                &parents,
+                &batch_root,
+            );
+            let sig = keys[idx]
+                .sign_round_header(&scheds[idx], round, digest)
+                .unwrap();
+            DagHeader::new(
+                1,
+                round,
+                keys[idx].burn_commitment,
+                parents,
+                batch_root,
+                sig,
+            )
+        };
+
+        // Honest round-0 headers for v0, v1, v2.
+        let h_v0_r0 = make_hdr(0, 0, vec![], 0x10);
+        let h_v1_r0 = make_hdr(1, 0, vec![], 0x11);
+        let h_v2_r0 = make_hdr(2, 0, vec![], 0x12);
+        v0.insert_header(h_v0_r0.clone()).unwrap();
+        v0.insert_header(h_v1_r0.clone()).unwrap();
+        v0.insert_header(h_v2_r0.clone()).unwrap();
+
+        // Byzantine v3 floods v0 with 4 decoy round-0 headers, filling MAX_HEADERS_PER_AUTHOR_ROUND.
+        for salt in 1u8..=4 {
+            let decoy = make_hdr(3, 0, vec![], 0x80 + salt);
+            let res = v0.insert_header(decoy).unwrap();
+            if salt > 1 {
+                assert!(res.is_some());
+            }
+        }
+        // v3 also sends distinct equivocations H5 (to v1) and H6 (to v2).
+        let h5 = make_hdr(3, 0, vec![], 0x85);
+        let h6 = make_hdr(3, 0, vec![], 0x86);
+
+        // Honest v1 and v2 cite H5 and H6 in round-1 headers P1 and P2.
+        let p1 = make_hdr(
+            1,
+            1,
+            vec![h_v0_r0.digest(), h_v1_r0.digest(), h5.digest()],
+            0x21,
+        );
+        let p2 = make_hdr(
+            2,
+            1,
+            vec![h_v0_r0.digest(), h_v2_r0.digest(), h6.digest()],
+            0x22,
+        );
+
+        // P1 and P2 initially miss H5/H6, recording them in needed_parents_by_ref.
+        assert_eq!(
+            v0.insert_header(p1.clone()),
+            Err(ConsensusError::InvalidParent)
+        );
+        assert_eq!(
+            v0.insert_header(p2.clone()),
+            Err(ConsensusError::InvalidParent)
+        );
+
+        // When H5 and H6 arrive via sync/gossip, v0 evicts unreferenced decoys and admits H5 & H6.
+        assert!(v0.insert_header(h5).unwrap().is_some());
+        assert!(v0.insert_header(h6).unwrap().is_some());
+
+        // Now P1 and P2 both succeed and liveness continues without halt.
+        assert!(v0.insert_header(p1).unwrap().is_none());
+        assert!(v0.insert_header(p2).unwrap().is_none());
     }
 }

@@ -3,12 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use curve25519_dalek::scalar::Scalar;
+use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
 use veylith_crypto::poseidon2::Poseidon2Accumulator;
 use veylith_crypto::{
-    extract_burn_secret, hash32, is_valid_non_identity_point, verify_asset_pedersen_opening,
-    verify_mixed_pedersen_balance, verify_transparent_sig, AssetId, ExcessSchnorrProof,
-    MerkleAccumulator, RangeProof64, RingBatchItem, RingMember, RingSpendProof, ValueCommitment,
+    extract_burn_secret, hash32, is_valid_non_identity_point, prove_blinding_excess,
+    prove_spend_auth, verify_asset_pedersen_opening, verify_mixed_pedersen_balance,
+    verify_spend_auth, verify_transparent_sig, AssetId, ExcessSchnorrProof, MerkleAccumulator,
+    MerkleProof, RangeProof64, RingBatchItem, RingMember, RingSpendProof, ValueCommitment,
 };
 
 pub mod codec;
@@ -71,6 +74,80 @@ pub const DEFAULT_TARGET_BATCH_TXS: usize = 128;
 pub const MAX_BASE_FEE_MOTES: u64 = (1u64 << 40) - 1;
 /// Maximum recent accumulator roots retained in the sliding anchor window.
 pub const MAX_VALID_ROOTS: usize = 512;
+
+/// Cryptographic proof binding a PQ recovery commitment to an unspent native VYLT shielded note
+/// and its exact Pedersen value opening.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqRecoveryRegistrationProof {
+    pub anchor_root: [u8; 32],
+    pub spend: ShieldedSpend,
+    pub value_opening_proof: ExcessSchnorrProof,
+}
+
+/// Computes the domain-separated binding digest signed by `PqRecoveryRegistrationProof`.
+pub fn compute_pq_recovery_registration_binding(
+    anchor_root: [u8; 32],
+    commitment: [u8; 32],
+    amount_motes: u64,
+    leaf_index: usize,
+    note_commitment: [u8; 32],
+    nullifier: [u8; 32],
+) -> [u8; 32] {
+    hash32(
+        b"veylith.ledger.pq_recovery_reg.v1",
+        &[
+            &anchor_root,
+            &commitment,
+            &amount_motes.to_le_bytes(),
+            &(leaf_index as u64).to_le_bytes(),
+            &note_commitment,
+            &nullifier,
+        ],
+    )
+}
+
+impl PqRecoveryRegistrationProof {
+    /// Generates an authenticated PQ recovery registration proof for an owned native VYLT note.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove(
+        rng: &mut impl CryptoRngCore,
+        anchor_root: [u8; 32],
+        leaf_index: usize,
+        output: &ShieldedOutput,
+        note_sk: Scalar,
+        note_blinding: Scalar,
+        membership_proof: MerkleProof,
+        commitment: [u8; 32],
+        amount_motes: u64,
+    ) -> Self {
+        let nullifier = veylith_crypto::derive_key_image(note_sk);
+        let binding = compute_pq_recovery_registration_binding(
+            anchor_root,
+            commitment,
+            amount_motes,
+            leaf_index,
+            output.commitment_hash,
+            nullifier,
+        );
+        let (derived_nf, spend_auth) =
+            prove_spend_auth(rng, note_sk, &output.commitment_hash, &binding);
+        debug_assert_eq!(derived_nf, nullifier);
+        let value_opening_proof = prove_blinding_excess(rng, note_blinding, &binding);
+        Self {
+            anchor_root,
+            spend: ShieldedSpend {
+                asset_id: output.asset_id,
+                stealth: output.stealth,
+                value_commit: output.value_commit,
+                memo_digest: output.memo.digest(),
+                nullifier,
+                membership_proof,
+                spend_auth,
+            },
+            value_opening_proof,
+        }
+    }
+}
 
 /// Canonical serializable snapshot of `LedgerState` for crash-safe persistence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,12 +415,27 @@ impl LedgerState {
             active_eco_bonded_motes,
             slashed_bond_motes,
         )?;
-        let spent_nullifiers: HashSet<[u8; 32]> = snap.spent_nullifiers.into_iter().collect();
+        let mut spent_nullifiers = HashSet::with_capacity(snap.spent_nullifiers.len());
+        for nf in snap.spent_nullifiers {
+            if !is_valid_non_identity_point(&nf) {
+                return Err(LedgerError::CorruptSnapshot(
+                    "invalid or identity point in spent_nullifiers",
+                ));
+            }
+            if !spent_nullifiers.insert(nf) {
+                return Err(LedgerError::CorruptSnapshot(
+                    "duplicate nullifier in spent_nullifiers",
+                ));
+            }
+        }
+        let max_total_supply = u128::from(snap.genesis.total_motes)
+            .checked_add(u128::from(snap.total_minted_rewards_motes))
+            .ok_or(LedgerError::CorruptSnapshot("total supply overflow"))?;
         validate_snapshot_pool_freeze(
             &snap.pool_freeze,
             &spent_nullifiers,
             snap.shielded_pool_motes,
-            snap.genesis.total_motes,
+            max_total_supply,
         )?;
         let (transparent_accounts, _) = rebuild_transparent_accounts(snap.transparent_accounts)?;
 
@@ -622,6 +714,7 @@ impl LedgerState {
             }
             if existing.burn_commitment != burn_commitment
                 || existing.ecosystem_grant_bond_motes > 0
+                || existing.ecosystem_live_epochs > 0
             {
                 return Err(LedgerError::ValidatorAlreadyRegistered);
             }
@@ -949,25 +1042,87 @@ impl LedgerState {
         Ok(())
     }
 
-    /// Pre-freeze registration of a PQ recovery commitment bound 1-to-1 to an unspent note nullifier.
-    /// Spending `bound_nullifier` pre-freeze automatically revokes the commitment and releases its pool reservation.
+    /// Pre-freeze registration of a PQ recovery commitment cryptographically bound 1-to-1
+    /// to an unspent native VYLT shielded note (`proof.spend.nullifier`) and its exact opening value.
+    /// Spending that note pre-freeze automatically revokes the commitment and releases its reservation.
     pub fn register_pq_recovery_commitment(
         &mut self,
         commitment: [u8; 32],
-        bound_nullifier: [u8; 32],
         amount_motes: u64,
+        proof: &PqRecoveryRegistrationProof,
     ) -> Result<(), LedgerError> {
         if self.pool_freeze.frozen {
             return Err(LedgerError::ShieldedPoolFrozen);
         }
-        if commitment == [0u8; 32] || bound_nullifier == [0u8; 32] {
+        if commitment == [0u8; 32] {
             return Err(LedgerError::InvalidRecoveryCommitment);
         }
         if amount_motes == 0 {
             return Err(LedgerError::ZeroAmount);
         }
+        if !self.valid_roots.contains(&proof.anchor_root) {
+            return Err(LedgerError::UnknownAnchorRoot);
+        }
+        let max_leaf_count = self
+            .valid_root_output_counts
+            .get(&proof.anchor_root)
+            .copied()
+            .unwrap_or(self.committed_outputs.len());
+        let leaf_index = proof.spend.membership_proof.leaf_index;
+        if leaf_index >= max_leaf_count || leaf_index >= self.committed_outputs.len() {
+            return Err(LedgerError::InvalidMembershipProof);
+        }
+        let committed = &self.committed_outputs[leaf_index].output;
+        if committed.asset_id != AssetId::NATIVE_VYLT
+            || proof.spend.asset_id != AssetId::NATIVE_VYLT
+        {
+            return Err(LedgerError::InvalidAssetId);
+        }
+        if proof.spend.stealth != committed.stealth
+            || proof.spend.value_commit != committed.value_commit
+            || proof.spend.memo_digest != committed.memo.digest()
+        {
+            return Err(LedgerError::InvalidMembershipProof);
+        }
+        let bound_nullifier = proof.spend.nullifier;
+        if !is_valid_non_identity_point(&bound_nullifier) {
+            return Err(LedgerError::InvalidSpendAuthorization);
+        }
         if self.spent_nullifiers.contains(&bound_nullifier) {
             return Err(LedgerError::DuplicateNullifier);
+        }
+        if !MerkleAccumulator::verify(
+            proof.anchor_root,
+            committed.commitment_hash,
+            &proof.spend.membership_proof,
+        ) {
+            return Err(LedgerError::InvalidMembershipProof);
+        }
+        let binding = compute_pq_recovery_registration_binding(
+            proof.anchor_root,
+            commitment,
+            amount_motes,
+            leaf_index,
+            committed.commitment_hash,
+            bound_nullifier,
+        );
+        if !verify_spend_auth(
+            &committed.stealth.output_pubkey,
+            &committed.commitment_hash,
+            &bound_nullifier,
+            &binding,
+            &proof.spend.spend_auth,
+        ) {
+            return Err(LedgerError::InvalidSpendAuthorization);
+        }
+        if !verify_asset_pedersen_opening(
+            AssetId::NATIVE_VYLT,
+            &committed.value_commit,
+            amount_motes,
+            &binding,
+            &proof.value_opening_proof,
+        ) {
+            return Err(LedgerError::InvalidBalanceProof);
         }
         if self
             .pool_freeze
@@ -2393,6 +2548,11 @@ fn validate_snapshot_monetary(
             "restitution claimed_motes > 0 with empty claimed_leaves",
         ));
     }
+    if restitution.claimed_motes == 0 && !restitution.claimed_leaves.is_empty() {
+        return Err(LedgerError::CorruptSnapshot(
+            "restitution claimed_leaves non-empty while claimed_motes == 0",
+        ));
+    }
     if !restitution.vesting_claims.is_empty() {
         if restitution.vesting_claims.len() != restitution.claimed_leaves.len() {
             return Err(LedgerError::CorruptSnapshot(
@@ -2406,9 +2566,19 @@ fn validate_snapshot_monetary(
                     "restitution vesting claim leaf mismatch",
                 ));
             }
-            if vc.immediate_liquid_motes.checked_add(vc.vesting_motes) != Some(vc.total_motes) {
+            if vc.total_motes == 0 || vc.claim_day >= CLAIM_WINDOW_DAYS {
                 return Err(LedgerError::CorruptSnapshot(
-                    "restitution vesting split does not conserve claim amount",
+                    "restitution vesting claim has zero amount or out-of-window claim_day",
+                ));
+            }
+            let expected_immediate = ((u128::from(vc.total_motes)
+                * u128::from(RESTITUTION_IMMEDIATE_BPS))
+                / u128::from(BPS_DENOMINATOR)) as u64;
+            if vc.immediate_liquid_motes != expected_immediate
+                || vc.immediate_liquid_motes.checked_add(vc.vesting_motes) != Some(vc.total_motes)
+            {
+                return Err(LedgerError::CorruptSnapshot(
+                    "restitution vesting split mismatches 10%/90% schedule",
                 ));
             }
             vested_total =
@@ -2593,6 +2763,11 @@ fn validate_snapshot_bonds(
                 "ecosystem_live_epochs exceeds vesting window",
             ));
         }
+        if bond.ecosystem_grant_bond_motes == 0 && bond.ecosystem_live_epochs > 0 {
+            return Err(LedgerError::CorruptSnapshot(
+                "ecosystem_live_epochs non-zero without ecosystem grant",
+            ));
+        }
         let expected_vested = ((u128::from(bond.ecosystem_grant_bond_motes)
             * u128::from(bond.ecosystem_live_epochs))
             / u128::from(ECOSYSTEM_GRANT_VESTING_EPOCHS)) as u64;
@@ -2655,7 +2830,7 @@ fn validate_snapshot_pool_freeze(
     pf: &PoolFreezeState,
     spent_nullifiers: &HashSet<[u8; 32]>,
     shielded_pool_motes: u64,
-    total_supply_motes: u64,
+    max_total_supply_motes: u128,
 ) -> Result<(), LedgerError> {
     let mut sum = 0u64;
     let mut prev: Option<[u8; 32]> = None;
@@ -2687,7 +2862,7 @@ fn validate_snapshot_pool_freeze(
     let mut prev_nf: Option<[u8; 32]> = None;
     let mut bound_cms = HashSet::with_capacity(pf.recovery_nullifier_bindings.len());
     for (nf, cm) in &pf.recovery_nullifier_bindings {
-        if *nf == [0u8; 32] || !keys.contains(cm) {
+        if !is_valid_non_identity_point(nf) || !keys.contains(cm) {
             return Err(LedgerError::CorruptSnapshot(
                 "invalid or unknown PQ recovery nullifier binding",
             ));
@@ -2716,9 +2891,9 @@ fn validate_snapshot_pool_freeze(
             "total_committed_recovery_motes mismatch against recovery_commitments",
         ));
     }
-    if pf.total_committed_recovery_motes > total_supply_motes {
+    if u128::from(pf.total_committed_recovery_motes) > max_total_supply_motes {
         return Err(LedgerError::CorruptSnapshot(
-            "total_committed_recovery_motes exceeds genesis supply",
+            "total_committed_recovery_motes exceeds total supply",
         ));
     }
     let mut spent_sum = 0u64;
@@ -2954,6 +3129,16 @@ fn validate_snapshot_stakes(
         if !is_valid_non_identity_point(&stake.burn_commitment) {
             return Err(LedgerError::CorruptSnapshot(
                 "stake entry has invalid or identity burn_commitment",
+            ));
+        }
+        if stake.retired != retired_burn_commitments.contains(&stake.burn_commitment) {
+            return Err(LedgerError::CorruptSnapshot(
+                "stake retired flag inconsistent with retired_burn_commitments",
+            ));
+        }
+        if stake.retired && stake.slashed {
+            return Err(LedgerError::CorruptSnapshot(
+                "stake entry cannot be both retired and slashed",
             ));
         }
         if !seen_stakes.insert((stake.epoch, stake.burn_commitment)) {

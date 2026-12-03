@@ -406,6 +406,15 @@ fn veil_stake_trapdoor_extracts_secret_only_on_double_sign() {
     assert!(verify_round_sig(
         key.burn_commitment,
         schedule.epoch_slope_root,
+        schedule.epoch,
+        schedule.epoch_rounds,
+        digest_a,
+        &sig_a
+    ));
+    assert!(!verify_round_sig(
+        key.burn_commitment,
+        schedule.epoch_slope_root,
+        schedule.epoch + 1,
         schedule.epoch_rounds,
         digest_a,
         &sig_a
@@ -469,6 +478,7 @@ fn veil_stake_rejects_swapped_slope_commitment_bypass() {
     assert!(!verify_round_sig(
         key.burn_commitment,
         schedule.epoch_slope_root,
+        schedule.epoch,
         schedule.epoch_rounds,
         digest_b,
         &forged_sig
@@ -514,6 +524,7 @@ fn rejects_identity_point_forgeries_across_stealth_spend_and_trapdoor() {
     assert!(!verify_round_sig(
         zero_pt,
         sched.epoch_slope_root,
+        sched.epoch,
         sched.epoch_rounds,
         cm,
         &sig

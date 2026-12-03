@@ -1311,12 +1311,26 @@ fn redb_and_file_stores_roundtrip_and_authenticate_bonds_ecosystem_and_pool_free
         )
         .unwrap();
 
-    // Pre-freeze PQ recovery registration, freeze, and partial post-freeze recovery.
+    // Pre-freeze PQ recovery registration, freeze, and post-freeze recovery.
     let pq_seed = [0x99u8; 32];
-    let rec_amt = 120 * MOTES_PER_VYLT;
+    let rec_amt = shield_amt;
     let rec_cm = compute_pq_recovery_commitment(&pq_seed, &ops.public_key(), rec_amt);
+    let (alice_sk, _) = alice
+        .recover_output(&ledger.committed_outputs[0].output.stealth)
+        .unwrap();
+    let pq_proof = veylith_ledger::PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        ledger.accumulator.root(),
+        0,
+        &ledger.committed_outputs[0].output,
+        alice_sk,
+        blind,
+        ledger.accumulator.prove(0).unwrap(),
+        rec_cm,
+        rec_amt,
+    );
     ledger
-        .register_pq_recovery_commitment(rec_cm, [0x91; 32], rec_amt)
+        .register_pq_recovery_commitment(rec_cm, rec_amt, &pq_proof)
         .unwrap();
     ledger.freeze_shielded_pool(1).unwrap();
     ledger
@@ -1645,6 +1659,73 @@ fn redb_missing_anti_equivocation_mac_is_rejected_and_empty_wave_fee_updates_per
         file.load_ledger(),
         Err(StorageError::InvalidSnapshot(_))
     ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redb_legacy_v2_reconstructs_chronological_valid_roots_and_file_promotes_consensus_bak() {
+    let dir = temp_store_dir("redb_v2_roots_and_bak");
+    let _ = fs::remove_dir_all(&dir);
+    let redb_dir = dir.join("redb");
+    let file_dir = dir.join("file");
+
+    let redb = RedbLedgerStore::open(&redb_dir).expect("open redb");
+    let mut rng = DeterministicRng::from_seed(7777);
+    let alice = StealthKeypair::generate(&mut rng);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x42; 32]).unwrap();
+    for i in 0..5u32 {
+        let (st, sh) = derive_stealth_output(&alice.address(), random_scalar(&mut rng), i).unwrap();
+        let blind = random_scalar(&mut rng);
+        let (cm, rp) = RangeProof64::prove(&mut rng, 1_000, blind);
+        let memo = encrypt_note_memo(sh, &st, 1_000, blind, "v2");
+        ledger
+            .insert_shielded_note(ShieldedOutput::new(st, cm, rp, memo))
+            .unwrap();
+    }
+    let expected_order = ledger.valid_roots_ordered();
+    assert_eq!(expected_order.len(), 6);
+    redb.save_ledger(&ledger).expect("save baseline");
+
+    // Simulate a legacy V2 redb store by removing valid_roots_order and clearing valid_roots_order_hash in header.
+    {
+        let wtxn = redb.db.begin_write().unwrap();
+        {
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            let raw_hdr = meta.get(REDB_HEADER_KEY).unwrap().unwrap().value().to_vec();
+            let mut signed: crate::redb::RedbSignedHeader =
+                serde_json::from_slice(&raw_hdr).unwrap();
+            signed.body.valid_roots_order_hash = None;
+            signed.mac = crate::redb::compute_redb_header_mac(&signed.body).unwrap();
+            let new_hdr_bytes = serde_json::to_vec(&signed).unwrap();
+            meta.insert(REDB_HEADER_KEY, new_hdr_bytes.as_slice())
+                .unwrap();
+            meta.remove(crate::redb::REDB_VALID_ROOTS_ORDER_KEY)
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    let recovered = redb
+        .load_ledger()
+        .expect("legacy V2 redb with >= 6 roots must recover chronologically")
+        .expect("ledger present");
+    assert_eq!(recovered.valid_roots_ordered(), expected_order);
+
+    // FileLedgerStore promotes consensus_state.bin.bak back to consensus_state.bin upon recovery.
+    let file = FileLedgerStore::new(&file_dir);
+    let payload = b"{\"epoch\":3,\"next_round\":9}";
+    file.save_consensus_state(payload).unwrap();
+    let final_path = file_dir.join("consensus_state.bin");
+    let bak_path = file_dir.join("consensus_state.bin.bak");
+    fs::rename(&final_path, &bak_path).unwrap();
+    assert!(!final_path.exists());
+    assert_eq!(
+        file.load_consensus_state().unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+    assert!(final_path.exists());
+    assert!(!bak_path.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }

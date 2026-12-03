@@ -284,14 +284,16 @@ impl WalletController {
             .as_ref()
             .map(|p| p.as_str())
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let store = self
+        let mut staged = self
             .store
-            .as_mut()
+            .as_ref()
+            .cloned()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let addr = store
+        let addr = staged
             .create_wallet(&mut OsRng, name.trim())?
             .formatted_address();
-        store.save_encrypted(&mut OsRng, &self.wallet_path, pass)?;
+        staged.save_encrypted(&mut OsRng, &self.wallet_path, pass)?;
+        self.store = Some(staged);
         Ok(addr)
     }
 
