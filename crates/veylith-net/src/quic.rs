@@ -17,10 +17,10 @@ use zeroize::Zeroizing;
 
 use crate::discovery::{canonical_ip, canonical_sock_addr, conn_rate_limit_ip, is_loopback_ip};
 use crate::{
-    decode_wire_message, dispatch_inbound_wire_message, encode_wire_message, penalize_peer,
-    NetError, NodeInner, OutboundSender, P2pConnGuard, WireMessage, MAX_KNOWN_PEERS, MAX_P2P_CONNS,
-    MAX_P2P_CONNS_PER_IP, MAX_P2P_FRAME_BYTES, MAX_P2P_FRAME_DURATION, PENALTY_INVALID_PAYLOAD,
-    PENALTY_OVERSIZED_FRAME,
+    decode_wire_message_with_policy, dispatch_inbound_wire_message, encode_wire_message,
+    penalize_peer, NetError, NodeInner, OutboundSender, P2pConnGuard, WireMessage, MAX_KNOWN_PEERS,
+    MAX_P2P_CONNS, MAX_P2P_CONNS_PER_IP, MAX_P2P_FRAME_BYTES, MAX_P2P_FRAME_DURATION,
+    PENALTY_INVALID_PAYLOAD, PENALTY_OVERSIZED_FRAME,
 };
 
 const QUIC_ALPN: &[u8] = b"veylith-p2p/1";
@@ -370,7 +370,10 @@ fn verify_peer_conn_identity(
     check_peer_identity_against_pins(peer_addr, actual_id, pinned, tofu, enforce_tofu)
 }
 
-async fn read_quic_frame(mut recv: quinn::RecvStream) -> Result<WireMessage, NetError> {
+async fn read_quic_frame(
+    mut recv: quinn::RecvStream,
+    pq_only: bool,
+) -> Result<WireMessage, NetError> {
     let deadline = tokio::time::Instant::now() + MAX_P2P_FRAME_DURATION;
     let mut len_be = [0u8; 4];
     tokio::time::timeout_at(deadline, recv.read_exact(&mut len_be))
@@ -394,7 +397,7 @@ async fn read_quic_frame(mut recv: quinn::RecvStream) -> Result<WireMessage, Net
         .await
         .map_err(|_| NetError::Timeout)?
         .map_err(|e| NetError::Io(e.to_string()))?;
-    decode_wire_message(&buf)
+    decode_wire_message_with_policy(&buf, pq_only)
 }
 
 async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<(), NetError> {
@@ -732,7 +735,11 @@ impl QuicTransport {
                                     Ok(Err(_)) => break,
                                     Err(_) => continue,
                                 };
-                                match read_quic_frame(recv).await {
+                                let pq_only = conn_inner
+                                    .lock()
+                                    .map(|g| g.pq_only_mode.load(Ordering::Acquire))
+                                    .unwrap_or(false);
+                                match read_quic_frame(recv, pq_only).await {
                                     Ok(msg) => {
                                         consecutive_stream_io_errs = 0;
                                         if conn_tx

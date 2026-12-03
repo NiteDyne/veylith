@@ -1709,7 +1709,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         received_manifests: VecDeque::new(),
         received_attestation_base: 0,
         received_attestations: VecDeque::new(),
-        pq_only_mode: false,
+        pq_only_mode: Arc::new(AtomicBool::new(false)),
     }));
     let shutdown = Arc::new(AtomicBool::new(false));
     let srv_inner = Arc::clone(&inner);
@@ -2301,7 +2301,7 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         honest_val.burn_commitment,
         pq_val.validator_id(),
     ]));
-    node.set_pq_only_mode(true);
+    node.enable_pq_only_mode();
     let (hon_r2, hon_s2) = honest_val.sign_checkpoint(&mut rng, &[0xAA; 32]);
     let cl_att = P2pCheckpointAttestation {
         epoch: 1,
@@ -2340,4 +2340,44 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
     }
 
     node.shutdown();
+}
+
+#[test]
+fn pq_only_wire_codec_rejects_malformed_v1_payloads_before_body_parsing() {
+    // Classical VeyTx tags 0..=6 with truncated 1-byte garbage bodies must fail with
+    // ClassicalSuiteSunset at byte 0 rather than entering classical field decoders.
+    for wire_tag in [0u8, 1u8] {
+        for tx_tag in 0u8..=6u8 {
+            let malformed = [wire_tag, tx_tag, 0xFF, 0xFF];
+            let err = decode_wire_message_with_policy(&malformed, true)
+                .expect_err("pq_only must reject classical v1 tx tag at byte 0");
+            assert!(
+                err.to_string().contains("sunset") || err.to_string().contains("classical"),
+                "expected ClassicalSuiteSunset before body parse, got: {err}"
+            );
+        }
+    }
+    // Classical DagHeader v1 (version=1) and v2 suite=1 must reject before parent/sig parsing.
+    for hdr_prefix in [&[2u8, 1u8, 0xAA][..], &[2u8, 2u8, 1u8, 0xAA][..]] {
+        let err = decode_wire_message_with_policy(hdr_prefix, true)
+            .expect_err("pq_only must reject classical v1 DagHeader at byte 0..2");
+        assert!(
+            err.to_string().contains("suite"),
+            "expected UnsupportedCryptoSuite before body parse, got: {err}"
+        );
+    }
+    // Classical OnionPacket v1 (version=1) with 2-byte truncated body rejects with UnsupportedVersion.
+    let err_onion = decode_wire_message_with_policy(&[4u8, 1u8, 0xBB], true)
+        .expect_err("pq_only must reject classical v1 onion at byte 0");
+    assert!(
+        err_onion.to_string().contains("version") || err_onion.to_string().contains("unsupported"),
+        "expected UnsupportedVersion before onion length/body parse, got: {err_onion}"
+    );
+    // Classical tag-6 Schnorr checkpoint attestation rejects at byte 0 with 0 body bytes.
+    let err_ckpt = decode_wire_message_with_policy(&[6u8], true)
+        .expect_err("pq_only must reject tag-6 classical checkpoint attestation at byte 0");
+    assert!(
+        err_ckpt.to_string().contains("pq_only_mode"),
+        "got: {err_ckpt}"
+    );
 }

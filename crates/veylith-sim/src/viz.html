@@ -1,0 +1,1603 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Veylith Network Simulator</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --subtle: #f1f5f9;
+      --border: #dce3ec;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --cyan: #0891b2;
+      --emerald: #16a34a;
+      --amber: #d97706;
+      --danger: #dc2626;
+      --violet: #7c3aed;
+      --canvas-bg: #f1f5f9;
+      --grid-line: rgba(15, 23, 42, 0.08);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #070b12;
+      --surface: #101622;
+      --subtle: #182132;
+      --border: #253147;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --accent: #3b82f6;
+      --cyan: #22d3ee;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --danger: #f87171;
+      --violet: #a78bfa;
+      --canvas-bg: #05080f;
+      --grid-line: rgba(148, 163, 184, 0.1);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .shell {
+      max-width: 1500px;
+      margin: 0 auto;
+      padding: 12px 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .mono { font-family: var(--font-mono); }
+    .muted { color: var(--muted); }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    button, select, input[type="number"] {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    input[type="number"] {
+      width: 90px;
+      font-family: var(--font-mono);
+      cursor: text;
+    }
+
+    button:hover { border-color: var(--accent); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    button.danger {
+      color: var(--danger);
+      border-color: rgba(248, 113, 113, 0.45);
+    }
+    button.danger:hover {
+      background: rgba(248, 113, 113, 0.12);
+      border-color: var(--danger);
+    }
+    button.violet {
+      color: var(--violet);
+      border-color: rgba(167, 139, 250, 0.5);
+    }
+    button.violet:hover {
+      background: rgba(167, 139, 250, 0.12);
+      border-color: var(--violet);
+    }
+    button.active {
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+    button.chaos-on {
+      border-color: var(--amber);
+      color: var(--amber);
+      background: rgba(251, 191, 36, 0.1);
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px;
+    }
+
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+    }
+
+    .metric-label {
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .metric-val {
+      margin-top: 2px;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .grid-main {
+      display: grid;
+      grid-template-columns: minmax(420px, 1.38fr) minmax(360px, 1fr);
+      gap: 12px;
+    }
+
+    @media (max-width: 1020px) {
+      .grid-main { grid-template-columns: 1fr; }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 11px;
+      border-bottom: 1px solid var(--border);
+      background: var(--subtle);
+      font-size: 12px;
+      font-weight: 600;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .legend {
+      display: flex;
+      gap: 9px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+
+    .canvas-wrap {
+      position: relative;
+      background: var(--canvas-bg);
+      width: 100%;
+    }
+
+    #net3d {
+      display: block;
+      width: 100%;
+      height: 478px;
+      cursor: grab;
+    }
+    #net3d:active { cursor: grabbing; }
+
+    .cam-bar {
+      position: absolute;
+      right: 10px;
+      bottom: 10px;
+      display: flex;
+      gap: 5px;
+    }
+
+    .cam-bar button {
+      padding: 3px 8px;
+      font-size: 11px;
+      opacity: 0.9;
+    }
+
+    .right-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    #dag2d {
+      display: block;
+      width: 100%;
+      height: 282px;
+      background: var(--canvas-bg);
+    }
+
+    #tps2d {
+      display: block;
+      width: 100%;
+      height: 148px;
+      background: var(--canvas-bg);
+    }
+
+    .bottom-grid {
+      display: grid;
+      grid-template-columns: 1.08fr 1.18fr 1.05fr;
+      gap: 12px;
+    }
+
+    @media (max-width: 1120px) {
+      .bottom-grid { grid-template-columns: 1fr; }
+    }
+
+    .panel-body {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .control-row label {
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 104px;
+    }
+
+    input[type="range"] {
+      flex: 1;
+      min-width: 110px;
+      accent-color: var(--accent);
+    }
+
+    .node-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      max-height: 78px;
+      overflow-y: auto;
+    }
+
+    .node-pill {
+      padding: 3px 7px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      border-radius: 5px;
+    }
+
+    .node-pill.selected {
+      border-color: var(--cyan);
+      background: rgba(34, 211, 238, 0.14);
+    }
+
+    .node-pill.offline {
+      opacity: 0.52;
+      border-style: dashed;
+    }
+
+    .node-pill.slashed {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .kv {
+      background: var(--subtle);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+
+    .kv span { display: block; color: var(--muted); font-size: 10px; }
+    .kv strong { font-family: var(--font-mono); font-size: 12px; }
+
+    .log-list {
+      height: 224px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: var(--canvas-bg);
+    }
+
+    .log-row { white-space: pre-wrap; word-break: break-word; }
+    .log-info { color: var(--muted); }
+    .log-join { color: var(--cyan); }
+    .log-commit { color: var(--emerald); }
+    .log-warn { color: var(--amber); }
+    .log-reject { color: var(--danger); }
+    .log-slash { color: var(--danger); font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span>Veylith Protocol Simulator</span>
+        <span id="hdr-meta" class="mono muted" style="font-size: 12px; font-weight: 500;">epoch 1 | round 0</span>
+      </div>
+      <div class="toolbar">
+        <button id="btn-play" class="primary">Pause</button>
+        <button id="btn-step">Step</button>
+        <select id="sel-speed" aria-label="Tick Speed">
+          <option value="0.5x">0.5x</option>
+          <option value="1x">1x</option>
+          <option value="2x">2x</option>
+          <option value="4x" selected>4x</option>
+          <option value="16x">16x (Stress)</option>
+          <option value="max">Max (Stress)</option>
+        </select>
+        <button id="btn-chaos" class="chaos-on">Auto Chaos: ON</button>
+        <button id="btn-stress">Stress: OFF</button>
+        <button id="btn-burst">Burst 1000 Tx</button>
+        <button id="btn-spam" class="danger">Spam Flood</button>
+        <button id="btn-orbit" class="active">Auto Orbit</button>
+        <input id="inp-seed" type="number" min="1" step="1" value="20261125" aria-label="Seed">
+        <button id="btn-reset">Reset</button>
+        <button id="btn-theme">Light</button>
+      </div>
+    </header>
+
+    <section class="metrics">
+      <div class="metric">
+        <div class="metric-label">Measured TPS</div>
+        <div id="m-tps" class="metric-val" style="color: var(--cyan);">0 tx/s</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Nodes / Wallets</div>
+        <div id="m-nodes" class="metric-val" style="color: var(--violet);">10 / 3</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Treasury VYLT</div>
+        <div id="m-faucet" class="metric-val" style="color: var(--amber);">50,000,000</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">PQ Shielded</div>
+        <div id="m-shielded" class="metric-val" style="color: var(--violet);">0 VYLT</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Verified Tx</div>
+        <div id="m-verified" class="metric-val" style="color: var(--emerald);">0</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Rejected Tx</div>
+        <div id="m-rejected" class="metric-val" style="color: var(--danger);">0</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Dropped Pkts</div>
+        <div id="m-dropped" class="metric-val" style="color: var(--amber);">0</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">DAG Commits</div>
+        <div id="m-commits" class="metric-val">0</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Slashed VYLT</div>
+        <div id="m-slashed" class="metric-val" style="color: var(--danger);">0</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Active Quorum</div>
+        <div id="m-quorum" class="metric-val">5 / 4</div>
+      </div>
+    </section>
+
+    <section class="grid-main">
+      <div class="panel">
+        <div class="panel-head">
+          <span>3D P2P Mesh, Wallets &amp; Dandelion++ Traffic</span>
+          <div class="legend">
+            <span><i class="dot" style="background: var(--cyan);"></i>Stem / Join</span>
+            <span><i class="dot" style="background: var(--accent);"></i>Fluff</span>
+            <span><i class="dot" style="background: var(--emerald);"></i>DAG</span>
+            <span><i class="dot" style="background: var(--violet);"></i>STARK / Wallet</span>
+            <span><i class="dot" style="background: var(--amber);"></i>Drop / Drip</span>
+            <span><i class="dot" style="background: var(--danger);"></i>Reject / Slash</span>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="net3d"></canvas>
+          <div class="cam-bar">
+            <button id="cam-iso">Iso</button>
+            <button id="cam-top">Top</button>
+            <button id="cam-side">Side</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="right-stack">
+        <div class="panel">
+          <div class="panel-head">
+            <span>VeyDag 3-Round Wave Matrix</span>
+            <span id="dag-meta" class="mono muted" style="font-size: 11px;">pq_only</span>
+          </div>
+          <canvas id="dag2d"></canvas>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span>Throughput &amp; Fault Telemetry</span>
+            <span id="tps-meta" class="mono muted" style="font-size: 11px;">peak 0 tx/s</span>
+          </div>
+          <canvas id="tps2d"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section class="bottom-grid">
+      <div class="panel">
+        <div class="panel-head"><span>Fault, Load &amp; Onboarding</span></div>
+        <div class="panel-body">
+          <div class="control-row" style="justify-content: flex-start;">
+            <button id="btn-join-wallet">+ Wallet</button>
+            <button id="btn-join-relay">+ Relay</button>
+            <button id="btn-join-val">+ Validator</button>
+          </div>
+          <div class="control-row">
+            <label for="rng-tx">Tx / Tick (<span id="lbl-tx" class="mono">8</span>)</label>
+            <input id="rng-tx" type="range" min="0" max="100" step="2" value="8">
+          </div>
+          <div class="control-row">
+            <label for="rng-drop">Packet Drop (<span id="lbl-drop" class="mono">0%</span>)</label>
+            <input id="rng-drop" type="range" min="0" max="90" step="5" value="0">
+          </div>
+          <div class="control-row">
+            <label for="sel-part">Network Partition</label>
+            <select id="sel-part">
+              <option value="none">Connected (0 splits)</option>
+              <option value="split_half">Split Half (BFT stall)</option>
+              <option value="isolate_minority">Isolate Minority</option>
+            </select>
+          </div>
+          <div class="control-row">
+            <label for="sel-badtx">Invalid Tx Vector</label>
+            <select id="sel-badtx">
+              <option value="bad_signature">Bad ML-DSA-65 Sig</option>
+              <option value="nonce_replay">Nonce Replay</option>
+              <option value="insufficient_balance">Overdraft Balance</option>
+              <option value="turnstile_underflow">Turnstile Underflow</option>
+              <option value="classical_sunset">Classical Sunset</option>
+            </select>
+            <button id="btn-badtx" class="danger">Inject</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>Node Inspector &amp; Direct Actions</span>
+          <span id="sel-node-title" class="mono muted">V0</span>
+        </div>
+        <div class="panel-body">
+          <div id="node-pills" class="node-pills"></div>
+          <div class="kv-grid">
+            <div class="kv"><span>Status</span><strong id="nv-status">active</strong></div>
+            <div class="kv"><span>Liveness</span><strong id="nv-live">100%</strong></div>
+            <div class="kv"><span>Stake</span><strong id="nv-stake">50000 VYLT</strong></div>
+            <div class="kv"><span>Balance</span><strong id="nv-bal">1000000 VYLT</strong></div>
+            <div class="kv"><span>Nonce</span><strong id="nv-nonce">0</strong></div>
+            <div class="kv"><span>RX / Drop</span><strong id="nv-pkt">0 / 0</strong></div>
+          </div>
+          <div class="control-row" style="justify-content: flex-start;">
+            <label style="min-width: 44px;">Send</label>
+            <select id="sel-to" aria-label="Recipient"></select>
+            <select id="sel-amt" aria-label="Amount">
+              <option value="1000">1,000 VYLT</option>
+              <option value="25000">25,000 VYLT</option>
+              <option value="250000">250,000 VYLT</option>
+            </select>
+            <button id="btn-send" class="primary">Send</button>
+          </div>
+          <div class="control-row" style="justify-content: flex-start;">
+            <button id="btn-drip">Faucet +100k</button>
+            <button id="btn-shield" class="violet">Shield 5k STARK</button>
+            <button id="btn-kill">Kill</button>
+            <button id="btn-revive">Revive</button>
+            <button id="btn-equiv" class="danger">Double-Sign</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>Protocol Event Log</span>
+          <span id="log-pools" class="mono muted" style="font-size: 11px;">verify 0 us</span>
+        </div>
+        <div id="log-list" class="log-list"></div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      const stars = [];
+      for (let i = 0; i < 65; i++) {
+        const a = i * 2.39996;
+        const r = 1.9 + (i % 7) * 0.25;
+        stars.push({
+          x: Math.cos(a) * r,
+          y: (((i * 37) % 100) / 50 - 1) * 1.4,
+          z: Math.sin(a) * r
+        });
+      }
+
+      const state = {
+        snap: null,
+        running: true,
+        autoOrbit: true,
+        selectedNode: 0,
+        yaw: 0.55,
+        pitch: 0.4,
+        zoom: 0.88,
+        dragging: false,
+        dragMoved: false,
+        lastX: 0,
+        lastY: 0,
+        projectedNodes: [],
+        nodeAnim: new Map(),
+        nodePulse: new Map(),
+        animPackets: new Map(),
+        shockwaves: new Map(),
+        callouts: [],
+        lastSeenPacketId: 0,
+        lastPillKey: "",
+        lastLogKey: "",
+        tickInFlight: false,
+        peakTps: 0,
+        speedMode: "4x"
+      };
+
+      const netCanvas = document.getElementById("net3d");
+      const dagCanvas = document.getElementById("dag2d");
+      const tpsCanvas = document.getElementById("tps2d");
+
+      const themeCache = {};
+      function refreshTheme() {
+        const cs = getComputedStyle(document.documentElement);
+        const keys = [
+          "--bg", "--surface", "--subtle", "--border", "--text", "--muted",
+          "--accent", "--cyan", "--emerald", "--amber", "--danger", "--violet",
+          "--canvas-bg", "--grid-line", "--font-mono"
+        ];
+        for (const k of keys) themeCache[k] = cs.getPropertyValue(k).trim();
+      }
+      refreshTheme();
+
+      function cssVar(name) {
+        return themeCache[name] || "";
+      }
+
+      const canvasSizes = new Map();
+      function measureCanvas(canvas) {
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        const w = Math.max(1, Math.floor(rect.width * dpr));
+        const h = Math.max(1, Math.floor(rect.height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        canvasSizes.set(canvas, { ctx: canvas.getContext("2d"), w: rect.width, h: rect.height, dpr });
+      }
+      function resizeCanvas(canvas) {
+        let info = canvasSizes.get(canvas);
+        if (!info) {
+          measureCanvas(canvas);
+          info = canvasSizes.get(canvas);
+        }
+        return info;
+      }
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver((entries) => {
+          for (const entry of entries) measureCanvas(entry.target);
+        });
+        ro.observe(netCanvas);
+        ro.observe(dagCanvas);
+        ro.observe(tpsCanvas);
+      } else {
+        window.addEventListener("resize", () => {
+          measureCanvas(netCanvas);
+          measureCanvas(dagCanvas);
+          measureCanvas(tpsCanvas);
+        });
+      }
+
+      async function apiPost(path, payload) {
+        const res = await fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {})
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: res.statusText }));
+          throw new Error(err.error || res.statusText);
+        }
+        return res.json();
+      }
+
+      async function apiGet(path) {
+        const res = await fetch(path);
+        if (!res.ok) throw new Error(res.statusText);
+        return res.json();
+      }
+
+      function addCallout(nodeId, text, colorVar, now) {
+        state.callouts.push({ nodeId, text, colorVar, startMs: now, durMs: 1450 });
+        if (state.callouts.length > 28) state.callouts.shift();
+      }
+
+      function ingestSnapshot(snap) {
+        state.snap = snap;
+        if (snap.last_measured_tps > state.peakTps) {
+          state.peakTps = snap.last_measured_tps;
+        }
+        const now = performance.now();
+        for (const n of snap.nodes) {
+          if (!state.nodeAnim.has(n.id)) {
+            const isFreshJoin = n.joined_tick > 0;
+            state.nodeAnim.set(n.id, {
+              x: isFreshJoin ? n.x * 2.5 : n.x,
+              y: isFreshJoin ? n.y + 1.3 : n.y,
+              z: isFreshJoin ? n.z * 2.5 : n.z
+            });
+            if (isFreshJoin) {
+              state.shockwaves.set("join:" + n.id, {
+                nodeId: n.id,
+                startMs: now,
+                durMs: 1200,
+                colorVar: "--cyan"
+              });
+              addCallout(n.id, "+JOIN " + n.label, "--cyan", now);
+            }
+          }
+        }
+        for (const p of snap.packets) {
+          if (p.id > state.lastSeenPacketId) {
+            state.lastSeenPacketId = p.id;
+            const dur = p.kind === "rejected_tx" ? 950 : (p.kind === "slash_evidence" ? 1020 : 640);
+            state.animPackets.set(p.id, {
+              ...p,
+              startMs: now + ((p.id % 4) * 20),
+              durMs: dur
+            });
+            state.nodePulse.set(p.from, now);
+            if (p.outcome === "delivered") state.nodePulse.set(p.to, now + 260);
+            if (p.kind === "slash_evidence") {
+              state.shockwaves.set("slash:" + p.from + ":" + p.id, {
+                nodeId: p.from,
+                startMs: now,
+                durMs: 1500,
+                colorVar: "--danger"
+              });
+              addCallout(p.from, "SLASH -" + p.amount_vylt + "V", "--danger", now);
+            } else if (p.kind === "stark_shield") {
+              state.shockwaves.set("stark:" + p.from + ":" + p.id, {
+                nodeId: p.from,
+                startMs: now,
+                durMs: 1200,
+                colorVar: "--violet"
+              });
+              addCallout(p.from, "STARK " + p.amount_vylt + "V", "--violet", now);
+            } else if (p.kind === "faucet_drip") {
+              addCallout(p.to, "+" + p.amount_vylt.toLocaleString() + " VYLT", "--amber", now);
+            } else if (p.kind === "rejected_tx") {
+              addCallout(p.to, "REJECT", "--danger", now);
+            }
+          }
+        }
+        if (state.animPackets.size > 160) {
+          const cutoff = now - 900;
+          for (const [k, v] of state.animPackets) {
+            if (v.startMs + v.durMs < cutoff || state.animPackets.size > 160) {
+              state.animPackets.delete(k);
+            }
+          }
+        }
+        renderMetricsAndPanels();
+      }
+
+      function renderMetricsAndPanels() {
+        const s = state.snap;
+        if (!s) return;
+        document.getElementById("hdr-meta").textContent =
+          "epoch " + s.epoch + " | round " + s.round + "/" + s.epoch_rounds + " | tick " + s.tick;
+        document.getElementById("m-tps").textContent = s.last_measured_tps.toLocaleString() + " tx/s";
+        document.getElementById("m-nodes").textContent = s.total_nodes + " / " + s.wallet_count;
+        document.getElementById("m-faucet").textContent = s.faucet_balance_vylt.toLocaleString();
+        document.getElementById("m-shielded").textContent = s.pq_shielded_pool_vylt.toLocaleString() + " VYLT";
+        document.getElementById("m-verified").textContent = s.verified_txs.toLocaleString();
+        document.getElementById("m-rejected").textContent = s.rejected_txs.toLocaleString();
+        document.getElementById("m-dropped").textContent = s.dropped_packets.toLocaleString();
+        document.getElementById("m-commits").textContent =
+          s.total_committed_anchors + " (" + s.committed_rounds.length + ")";
+        document.getElementById("m-slashed").textContent = s.total_slashed_vylt.toLocaleString();
+        document.getElementById("m-quorum").textContent = s.active_validators + " / " + s.quorum;
+        document.getElementById("tps-meta").textContent = "peak " + state.peakTps.toLocaleString() + " tx/s";
+        document.getElementById("log-pools").textContent =
+          "verify " + s.last_verify_us + " us | drop " + (s.drop_rate_bps / 100).toFixed(0) + "%";
+
+        const chaosBtn = document.getElementById("btn-chaos");
+        chaosBtn.textContent = s.auto_chaos ? "Auto Chaos: ON" : "Auto Chaos: OFF";
+        chaosBtn.classList.toggle("chaos-on", s.auto_chaos);
+
+        const stressBtn = document.getElementById("btn-stress");
+        stressBtn.textContent = s.stress_mode ? "Stress: ON" : "Stress: OFF";
+        stressBtn.classList.toggle("danger", s.stress_mode);
+
+        document.getElementById("sel-part").value = s.partition_mode;
+        document.getElementById("rng-tx").value = String(s.tx_per_tick);
+        document.getElementById("lbl-tx").textContent = String(s.tx_per_tick);
+        const dropPct = Math.round(s.drop_rate_bps / 100);
+        document.getElementById("rng-drop").value = String(dropPct);
+        document.getElementById("lbl-drop").textContent = dropPct + "%";
+
+        const pillKey = state.selectedNode + "|" + s.nodes.map((n) => n.id + ":" + n.status).join(",");
+        if (pillKey !== state.lastPillKey) {
+          state.lastPillKey = pillKey;
+          const pillsEl = document.getElementById("node-pills");
+          pillsEl.innerHTML = "";
+          for (const n of s.nodes) {
+            const btn = document.createElement("button");
+            btn.className = "node-pill"
+              + (n.id === state.selectedNode ? " selected" : "")
+              + (n.status === "offline" ? " offline" : "")
+              + (n.status === "slashed" ? " slashed" : "");
+            btn.textContent = n.label;
+            btn.onclick = () => {
+              state.selectedNode = n.id;
+              renderMetricsAndPanels();
+            };
+            pillsEl.appendChild(btn);
+          }
+
+          const selTo = document.getElementById("sel-to");
+          const prevTo = selTo.value;
+          selTo.innerHTML = "";
+          for (const n of s.nodes) {
+            if (n.id === state.selectedNode) continue;
+            const opt = document.createElement("option");
+            opt.value = String(n.id);
+            opt.textContent = n.label + " (" + n.role + ")";
+            selTo.appendChild(opt);
+          }
+          if (prevTo && Array.from(selTo.options).some((o) => o.value === prevTo)) {
+            selTo.value = prevTo;
+          }
+        }
+
+        const sel = s.nodes[state.selectedNode] || s.nodes[0];
+        if (sel) {
+          const roleTag = sel.role === "validator" && !sel.in_committee ? "pending-val" : sel.role;
+          document.getElementById("sel-node-title").textContent =
+            sel.label + " (" + roleTag + ") p" + sel.partition_group;
+          document.getElementById("nv-status").textContent = sel.status;
+          document.getElementById("nv-live").textContent = sel.liveness_pct + "%";
+          document.getElementById("nv-stake").textContent = sel.stake_vylt.toLocaleString() + " VYLT";
+          document.getElementById("nv-bal").textContent = sel.balance_vylt.toLocaleString() + " VYLT";
+          document.getElementById("nv-nonce").textContent = String(sel.nonce);
+          document.getElementById("nv-pkt").textContent = sel.rx_packets + " / " + sel.dropped_packets;
+          document.getElementById("btn-equiv").disabled =
+            sel.role !== "validator" || !sel.in_committee || sel.status === "slashed";
+          document.getElementById("btn-kill").disabled = sel.status !== "active";
+          document.getElementById("btn-revive").disabled = sel.status !== "offline";
+          document.getElementById("btn-send").disabled = sel.status !== "active";
+          document.getElementById("btn-shield").disabled = sel.status !== "active";
+        }
+
+        const lastLog = s.logs.length > 0 ? s.logs[s.logs.length - 1] : null;
+        const logKey = s.logs.length + ":" + (lastLog ? lastLog.tick + ":" + lastLog.msg : "");
+        if (logKey !== state.lastLogKey) {
+          state.lastLogKey = logKey;
+          const logEl = document.getElementById("log-list");
+          logEl.innerHTML = "";
+          for (let i = s.logs.length - 1; i >= 0; i--) {
+            const row = s.logs[i];
+            const div = document.createElement("div");
+            div.className = "log-row log-" + row.level;
+            div.textContent = "[t" + row.tick + "] " + row.msg;
+            logEl.appendChild(div);
+          }
+        }
+
+        drawDagMatrix();
+        drawTpsChart();
+      }
+
+      function project3D(x, y, z, w, h) {
+        const cy = Math.cos(state.yaw);
+        const sy = Math.sin(state.yaw);
+        const cp = Math.cos(state.pitch);
+        const sp = Math.sin(state.pitch);
+
+        const rx = x * cy - z * sy;
+        const rz = x * sy + z * cy;
+        const ry = y * cp - rz * sp;
+        const fz = y * sp + rz * cp;
+
+        const camDist = 4.6 / state.zoom;
+        const depth = Math.max(0.6, camDist + fz);
+        const scale = (Math.min(w, h) * 0.9) / depth;
+        return {
+          sx: w * 0.5 + rx * scale,
+          sy: h * 0.52 - ry * scale,
+          depth,
+          scale
+        };
+      }
+
+      function packetColor(kind) {
+        if (kind === "stem_tx" || kind === "node_join") return cssVar("--cyan");
+        if (kind === "fluff_tx") return cssVar("--accent");
+        if (kind === "dag_header") return cssVar("--emerald");
+        if (kind === "stark_shield") return cssVar("--violet");
+        if (kind === "faucet_drip") return cssVar("--amber");
+        if (kind === "slash_evidence" || kind === "rejected_tx") return cssVar("--danger");
+        return cssVar("--text");
+      }
+
+      function drawHexagon(ctx, x, y, r) {
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3;
+          const px = x + Math.cos(a) * r;
+          const py = y + Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+      }
+
+      function drawOrbitalRing(ctx, radius, y, w, h, color) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        const segs = 40;
+        for (let i = 0; i <= segs; i++) {
+          const a = (i / segs) * Math.PI * 2;
+          const p = project3D(Math.cos(a) * radius, y, Math.sin(a) * radius, w, h);
+          if (i === 0) ctx.moveTo(p.sx, p.sy);
+          else ctx.lineTo(p.sx, p.sy);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function draw3DNetwork(now) {
+        const { ctx, w, h, dpr } = resizeCanvas(netCanvas);
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        ctx.fillStyle = cssVar("--grid-line");
+        for (const st of stars) {
+          const sp = project3D(st.x, st.y, st.z, w, h);
+          ctx.fillRect(sp.sx, sp.sy, 1.5, 1.5);
+        }
+
+        const gridCol = cssVar("--grid-line");
+        ctx.strokeStyle = gridCol;
+        ctx.lineWidth = 1;
+        for (let i = -5; i <= 5; i++) {
+          const g = i * 0.45;
+          const a = project3D(-2.25, -1.45, g, w, h);
+          const b = project3D(2.25, -1.45, g, w, h);
+          ctx.beginPath();
+          ctx.moveTo(a.sx, a.sy);
+          ctx.lineTo(b.sx, b.sy);
+          ctx.stroke();
+
+          const c = project3D(g, -1.45, -2.25, w, h);
+          const d = project3D(g, -1.45, 2.25, w, h);
+          ctx.beginPath();
+          ctx.moveTo(c.sx, c.sy);
+          ctx.lineTo(d.sx, d.sy);
+          ctx.stroke();
+        }
+
+        drawOrbitalRing(ctx, 1.15, 0, w, h, "rgba(52, 211, 153, 0.14)");
+        drawOrbitalRing(ctx, 1.78, 0, w, h, "rgba(167, 139, 250, 0.12)");
+
+        const s = state.snap;
+        if (!s) {
+          ctx.restore();
+          return;
+        }
+
+        if (s.partition_mode !== "none") {
+          const p0 = project3D(0, -1.42, -2.05, w, h);
+          const p1 = project3D(0, 1.42, -2.05, w, h);
+          const p2 = project3D(0, 1.42, 2.05, w, h);
+          const p3 = project3D(0, -1.42, 2.05, w, h);
+          ctx.fillStyle = "rgba(248, 113, 113, 0.08)";
+          ctx.strokeStyle = "rgba(248, 113, 113, 0.5)";
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(p0.sx, p0.sy);
+          ctx.lineTo(p1.sx, p1.sy);
+          ctx.lineTo(p2.sx, p2.sy);
+          ctx.lineTo(p3.sx, p3.sy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        const pos3D = [];
+        const projected = s.nodes.map((n, idx) => {
+          const anim = state.nodeAnim.get(n.id);
+          let ax = n.x;
+          let ay = n.y;
+          let az = n.z;
+          if (anim) {
+            anim.x += (n.x - anim.x) * 0.14;
+            anim.y += (n.y - anim.y) * 0.14;
+            anim.z += (n.z - anim.z) * 0.14;
+            const bob = n.status === "active" ? Math.sin(now * 0.0022 + idx * 0.9) * 0.04 : 0;
+            ax = anim.x;
+            ay = anim.y + bob;
+            az = anim.z;
+          }
+          pos3D[n.id] = { x: ax, y: ay, z: az };
+          const p = project3D(ax, ay, az, w, h);
+          return { node: n, ...p };
+        });
+        state.projectedNodes = projected;
+
+        for (const link of s.links) {
+          const pa = projected[link.a];
+          const pb = projected[link.b];
+          if (!pa || !pb) continue;
+          ctx.save();
+          if (link.severed) {
+            ctx.strokeStyle = "rgba(248, 113, 113, 0.48)";
+            ctx.lineWidth = 1.2;
+            ctx.setLineDash([4, 5]);
+          } else if (link.stem_active) {
+            ctx.strokeStyle = cssVar("--cyan");
+            ctx.globalAlpha = 0.78;
+            ctx.lineWidth = 2.2;
+          } else {
+            ctx.strokeStyle = cssVar("--border");
+            ctx.globalAlpha = 0.62;
+            ctx.lineWidth = 1.05;
+          }
+          ctx.beginPath();
+          ctx.moveTo(pa.sx, pa.sy);
+          ctx.lineTo(pb.sx, pb.sy);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        for (const [k, sw] of state.shockwaves) {
+          const t = (now - sw.startMs) / sw.durMs;
+          if (t >= 1) {
+            state.shockwaves.delete(k);
+            continue;
+          }
+          const pn = projected[sw.nodeId];
+          if (!pn) continue;
+          ctx.save();
+          ctx.strokeStyle = cssVar(sw.colorVar || "--danger");
+          ctx.globalAlpha = 1 - t;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(pn.sx, pn.sy, 14 + t * 56, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        const items = projected.slice().sort((a, b) => b.depth - a.depth);
+        for (const item of items) {
+          const n = item.node;
+          const baseR = n.role === "validator" ? 17 : (n.role === "relay" ? 13 : 11);
+          const r = baseR * Math.max(0.72, Math.min(1.24, item.scale / 108));
+          const isSel = n.id === state.selectedNode;
+
+          let stroke = cssVar("--emerald");
+          let fill = cssVar("--surface");
+          if (n.role === "validator" && !n.in_committee) stroke = cssVar("--cyan");
+          if (n.role === "relay") stroke = cssVar("--accent");
+          if (n.role === "wallet") stroke = cssVar("--violet");
+          if (n.status === "offline") {
+            stroke = cssVar("--muted");
+            fill = cssVar("--subtle");
+          } else if (n.status === "slashed") {
+            stroke = cssVar("--danger");
+          }
+
+          ctx.save();
+          const lastPulse = state.nodePulse.get(n.id);
+          if (lastPulse && now - lastPulse < 450 && n.status === "active") {
+            const pt = (now - lastPulse) / 450;
+            ctx.strokeStyle = stroke;
+            ctx.globalAlpha = (1 - pt) * 0.65;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(item.sx, item.sy, r + 3 + pt * 10, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+
+          if (isSel) {
+            ctx.strokeStyle = cssVar("--cyan");
+            ctx.lineWidth = 2.2;
+            ctx.beginPath();
+            ctx.arc(item.sx, item.sy, r + 5, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = fill;
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 2.2;
+          if (n.role === "relay") {
+            ctx.beginPath();
+            ctx.moveTo(item.sx, item.sy - r);
+            ctx.lineTo(item.sx + r, item.sy);
+            ctx.lineTo(item.sx, item.sy + r);
+            ctx.lineTo(item.sx - r, item.sy);
+            ctx.closePath();
+          } else if (n.role === "wallet") {
+            drawHexagon(ctx, item.sx, item.sy, r);
+          } else {
+            ctx.beginPath();
+            ctx.arc(item.sx, item.sy, r, 0, Math.PI * 2);
+          }
+          ctx.fill();
+          ctx.stroke();
+
+          if (n.status === "offline" || n.status === "slashed") {
+            ctx.strokeStyle = n.status === "slashed" ? cssVar("--danger") : cssVar("--muted");
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(item.sx - r * 0.55, item.sy - r * 0.55);
+            ctx.lineTo(item.sx + r * 0.55, item.sy + r * 0.55);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = n.status === "offline" ? cssVar("--muted") : cssVar("--text");
+          ctx.font = "700 10px " + cssVar("--font-mono");
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(n.label, item.sx, item.sy);
+
+          if (n.role === "validator") {
+            ctx.fillStyle = cssVar("--muted");
+            ctx.font = "500 9px " + cssVar("--font-mono");
+            ctx.fillText("L:" + n.liveness_pct + "%", item.sx, item.sy + r + 10);
+          }
+          ctx.restore();
+        }
+
+        // Render true 3D arcing packet trajectories with fading comet trails.
+        for (const [id, pkt] of state.animPackets) {
+          const t = (now - pkt.startMs) / pkt.durMs;
+          if (t < 0) continue;
+          if (t >= 1) {
+            state.animPackets.delete(id);
+            continue;
+          }
+          const a3 = pos3D[pkt.from];
+          const b3 = pos3D[pkt.to];
+          if (!a3 || !b3) continue;
+
+          const dropped = pkt.outcome === "dropped_loss"
+            || pkt.outcome === "dropped_partition"
+            || pkt.outcome === "dropped_dead";
+          const rejected = pkt.outcome === "rejected_invalid";
+          const col = packetColor(pkt.kind);
+
+          if (dropped) {
+            const stopT = 0.52;
+            const prog = Math.min(t, stopT);
+            const px = a3.x + (b3.x - a3.x) * prog;
+            const py = a3.y + (b3.y - a3.y) * prog + Math.sin(prog * Math.PI) * 0.25;
+            const pz = a3.z + (b3.z - a3.z) * prog;
+            const sp = project3D(px, py, pz, w, h);
+            ctx.save();
+            ctx.globalAlpha = t < stopT ? 1 : Math.max(0, 1 - (t - stopT) / (1 - stopT));
+            ctx.strokeStyle = cssVar("--amber");
+            ctx.fillStyle = cssVar("--amber");
+            if (t < stopT) {
+              ctx.beginPath();
+              ctx.arc(sp.sx, sp.sy, 4, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.moveTo(sp.sx - 5, sp.sy - 5);
+              ctx.lineTo(sp.sx + 5, sp.sy + 5);
+              ctx.moveTo(sp.sx + 5, sp.sy - 5);
+              ctx.lineTo(sp.sx - 5, sp.sy + 5);
+              ctx.stroke();
+            }
+            ctx.restore();
+          } else if (rejected) {
+            const bounceT = t < 0.5 ? t * 2 : (1 - (t - 0.5) * 1.35);
+            const px = a3.x + (b3.x - a3.x) * bounceT;
+            const py = a3.y + (b3.y - a3.y) * bounceT + Math.sin(bounceT * Math.PI) * 0.28;
+            const pz = a3.z + (b3.z - a3.z) * bounceT;
+            const sp = project3D(px, py, pz, w, h);
+            ctx.save();
+            ctx.globalAlpha = 1 - t * 0.45;
+            ctx.fillStyle = cssVar("--danger");
+            ctx.beginPath();
+            ctx.arc(sp.sx, sp.sy, 5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          } else {
+            ctx.save();
+            const steps = 5;
+            for (let k = steps; k >= 0; k--) {
+              const tt = Math.max(0, t - k * 0.045);
+              const px = a3.x + (b3.x - a3.x) * tt;
+              const py = a3.y + (b3.y - a3.y) * tt + Math.sin(tt * Math.PI) * 0.28;
+              const pz = a3.z + (b3.z - a3.z) * tt;
+              const sp = project3D(px, py, pz, w, h);
+              ctx.globalAlpha = k === 0 ? 0.95 : (0.55 - k * 0.09);
+              ctx.fillStyle = col;
+              const rad = k === 0 ? (pkt.kind === "stark_shield" ? 5.2 : 4.0) : Math.max(1.4, 3.6 - k * 0.55);
+              ctx.beginPath();
+              ctx.arc(sp.sx, sp.sy, rad, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+        }
+
+        // Floating event callouts in 3D space.
+        state.callouts = state.callouts.filter((c) => now - c.startMs < c.durMs);
+        for (const c of state.callouts) {
+          const p3 = pos3D[c.nodeId];
+          if (!p3) continue;
+          const t = (now - c.startMs) / c.durMs;
+          const sp = project3D(p3.x, p3.y + 0.22 + t * 0.45, p3.z, w, h);
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, 1 - t);
+          ctx.fillStyle = cssVar(c.colorVar);
+          ctx.font = "700 11px " + cssVar("--font-mono");
+          ctx.textAlign = "center";
+          ctx.fillText(c.text, sp.sx, sp.sy);
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+
+      function drawDagMatrix() {
+        const { ctx, w, h, dpr } = resizeCanvas(dagCanvas);
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        const s = state.snap;
+        if (!s) {
+          ctx.restore();
+          return;
+        }
+
+        const rows = s.dag_rows || [];
+        const roundsSet = new Set();
+        for (const c of s.dag_cells) roundsSet.add(c.round);
+        const rounds = Array.from(roundsSet).sort((a, b) => a - b);
+        if (rounds.length === 0 || rows.length === 0) {
+          ctx.fillStyle = cssVar("--muted");
+          ctx.font = "12px " + cssVar("--font-mono");
+          ctx.fillText("Waiting for first VeyDag round...", 16, 32);
+          ctx.restore();
+          return;
+        }
+
+        const padL = 42;
+        const padT = 24;
+        const padR = 14;
+        const padB = 12;
+        const cols = Math.max(rounds.length, 6);
+        const colW = (w - padL - padR) / cols;
+        const rowH = (h - padT - padB) / Math.max(1, rows.length);
+
+        const colByRound = new Map();
+        rounds.forEach((r, idx) => colByRound.set(r, idx));
+
+        ctx.font = "600 10px " + cssVar("--font-mono");
+        ctx.textAlign = "center";
+        for (let i = 0; i < rounds.length; i++) {
+          const r = rounds[i];
+          const cx = padL + i * colW + colW * 0.5;
+          if (r % 3 === 0) {
+            ctx.fillStyle = "rgba(59, 130, 246, 0.08)";
+            ctx.fillRect(padL + i * colW + 2, 4, colW - 4, h - 8);
+          }
+          ctx.fillStyle = cssVar("--muted");
+          ctx.fillText("r" + r, cx, 15);
+        }
+
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        for (let v = 0; v < rows.length; v++) {
+          const cy = padT + v * rowH + rowH * 0.5;
+          ctx.fillStyle = rows[v].slashed ? cssVar("--danger") : cssVar("--muted");
+          ctx.fillText(rows[v].label, 10, cy);
+        }
+
+        for (const cell of s.dag_cells) {
+          const ci = colByRound.get(cell.round);
+          if (ci === undefined || ci === 0) continue;
+          const x2 = padL + ci * colW + colW * 0.5;
+          const y2 = padT + cell.row_index * rowH + rowH * 0.5;
+          for (const pr of cell.parents) {
+            const x1 = padL + (ci - 1) * colW + colW * 0.5;
+            const y1 = padT + pr * rowH + rowH * 0.5;
+            ctx.strokeStyle = cssVar("--grid-line");
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x1 + 10, y1);
+            ctx.lineTo(x2 - 10, y2);
+            ctx.stroke();
+          }
+        }
+
+        for (const cell of s.dag_cells) {
+          const ci = colByRound.get(cell.round);
+          if (ci === undefined) continue;
+          const cx = padL + ci * colW + colW * 0.5;
+          const cy = padT + cell.row_index * rowH + rowH * 0.5;
+          const bw = Math.min(26, colW * 0.62);
+          const bh = Math.min(20, rowH * 0.66);
+
+          ctx.save();
+          if (cell.equivocated) {
+            ctx.fillStyle = "rgba(248, 113, 113, 0.28)";
+            ctx.strokeStyle = cssVar("--danger");
+            ctx.lineWidth = 2;
+            ctx.fillRect(cx - bw * 0.5 - 3, cy - bh * 0.5 - 2, bw, bh);
+            ctx.strokeRect(cx - bw * 0.5 - 3, cy - bh * 0.5 - 2, bw, bh);
+            ctx.fillRect(cx - bw * 0.5 + 3, cy - bh * 0.5 + 2, bw, bh);
+            ctx.strokeRect(cx - bw * 0.5 + 3, cy - bh * 0.5 + 2, bw, bh);
+          } else {
+            ctx.fillStyle = cell.committed
+              ? "rgba(52, 211, 153, 0.25)"
+              : "rgba(59, 130, 246, 0.14)";
+            ctx.strokeStyle = cell.committed ? cssVar("--emerald") : cssVar("--accent");
+            ctx.lineWidth = cell.is_leader ? 2.4 : 1.2;
+            ctx.fillRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh);
+            ctx.strokeRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh);
+            if (cell.is_leader) {
+              ctx.fillStyle = cssVar("--amber");
+              ctx.fillRect(cx - 2.5, cy - 2.5, 5, 5);
+            }
+          }
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      function drawTpsChart() {
+        const { ctx, w, h, dpr } = resizeCanvas(tpsCanvas);
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        const s = state.snap;
+        if (!s || s.tps_history.length < 2) {
+          ctx.restore();
+          return;
+        }
+        const hist = s.tps_history;
+        let maxTps = 100;
+        for (const item of hist) {
+          if (item.measured_tps > maxTps) maxTps = item.measured_tps;
+        }
+
+        const padL = 12;
+        const padR = 12;
+        const padT = 14;
+        const padB = 18;
+        const cw = w - padL - padR;
+        const ch = h - padT - padB;
+
+        ctx.strokeStyle = cssVar("--grid-line");
+        ctx.lineWidth = 1;
+        for (let g = 0; g <= 2; g++) {
+          const gy = padT + (ch * g) / 2;
+          ctx.beginPath();
+          ctx.moveTo(padL, gy);
+          ctx.lineTo(w - padR, gy);
+          ctx.stroke();
+        }
+
+        ctx.strokeStyle = cssVar("--cyan");
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        hist.forEach((pt, idx) => {
+          const x = padL + (idx / Math.max(1, hist.length - 1)) * cw;
+          const y = padT + ch - (pt.measured_tps / maxTps) * ch;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        const barW = Math.max(2, cw / hist.length - 2);
+        hist.forEach((pt, idx) => {
+          const x = padL + (idx / Math.max(1, hist.length - 1)) * cw - barW * 0.5;
+          if (pt.dropped_pkts > 0) {
+            const bh = Math.min(ch * 0.45, pt.dropped_pkts * 2.5);
+            ctx.fillStyle = "rgba(251, 191, 36, 0.55)";
+            ctx.fillRect(x, padT + ch - bh, barW, bh);
+          }
+          if (pt.rejected_txs > 0) {
+            const rh = Math.min(ch * 0.5, pt.rejected_txs * 12);
+            ctx.fillStyle = cssVar("--danger");
+            ctx.fillRect(x, padT + ch - rh, barW, rh);
+          }
+        });
+
+        ctx.fillStyle = cssVar("--muted");
+        ctx.font = "10px " + cssVar("--font-mono");
+        ctx.fillText("max " + maxTps.toLocaleString() + " tx/s", padL, h - 4);
+        ctx.restore();
+      }
+
+      async function stepSim(steps) {
+        if (state.tickInFlight) return;
+        state.tickInFlight = true;
+        try {
+          const snap = await apiPost("/api/sim/tick", {
+            steps,
+            since_pkt: state.lastSeenPacketId
+          });
+          ingestSnapshot(snap);
+        } catch (err) {
+          console.error(err);
+        } finally {
+          state.tickInFlight = false;
+        }
+      }
+
+      async function sendControl(payload) {
+        try {
+          const snap = await apiPost("/api/sim/control", payload);
+          ingestSnapshot(snap);
+        } catch (err) {
+          alert(err.message);
+        }
+      }
+
+      netCanvas.addEventListener("mousedown", (e) => {
+        state.dragging = true;
+        state.dragMoved = false;
+        state.lastX = e.clientX;
+        state.lastY = e.clientY;
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!state.dragging) return;
+        const dx = e.clientX - state.lastX;
+        const dy = e.clientY - state.lastY;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) state.dragMoved = true;
+        state.lastX = e.clientX;
+        state.lastY = e.clientY;
+        state.yaw += dx * 0.009;
+        state.pitch = Math.max(-1.45, Math.min(1.45, state.pitch + dy * 0.008));
+      });
+      window.addEventListener("mouseup", (e) => {
+        if (!state.dragging) return;
+        state.dragging = false;
+        if (!state.dragMoved) {
+          const rect = netCanvas.getBoundingClientRect();
+          const mx = e.clientX - rect.left;
+          const my = e.clientY - rect.top;
+          let best = null;
+          let bestDist = 26;
+          for (const p of state.projectedNodes) {
+            const d = Math.hypot(p.sx - mx, p.sy - my);
+            if (d < bestDist) {
+              bestDist = d;
+              best = p.node.id;
+            }
+          }
+          if (best !== null) {
+            state.selectedNode = best;
+            renderMetricsAndPanels();
+          }
+        }
+      });
+      netCanvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const factor = e.deltaY > 0 ? 0.92 : 1.08;
+        state.zoom = Math.max(0.55, Math.min(2.1, state.zoom * factor));
+      }, { passive: false });
+
+      document.getElementById("cam-iso").onclick = () => { state.pitch = 0.4; state.zoom = 0.96; };
+      document.getElementById("cam-top").onclick = () => { state.pitch = 1.42; state.zoom = 0.92; };
+      document.getElementById("cam-side").onclick = () => { state.pitch = 0.05; state.zoom = 1.02; };
+
+      document.getElementById("btn-play").onclick = () => {
+        state.running = !state.running;
+        document.getElementById("btn-play").textContent = state.running ? "Pause" : "Play";
+      };
+      document.getElementById("btn-step").onclick = () => stepSim(1);
+      document.getElementById("btn-chaos").onclick = () => {
+        const next = !(state.snap && state.snap.auto_chaos);
+        sendControl({ action: "set_params", auto_chaos: next });
+      };
+      document.getElementById("btn-stress").onclick = () => {
+        const next = !(state.snap && state.snap.stress_mode);
+        if (next && (state.speedMode === "0.5x" || state.speedMode === "1x" || state.speedMode === "2x")) {
+          state.speedMode = "16x";
+          document.getElementById("sel-speed").value = "16x";
+        }
+        sendControl({ action: "set_params", stress_mode: next });
+      };
+      document.getElementById("btn-burst").onclick = () => sendControl({ action: "burst", count: 1000 });
+      document.getElementById("btn-spam").onclick = () => sendControl({ action: "spam_attack", count: 90 });
+      document.getElementById("btn-orbit").onclick = () => {
+        state.autoOrbit = !state.autoOrbit;
+        document.getElementById("btn-orbit").classList.toggle("active", state.autoOrbit);
+      };
+      document.getElementById("btn-reset").onclick = () => {
+        const seed = parseInt(document.getElementById("inp-seed").value, 10) || 20261125;
+        state.peakTps = 0;
+        state.lastSeenPacketId = 0;
+        state.lastPillKey = "";
+        state.lastLogKey = "";
+        state.nodeAnim.clear();
+        state.nodePulse.clear();
+        state.animPackets.clear();
+        state.shockwaves.clear();
+        state.callouts = [];
+        sendControl({ action: "reset", seed });
+      };
+      document.getElementById("btn-theme").onclick = () => {
+        const html = document.documentElement;
+        const dark = html.getAttribute("data-theme") === "dark";
+        html.setAttribute("data-theme", dark ? "light" : "dark");
+        document.getElementById("btn-theme").textContent = dark ? "Dark" : "Light";
+        refreshTheme();
+        drawDagMatrix();
+        drawTpsChart();
+      };
+
+      document.getElementById("btn-join-wallet").onclick = () => sendControl({ action: "join_node", role: "wallet" });
+      document.getElementById("btn-join-relay").onclick = () => sendControl({ action: "join_node", role: "relay" });
+      document.getElementById("btn-join-val").onclick = () => sendControl({ action: "join_node", role: "validator" });
+
+      document.getElementById("rng-tx").onchange = (e) => {
+        sendControl({ action: "set_params", tx_per_tick: parseInt(e.target.value, 10) });
+      };
+      document.getElementById("rng-drop").onchange = (e) => {
+        sendControl({ action: "set_params", drop_rate_bps: parseInt(e.target.value, 10) * 100 });
+      };
+      document.getElementById("sel-part").onchange = (e) => {
+        sendControl({ action: "set_params", partition_mode: e.target.value });
+      };
+      document.getElementById("btn-badtx").onclick = () => {
+        sendControl({
+          action: "inject_bad_tx",
+          kind: document.getElementById("sel-badtx").value,
+          target_node: state.selectedNode
+        });
+      };
+
+      document.getElementById("btn-send").onclick = () => {
+        const toNode = parseInt(document.getElementById("sel-to").value, 10);
+        const amountVylt = parseInt(document.getElementById("sel-amt").value, 10);
+        sendControl({ action: "send_tx", from_node: state.selectedNode, to_node: toNode, amount_vylt: amountVylt });
+      };
+      document.getElementById("btn-drip").onclick = () => {
+        sendControl({ action: "faucet_drip", node_id: state.selectedNode, amount_vylt: 100000 });
+      };
+      document.getElementById("btn-shield").onclick = () => {
+        sendControl({ action: "shield_pq", node_id: state.selectedNode, amount_vylt: 5000 });
+      };
+      document.getElementById("btn-kill").onclick = () => {
+        sendControl({ action: "kill_node", node_id: state.selectedNode });
+      };
+      document.getElementById("btn-revive").onclick = () => {
+        sendControl({ action: "revive_node", node_id: state.selectedNode });
+      };
+      document.getElementById("btn-equiv").onclick = () => {
+        sendControl({ action: "equivocate_node", node_id: state.selectedNode });
+      };
+
+      function speedConfig() {
+        switch (state.speedMode) {
+          case "0.5x": return { delayMs: 800, steps: 1 };
+          case "1x": return { delayMs: 360, steps: 1 };
+          case "2x": return { delayMs: 180, steps: 1 };
+          case "4x": return { delayMs: 90, steps: 1 };
+          case "16x": return { delayMs: 40, steps: 3 };
+          case "max": return { delayMs: 28, steps: 5 };
+          default: return { delayMs: 90, steps: 1 };
+        }
+      }
+
+      document.getElementById("sel-speed").onchange = (e) => {
+        state.speedMode = e.target.value;
+      };
+
+      function frame(now) {
+        if (state.autoOrbit && !state.dragging) {
+          state.yaw += 0.0036;
+        }
+        draw3DNetwork(now);
+        requestAnimationFrame(frame);
+      }
+
+      async function tickLoop() {
+        const cfg = speedConfig();
+        if (state.running) {
+          await stepSim(cfg.steps);
+        }
+        setTimeout(tickLoop, cfg.delayMs);
+      }
+
+      apiGet("/api/sim/state").then((snap) => {
+        ingestSnapshot(snap);
+        requestAnimationFrame(frame);
+        setTimeout(tickLoop, speedConfig().delayMs);
+      });
+    })();
+  </script>
+</body>
+</html>

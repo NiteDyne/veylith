@@ -20,9 +20,10 @@ use veylith_net::{
 };
 use veylith_node::http::{HttpServerOptions, TlsServerConfig};
 use veylith_node::{
-    load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_pq_validator_keys,
-    load_or_generate_validator_keys, parse_faucet_secret_hex, random_os_seed,
-    run_http_server_with_options, try_spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode,
+    load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_pq_faucet_key,
+    load_or_generate_pq_validator_keys, load_or_generate_validator_keys, parse_faucet_secret_hex,
+    parse_pq_faucet_secret_hex, random_os_seed, run_http_server_with_options,
+    try_spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
 use zeroize::Zeroizing;
@@ -91,7 +92,8 @@ fn print_usage() {
          \t--seed <u64>                    Deterministic genesis seed (default: 20261125)\n\
          \t--data-dir <path>               Optional persistent storage directory (BLAKE3-verified)\n\
          \t--storage <redb|file>           Storage backend when --data-dir is set (default: redb)\n\
-         \t--pq-only                       Reject classical v1 txs, headers, onions, and attestations\n\
+         \t--pq-only                       Enforce post-quantum suite v2 only (default)\n\
+         \t--legacy-v1                     Enable deprecated classical v1 Ristretto/Trapdoor fallback\n\
          \t-h, --help                      Print this help message"
     );
 }
@@ -155,9 +157,11 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         tls_key: None,
         tls_self_signed: false,
         allowed_hosts: Vec::new(),
-        pq_only_mode: false,
+        pq_only_mode: true,
         show_help: false,
     };
+    let mut explicit_pq_only = false;
+    let mut explicit_legacy_v1 = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -168,6 +172,11 @@ fn parse_args() -> Result<NodeCliConfig, String> {
             }
             "--pq-only" => {
                 cfg.pq_only_mode = true;
+                explicit_pq_only = true;
+            }
+            "--legacy-v1" => {
+                cfg.pq_only_mode = false;
+                explicit_legacy_v1 = true;
             }
             "--mode" => {
                 let raw = args
@@ -335,7 +344,6 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                     .next()
                     .ok_or_else(|| String::from("--faucet-secret requires <hex|@path>"))?;
                 let secret = read_faucet_secret_arg(raw)?;
-                let _ = parse_faucet_secret_hex(&secret)?;
                 cfg.faucet_secret = Some(secret);
             }
             "--faucet-pubkey" => {
@@ -406,6 +414,16 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         return Err(String::from(
             "--enable-faucet with --faucet-pubkey requires --faucet-secret",
         ));
+    }
+    if explicit_pq_only && explicit_legacy_v1 {
+        return Err(String::from("--pq-only and --legacy-v1 cannot be combined"));
+    }
+    if let Some(ref secret) = cfg.faucet_secret {
+        if cfg.pq_only_mode {
+            let _ = parse_pq_faucet_secret_hex(secret)?;
+        } else {
+            let _ = parse_faucet_secret_hex(secret)?;
+        }
     }
     if cfg.mode == NodeMode::Demo {
         cfg.enable_faucet = true;
@@ -517,6 +535,11 @@ fn main() -> ExitCode {
             cfg.seed,
         )
     };
+    if !cfg.pq_only_mode {
+        eprintln!(
+            "warning: --legacy-v1 enables deprecated classical v1 Ristretto/Trapdoor paths; omit --legacy-v1 for default PQ-only mode"
+        );
+    }
     let mut testnet_faucet_pk: Option<[u8; 32]> = None;
     let mut engine_res = if cfg.mode == NodeMode::Testnet {
         let validators = if !cfg.explicit_seed {
@@ -538,10 +561,14 @@ fn main() -> ExitCode {
                 .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut pq_rng))
                 .collect())
         };
-        let faucet_pair: Result<(Option<_>, Option<[u8; 32]>), String> =
-            if let Some(secret_raw) = cfg.faucet_secret.as_ref() {
-                parse_faucet_secret_hex(secret_raw).and_then(|fk| {
-                    let pk = fk.public_key();
+        if cfg.pq_only_mode {
+            let pq_faucet_pair: Result<(Option<_>, Option<[u8; 32]>), String> = if let Some(
+                secret_raw,
+            ) =
+                cfg.faucet_secret.as_ref()
+            {
+                parse_pq_faucet_secret_hex(secret_raw).and_then(|fk| {
+                    let pk = fk.account_id();
                     if let Some(expected_pk) = cfg.faucet_pubkey {
                         if pk != expected_pk {
                             return Err(String::from(
@@ -552,29 +579,63 @@ fn main() -> ExitCode {
                     Ok((Some(fk), Some(pk)))
                 })
             } else if let Some(pk) = cfg.faucet_pubkey {
-                Ok((None, Some(pk)))
+                if !veylith_crypto::is_pq_id(&pk) {
+                    Err(String::from(
+                            "--faucet-pubkey must be a suite-v2 PQ VYLTP address in PQ-only mode (or pass --legacy-v1)",
+                        ))
+                } else {
+                    Ok((None, Some(pk)))
+                }
             } else if cfg.enable_faucet {
-                load_or_generate_faucet_key(cfg.data_dir.as_deref()).map(|fk| {
-                    let pk = fk.public_key();
+                load_or_generate_pq_faucet_key(cfg.data_dir.as_deref()).map(|fk| {
+                    let pk = fk.account_id();
                     (Some(fk), Some(pk))
                 })
             } else {
                 Ok((None, None))
             };
-        match (validators, pq_validators, faucet_pair) {
-            (Ok(v), Ok(pq_v), Ok((fk, fpk))) => {
-                testnet_faucet_pk = fpk;
-                NodeEngine::new_with_store_and_faucet_pq(
-                    node_cfg,
-                    store,
-                    v,
-                    pq_v,
-                    fk,
-                    fpk,
-                    cfg.pq_only_mode,
-                )
+            match (validators, pq_validators, pq_faucet_pair) {
+                (Ok(v), Ok(pq_v), Ok((pq_fk, fpk))) => {
+                    testnet_faucet_pk = fpk;
+                    NodeEngine::new_with_store_and_faucet_pq_full(
+                        node_cfg, store, v, pq_v, None, pq_fk, fpk, true,
+                    )
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
             }
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        } else {
+            let faucet_pair: Result<(Option<_>, Option<[u8; 32]>), String> =
+                if let Some(secret_raw) = cfg.faucet_secret.as_ref() {
+                    parse_faucet_secret_hex(secret_raw).and_then(|fk| {
+                        let pk = fk.public_key();
+                        if let Some(expected_pk) = cfg.faucet_pubkey {
+                            if pk != expected_pk {
+                                return Err(String::from(
+                                    "--faucet-pubkey does not match --faucet-secret",
+                                ));
+                            }
+                        }
+                        Ok((Some(fk), Some(pk)))
+                    })
+                } else if let Some(pk) = cfg.faucet_pubkey {
+                    Ok((None, Some(pk)))
+                } else if cfg.enable_faucet {
+                    load_or_generate_faucet_key(cfg.data_dir.as_deref()).map(|fk| {
+                        let pk = fk.public_key();
+                        (Some(fk), Some(pk))
+                    })
+                } else {
+                    Ok((None, None))
+                };
+            match (validators, pq_validators, faucet_pair) {
+                (Ok(v), Ok(pq_v), Ok((fk, fpk))) => {
+                    testnet_faucet_pk = fpk;
+                    NodeEngine::new_with_store_and_faucet_pq_full(
+                        node_cfg, store, v, pq_v, fk, None, fpk, false,
+                    )
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+            }
         }
     } else if cfg.pq_only_mode {
         let mut rng = DeterministicRng::from_seed(cfg.seed);

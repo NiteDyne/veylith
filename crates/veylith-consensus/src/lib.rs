@@ -314,6 +314,12 @@ impl DagHeader {
     /// Decodes a canonical compact binary `DagHeader` (v1 or v2), rejecting oversized parents,
     /// unsupported cryptographic suites, or trailing bytes.
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, ConsensusError> {
+        Self::decode_binary_with_policy(bytes, false)
+    }
+
+    /// Decodes a canonical compact binary `DagHeader`, rejecting classical v1 headers at bytes
+    /// `0..2` before parsing epoch, parents, or trapdoor signatures when `pq_only` is true.
+    pub fn decode_binary_with_policy(bytes: &[u8], pq_only: bool) -> Result<Self, ConsensusError> {
         let mut r = BinReader::new(bytes);
         let version = r
             .read_u8()
@@ -331,6 +337,9 @@ impl DagHeader {
             }
             _ => return Err(ConsensusError::InvalidTrapdoorSignature),
         };
+        if pq_only && crypto_suite != DAG_HEADER_SUITE_V2_MLDSA {
+            return Err(ConsensusError::UnsupportedCryptoSuite(crypto_suite));
+        }
         let epoch = r
             .read_u64()
             .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;

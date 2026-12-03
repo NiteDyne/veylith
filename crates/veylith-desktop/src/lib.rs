@@ -9,15 +9,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rand_core::OsRng;
-use veylith_crypto::{encode_hex, AssetId, PaymentDisclosureProof};
+use veylith_crypto::{
+    encode_hex, format_stealth_address, format_transparent_address, hash32, AssetId,
+    PaymentDisclosureProof,
+};
 use veylith_ledger::MOTES_PER_VYLT;
-use veylith_node::{SubmitTxResponse, TransparentTxRecord, VerifyDisclosureResponse};
+use veylith_node::{
+    SubmitTxResponse, TransparentTxRecord, VerifyDisclosureResponse, DEFAULT_FEE_MOTES,
+};
 use veylith_wallet::{
+    build_pq_shield_tx, build_pq_shielded_tx, build_pq_transparent_tx, build_pq_unshield_tx,
     build_preferred_private_send_tx, build_shield_from_public_tx, build_transparent_send_tx,
-    build_unshield_tx, create_disclosure, parse_vylt_motes, scan_outputs,
+    build_unshield_tx, create_disclosure, parse_vylt_motes, scan_outputs, scan_pq_notes,
     verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote, WalletStore,
 };
 use zeroize::{Zeroize, Zeroizing};
+
+/// Spend authorization factor checked before signing and broadcasting transfers.
+/// Extensible to hardware/2FA factors (TOTP, FIDO2/WebAuthn) without altering UI flow.
+pub enum SpendAuth {
+    Passphrase(Zeroizing<String>),
+}
 
 /// Single decrypted payment row displayed in the native desktop wallet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +44,9 @@ pub struct SyncNoteItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncSnapshot {
     pub account: String,
+    pub pq_only_mode: bool,
+    pub base_fee_motes: u64,
+    pub private_address: String,
     pub balance_motes: u64,
     pub public_address: String,
     pub public_balance_motes: u64,
@@ -295,75 +310,181 @@ impl WalletController {
         Ok(addr)
     }
 
-    /// Incrementally fetches new note pages from the remote node, updates the local Merkle accumulator, and scans `account`.
+    /// Verifies the caller-supplied spend authorization factor in constant time before signing.
+    pub fn verify_spend_auth(&self, auth: &SpendAuth) -> Result<(), String> {
+        let Some(expected) = self.passphrase.as_ref() else {
+            return Err(String::from("wallet is locked"));
+        };
+        match auth {
+            SpendAuth::Passphrase(candidate) => {
+                if candidate.is_empty() {
+                    return Err(String::from("enter your wallet passphrase to confirm"));
+                }
+                let h_exp = hash32(b"veylith.desktop.spend_auth.v1", &[expected.as_bytes()]);
+                let h_got = hash32(b"veylith.desktop.spend_auth.v1", &[candidate.as_bytes()]);
+                let diff = h_exp
+                    .iter()
+                    .zip(h_got.iter())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+                if std::hint::black_box(diff) != 0 {
+                    return Err(String::from("invalid wallet passphrase"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolves and validates a transfer destination for display in the confirmation dialog before signing.
+    pub fn resolve_preview_target(
+        &self,
+        from: &str,
+        to_raw: &str,
+        dest_is_public: bool,
+        pq_only: bool,
+    ) -> Result<String, String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| String::from("wallet is locked"))?;
+        let trimmed = to_raw.trim();
+        let target = if trimmed.is_empty() && !dest_is_public {
+            from
+        } else if trimmed.is_empty() {
+            return Err(String::from("enter a destination address or account name"));
+        } else {
+            trimmed
+        };
+        if dest_is_public {
+            let pk = if pq_only {
+                store.resolve_pq_transparent_pubkey(target)?
+            } else {
+                store.resolve_transparent_pubkey(target)?
+            };
+            Ok(format_transparent_address(&pk))
+        } else if pq_only {
+            if let Ok(entry) = store.get_entry(target) {
+                entry.pq_private_address()
+            } else {
+                let _ = store.resolve_pq_private_target(target)?;
+                Ok(target.to_owned())
+            }
+        } else {
+            let addr = store.resolve_address(target)?;
+            Ok(format_stealth_address(&addr))
+        }
+    }
+
+    fn is_node_pq_only(&self) -> bool {
+        self.client
+            .fetch_state()
+            .map(|s| s.pq_only_mode)
+            .unwrap_or(false)
+    }
+
+    /// Incrementally fetches new note pages from the remote node, updates the local accumulator, and scans `account`.
     pub fn sync_account(&self, account: &str) -> Result<SyncSnapshot, String> {
         let store = self
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
         let entry = store.get_entry(account)?;
-        let kp = entry.to_keypair()?;
-        let public_address = entry.public_address()?;
-        let scanned = {
-            let mut sync = self
-                .sync_state
-                .lock()
-                .map_err(|_| String::from("sync state lock poisoned"))?;
-            sync.sync_from_client(&self.client)?;
-            let generation = sync.generation();
-            let total_leaves = sync.synced_leaves();
-            let spent_set: HashSet<&str> =
-                sync.spent_nullifiers().iter().map(String::as_str).collect();
-
-            let mut cache = self
-                .scanned_cache
-                .lock()
-                .map_err(|_| String::from("scanned note cache lock poisoned"))?;
-            let (prev_len, mut notes) = match cache.get(account) {
-                Some((g, len, cached)) if *g == generation && *len <= total_leaves => {
-                    (*len, cached.clone())
-                }
-                _ => (0usize, Vec::new()),
-            };
-            if prev_len < total_leaves {
-                let delta = scan_outputs(&kp, &sync.outputs()[prev_len..], sync.spent_nullifiers());
-                notes.extend(delta);
-            }
-            for note in &mut notes {
-                let nf_hex = encode_hex(&note.nullifier);
-                note.spent = spent_set.contains(nf_hex.as_str());
-            }
-            cache.insert(
-                account.to_owned(),
-                (generation, total_leaves, notes.clone()),
-            );
-            notes
+        let node_state = self.client.fetch_state()?;
+        let pq_only_mode = node_state.pq_only_mode;
+        let base_fee_motes = node_state.base_fee_motes.max(DEFAULT_FEE_MOTES);
+        let public_address = if pq_only_mode {
+            entry.pq_public_address()?
+        } else {
+            entry.public_address()?
         };
-        let balance_motes: u64 = scanned
-            .iter()
-            .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
-            .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
+        let private_address = if pq_only_mode {
+            entry.pq_private_address()?
+        } else {
+            entry.formatted_address()
+        };
+        let (balance_motes, items) = if pq_only_mode {
+            let pq_notes = self.client.fetch_pq_notes()?;
+            let scanned = scan_pq_notes(entry, &pq_notes)?;
+            let bal = scanned
+                .iter()
+                .filter(|n| !n.spent)
+                .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
+            let rows = scanned
+                .into_iter()
+                .map(|n| SyncNoteItem {
+                    leaf_index: n.leaf_index,
+                    value_motes: n.value_motes,
+                    memo_text: n.memo_text,
+                    spent: n.spent,
+                })
+                .collect();
+            (bal, rows)
+        } else {
+            let kp = entry.to_keypair()?;
+            let scanned = {
+                let mut sync = self
+                    .sync_state
+                    .lock()
+                    .map_err(|_| String::from("sync state lock poisoned"))?;
+                sync.sync_from_client(&self.client)?;
+                let generation = sync.generation();
+                let total_leaves = sync.synced_leaves();
+                let spent_set: HashSet<&str> =
+                    sync.spent_nullifiers().iter().map(String::as_str).collect();
+
+                let mut cache = self
+                    .scanned_cache
+                    .lock()
+                    .map_err(|_| String::from("scanned note cache lock poisoned"))?;
+                let (prev_len, mut notes) = match cache.get(account) {
+                    Some((g, len, cached)) if *g == generation && *len <= total_leaves => {
+                        (*len, cached.clone())
+                    }
+                    _ => (0usize, Vec::new()),
+                };
+                if prev_len < total_leaves {
+                    let delta =
+                        scan_outputs(&kp, &sync.outputs()[prev_len..], sync.spent_nullifiers());
+                    notes.extend(delta);
+                }
+                for note in &mut notes {
+                    let nf_hex = encode_hex(&note.nullifier);
+                    note.spent = spent_set.contains(nf_hex.as_str());
+                }
+                cache.insert(
+                    account.to_owned(),
+                    (generation, total_leaves, notes.clone()),
+                );
+                notes
+            };
+            let bal: u64 = scanned
+                .iter()
+                .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
+                .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
+            let rows = scanned
+                .into_iter()
+                .filter(|n| n.asset_id == AssetId::NATIVE_VYLT)
+                .map(|mut n| SyncNoteItem {
+                    leaf_index: n.leaf_index,
+                    value_motes: n.value_motes,
+                    memo_text: std::mem::take(&mut n.memo_text),
+                    spent: n.spent,
+                })
+                .collect();
+            (bal, rows)
+        };
         let pub_acct = self.client.fetch_transparent_account(&public_address)?;
-        let health = self.client.fetch_health().ok();
-        let items = scanned
-            .into_iter()
-            .filter(|n| n.asset_id == AssetId::NATIVE_VYLT)
-            .map(|mut n| SyncNoteItem {
-                leaf_index: n.leaf_index,
-                value_motes: n.value_motes,
-                memo_text: std::mem::take(&mut n.memo_text),
-                spent: n.spent,
-            })
-            .collect();
         Ok(SyncSnapshot {
             account: account.to_owned(),
+            pq_only_mode,
+            base_fee_motes,
+            private_address,
             balance_motes,
             public_address,
             public_balance_motes: pub_acct.balance_motes,
             public_nonce: pub_acct.nonce,
             public_txs: pub_acct.recent_txs,
-            epoch: health.as_ref().map(|h| h.epoch).unwrap_or(1),
-            next_round: health.as_ref().map(|h| h.next_round).unwrap_or(0),
+            epoch: node_state.epoch,
+            next_round: node_state.next_round,
             notes: items,
         })
     }
@@ -378,11 +499,16 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let addr = store.get_entry(account)?.formatted_address();
+        let entry = store.get_entry(account)?;
+        let addr = if self.is_node_pq_only() {
+            entry.pq_public_address()?
+        } else {
+            entry.formatted_address()
+        };
         self.client.request_faucet(&addr, amount_vylt)
     }
 
-    /// Builds, proves, and signs a private `VeyTx::Shielded` spend for exact `amount_motes`, then submits it.
+    /// Builds, proves, and signs a private spend for exact `amount_motes`, then submits it.
     pub fn send_private_motes(
         &self,
         from: &str,
@@ -397,18 +523,33 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let sender = store.get_keypair(from)?;
-        let recipient = store.resolve_address(to.trim())?;
         let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = build_preferred_private_send_tx(
-            &mut OsRng,
-            &self.client,
-            &sender,
-            &recipient,
-            amount_motes,
-            fee_motes,
-            memo,
-        )?;
+        let tx = if self.is_node_pq_only() {
+            let sender_entry = store.get_entry(from)?;
+            let (owner_pk, kem_pk) = store.resolve_pq_private_target(to.trim())?;
+            build_pq_shielded_tx(
+                &mut OsRng,
+                &self.client,
+                sender_entry,
+                owner_pk,
+                &kem_pk,
+                amount_motes,
+                fee_motes,
+                memo,
+            )?
+        } else {
+            let sender = store.get_keypair(from)?;
+            let recipient = store.resolve_address(to.trim())?;
+            build_preferred_private_send_tx(
+                &mut OsRng,
+                &self.client,
+                &sender,
+                &recipient,
+                amount_motes,
+                fee_motes,
+                memo,
+            )?
+        };
         self.client.submit_tx(&tx)
     }
 
@@ -439,13 +580,18 @@ impl WalletController {
         self.send_private_motes(from, to, motes, memo)
     }
 
-    /// Returns the derived `VYLTP...` public/exchange address for `account`.
+    /// Returns the derived `VYLTP...` public address for `account` (PQ suite v2 on PQ-only nodes).
     pub fn public_address(&self, account: &str) -> Result<String, String> {
         let store = self
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        store.get_entry(account)?.public_address()
+        let entry = store.get_entry(account)?;
+        if self.is_node_pq_only() {
+            entry.pq_public_address()
+        } else {
+            entry.public_address()
+        }
     }
 
     /// Unshields private notes owned by `from` into a `VYLTP...` destination (or local account alias).
@@ -463,18 +609,32 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let sender = store.get_keypair(from)?;
-        let to_pk = store.resolve_transparent_pubkey(to.trim())?;
         let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = build_unshield_tx(
-            &mut OsRng,
-            &self.client,
-            &sender,
-            to_pk,
-            amount_motes,
-            memo_tag,
-            fee_motes,
-        )?;
+        let tx = if self.is_node_pq_only() {
+            let sender_entry = store.get_entry(from)?;
+            let to_pk = store.resolve_pq_transparent_pubkey(to.trim())?;
+            build_pq_unshield_tx(
+                &mut OsRng,
+                &self.client,
+                sender_entry,
+                to_pk,
+                amount_motes,
+                fee_motes,
+                memo_tag,
+            )?
+        } else {
+            let sender = store.get_keypair(from)?;
+            let to_pk = store.resolve_transparent_pubkey(to.trim())?;
+            build_unshield_tx(
+                &mut OsRng,
+                &self.client,
+                &sender,
+                to_pk,
+                amount_motes,
+                memo_tag,
+                fee_motes,
+            )?
+        };
         self.client.submit_tx(&tx)
     }
 
@@ -506,18 +666,32 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let sender = store.get_entry(from)?.transparent_keypair()?;
-        let to_pk = store.resolve_transparent_pubkey(to.trim())?;
         let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = build_transparent_send_tx(
-            &mut OsRng,
-            &self.client,
-            &sender,
-            to_pk,
-            amount_motes,
-            memo_tag,
-            fee_motes,
-        )?;
+        let tx = if self.is_node_pq_only() {
+            let sender = store.get_entry(from)?.pq_signing_keypair()?;
+            let to_pk = store.resolve_pq_transparent_pubkey(to.trim())?;
+            build_pq_transparent_tx(
+                &mut OsRng,
+                &self.client,
+                &sender,
+                to_pk,
+                amount_motes,
+                fee_motes,
+                memo_tag,
+            )?
+        } else {
+            let sender = store.get_entry(from)?.transparent_keypair()?;
+            let to_pk = store.resolve_transparent_pubkey(to.trim())?;
+            build_transparent_send_tx(
+                &mut OsRng,
+                &self.client,
+                &sender,
+                to_pk,
+                amount_motes,
+                memo_tag,
+                fee_motes,
+            )?
+        };
         self.client.submit_tx(&tx)
     }
 
@@ -534,7 +708,7 @@ impl WalletController {
         Ok((motes, resp))
     }
 
-    /// Shields VYLT from `from`'s public account into `to`'s private stealth address (or self).
+    /// Shields VYLT from `from`'s public account into `to`'s private address (or self).
     pub fn shield_public_motes(
         &self,
         from: &str,
@@ -549,23 +723,38 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let sender = store.get_entry(from)?.transparent_keypair()?;
         let target = if to.trim().is_empty() {
             from
         } else {
             to.trim()
         };
-        let recipient = store.resolve_address(target)?;
         let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = build_shield_from_public_tx(
-            &mut OsRng,
-            &self.client,
-            &sender,
-            &recipient,
-            amount_motes,
-            fee_motes,
-            memo,
-        )?;
+        let tx = if self.is_node_pq_only() {
+            let sender = store.get_entry(from)?.pq_signing_keypair()?;
+            let (owner_pk, kem_pk) = store.resolve_pq_private_target(target)?;
+            build_pq_shield_tx(
+                &mut OsRng,
+                &self.client,
+                &sender,
+                owner_pk,
+                &kem_pk,
+                amount_motes,
+                fee_motes,
+                memo,
+            )?
+        } else {
+            let sender = store.get_entry(from)?.transparent_keypair()?;
+            let recipient = store.resolve_address(target)?;
+            build_shield_from_public_tx(
+                &mut OsRng,
+                &self.client,
+                &sender,
+                &recipient,
+                amount_motes,
+                fee_motes,
+                memo,
+            )?
+        };
         self.client.submit_tx(&tx)
     }
 
@@ -746,6 +935,109 @@ mod tests {
         ctrl.lock();
         assert_eq!(ctrl.synced_note_count(), 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_controller_pq_only_e2e_faucet_shield_send_unshield_and_spend_auth() {
+        use veylith_crypto::{DeterministicRng, MlDsa65Keypair, TrapdoorValidatorKey};
+
+        let mut rng = DeterministicRng::from_seed(91_001);
+        let classical: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let pq_vals: Vec<MlDsa65Keypair> =
+            (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+        let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+        let pq_faucet_pk = pq_faucet.account_id();
+
+        let node_engine = Arc::new(RwLock::new(
+            NodeEngine::new_with_store_and_faucet_pq_full(
+                NodeConfig {
+                    seed: 91_001,
+                    mode: NodeMode::Testnet,
+                    enable_faucet: true,
+                    faucet_cooldown_secs: 0,
+                    max_faucet_vylt: 100,
+                    validator_slots: None,
+                    epoch_rounds: Some(64),
+                },
+                None,
+                classical,
+                pq_vals,
+                None,
+                Some(pq_faucet),
+                Some(pq_faucet_pk),
+                true,
+            )
+            .expect("boot PQ-only node"),
+        ));
+        let (node_addr, _nh) = spawn_http_server("127.0.0.1:0", node_engine).expect("bind node");
+
+        let dir =
+            std::env::temp_dir().join(format!("veylith_native_pq_ctrl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let wallet_path = dir.join("wallet-pq.enc.json");
+
+        let mut ctrl = WalletController::new(node_addr.to_string(), wallet_path.clone());
+        ctrl.create_new_keystore(wallet_path, "pq-spend-pass-42", "alice")
+            .expect("create keystore");
+        ctrl.create_account("bob").expect("create bob");
+
+        // Spend authorization rejects empty and wrong passphrases, accepts exact passphrase.
+        assert!(ctrl
+            .verify_spend_auth(&SpendAuth::Passphrase(Zeroizing::new(String::new())))
+            .is_err());
+        assert!(ctrl
+            .verify_spend_auth(&SpendAuth::Passphrase(Zeroizing::new(String::from(
+                "wrong-pass"
+            ))))
+            .is_err());
+        ctrl.verify_spend_auth(&SpendAuth::Passphrase(Zeroizing::new(String::from(
+            "pq-spend-pass-42",
+        ))))
+        .expect("exact passphrase authorizes spend");
+
+        // Faucet funds Alice's PQ public balance, sync reflects pq_only_mode and live base fee.
+        ctrl.request_faucet("alice", 50).expect("PQ faucet claim");
+        let a0 = ctrl.sync_account("alice").expect("sync alice");
+        assert!(a0.pq_only_mode);
+        assert!(a0.base_fee_motes >= DEFAULT_FEE_MOTES);
+        assert!(a0.private_address.starts_with("VYLTPQ:"));
+        assert!(a0.public_address.starts_with("VYLTP"));
+        assert_eq!(a0.public_balance_motes, 50 * MOTES_PER_VYLT);
+
+        // Preview resolver returns exact destination address before signing.
+        let bob_pub_preview = ctrl
+            .resolve_preview_target("alice", "bob", true, true)
+            .expect("resolve bob pq public");
+        assert!(bob_pub_preview.starts_with("VYLTP"));
+        let bob_priv_preview = ctrl
+            .resolve_preview_target("alice", "bob", false, true)
+            .expect("resolve bob pq private");
+        assert!(bob_priv_preview.starts_with("VYLTPQ:"));
+
+        // Shield 20 VYLT from Alice PQ public -> Alice VeyNote v2 STARK private balance.
+        ctrl.shield_public_decimal("alice", "alice", "20", "pq-shield")
+            .expect("PQ shield");
+        let a1 = ctrl.sync_account("alice").expect("sync alice after shield");
+        assert_eq!(a1.balance_motes, 20 * MOTES_PER_VYLT);
+
+        // Send 7.5 VYLT privately (VeyNote v2 STARK) Alice -> Bob.
+        ctrl.send_private_decimal("alice", "bob", "7.5", "pq-priv-send")
+            .expect("PQ private send");
+        let b1 = ctrl.sync_account("bob").expect("sync bob");
+        assert_eq!(b1.balance_motes, 7_500_000_000);
+
+        // Unshield 2 VYLT from Bob private -> Alice PQ public, then send 1 VYLT PQ public Alice -> Bob.
+        ctrl.unshield_decimal("bob", &a0.public_address, "2", Some(909))
+            .expect("PQ unshield");
+        ctrl.send_public_decimal("alice", "bob", "1", Some(101))
+            .expect("PQ public send");
+        let b2 = ctrl.sync_account("bob").expect("sync bob final");
+        assert_eq!(b2.public_balance_motes, MOTES_PER_VYLT);
+
+        ctrl.lock();
         let _ = fs::remove_dir_all(&dir);
     }
 }

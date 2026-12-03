@@ -5180,3 +5180,103 @@ fn pq_only_mode_warmup_redb_restart_rollover_equivocation_and_checkpoint_sync() 
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn pq_only_rpc_rejects_malformed_v1_at_preparse_and_serves_pq_faucet() {
+    use veylith_crypto::{
+        format_transparent_address, DeterministicRng, MlDsa65Keypair, TrapdoorValidatorKey,
+    };
+
+    let cfg = NodeConfig {
+        seed: 78_001,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(16),
+    };
+    let mut rng = DeterministicRng::from_seed(cfg.seed);
+    let classical: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<MlDsa65Keypair> = (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+    let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+    let pq_faucet_pk = pq_faucet.account_id();
+
+    let engine = Arc::new(RwLock::new(
+        NodeEngine::new_with_store_and_faucet_pq_full(
+            cfg,
+            None,
+            classical,
+            pq_vals,
+            None,
+            Some(pq_faucet),
+            Some(pq_faucet_pk),
+            true,
+        )
+        .expect("boot PQ-only faucet node"),
+    ));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind http");
+
+    // 1. Malformed binary classical v1 tx (tag 4 = Transparent + 2 garbage bytes) rejects at byte 0.
+    let (st_bin, body_bin) =
+        http_post_bytes(addr, "/api/tx", "application/octet-stream", &[4u8, 0xFF]);
+    assert_eq!(st_bin, 400);
+    assert!(
+        body_bin.contains("sunset") || body_bin.contains("classical"),
+        "expected byte-0 sunset rejection, got: {body_bin}"
+    );
+
+    // 2. Malformed JSON classical v1 tx rejects at pre-parse before serde_json field decoding.
+    let (st_json, body_json) = http_post_raw(addr, "/api/tx", r#"{"Transparent":{"garbage":123}}"#);
+    assert_eq!(st_json, 400);
+    assert!(
+        body_json.contains("pq_only_mode"),
+        "expected JSON pre-parse rejection, got: {body_json}"
+    );
+
+    // 3. Malformed JSON batch containing a classical variant rejects before batch deserialization.
+    let (st_batch, body_batch) = http_post_raw(
+        addr,
+        "/api/tx/batch",
+        r#"[{"PqTransparent":{}},{"Shielded":{"bad":true}}]"#,
+    );
+    assert_eq!(st_batch, 400);
+    assert!(
+        body_batch.contains("pq_only_mode"),
+        "expected batch JSON pre-parse rejection, got: {body_batch}"
+    );
+
+    // 4. Malformed 2-byte v1 onion packet rejects at byte 0 before length/body parsing.
+    let (st_onion, body_onion) =
+        http_post_bytes(addr, "/api/onion", "application/octet-stream", &[1u8, 0x00]);
+    assert_eq!(st_onion, 400);
+    assert!(
+        body_onion.contains("version") || body_onion.contains("unsupported"),
+        "expected byte-0 onion version rejection, got: {body_onion}"
+    );
+
+    // 5. PQ-only faucet rejects classical addresses and funds suite-v2 PQ VYLTP addresses via ML-DSA-65.
+    let classical_recipient = veylith_crypto::TransparentKeypair::generate(&mut rng);
+    let cl_addr = format_transparent_address(&classical_recipient.public_key());
+    let (st_cl_faucet, _) = http_post_raw(
+        addr,
+        "/api/faucet",
+        &format!(r#"{{"address":"{cl_addr}","amount_vylt":10}}"#),
+    );
+    assert_eq!(st_cl_faucet, 400);
+
+    let pq_recipient = MlDsa65Keypair::generate(&mut rng);
+    let pq_addr = format_transparent_address(&pq_recipient.account_id());
+    let (st_pq_faucet, body_pq_faucet) = http_post_raw(
+        addr,
+        "/api/faucet",
+        &format!(r#"{{"address":"{pq_addr}","amount_vylt":25}}"#),
+    );
+    assert_eq!(st_pq_faucet, 200, "PQ faucet failed: {body_pq_faucet}");
+    let (st_acct, body_acct) = http_get_raw(addr, &format!("/api/account?address={pq_addr}"));
+    assert_eq!(st_acct, 200);
+    let acct: TransparentAccountResponse = serde_json::from_str(&body_acct).expect("parse account");
+    assert_eq!(acct.balance_motes, 25 * veylith_ledger::MOTES_PER_VYLT);
+}

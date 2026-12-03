@@ -216,17 +216,27 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, NetError> {
 
 /// Decodes a canonical compact binary `WireMessage`, enforcing strict size and trailing-byte checks.
 pub fn decode_wire_message(bytes: &[u8]) -> Result<WireMessage, NetError> {
+    decode_wire_message_with_policy(bytes, false)
+}
+
+/// Decodes a canonical compact binary `WireMessage`, rejecting classical v1 transactions,
+/// headers, onions, and tag-6 Schnorr checkpoint attestations at byte 0/1 before body parsing
+/// when `pq_only` is true.
+pub fn decode_wire_message_with_policy(
+    bytes: &[u8],
+    pq_only: bool,
+) -> Result<WireMessage, NetError> {
     let Some((&tag, body)) = bytes.split_first() else {
         return Err(NetError::EmptyFrame);
     };
     match tag {
-        0 => VeyTx::decode_binary(body)
+        0 => VeyTx::decode_binary_with_policy(body, pq_only)
             .map(|tx| WireMessage::TxStem(Box::new(tx)))
             .map_err(|e| NetError::Serialization(e.to_string())),
-        1 => VeyTx::decode_binary(body)
+        1 => VeyTx::decode_binary_with_policy(body, pq_only)
             .map(|tx| WireMessage::TxFluff(Box::new(tx)))
             .map_err(|e| NetError::Serialization(e.to_string())),
-        2 => DagHeader::decode_binary(body)
+        2 => DagHeader::decode_binary_with_policy(body, pq_only)
             .map(|hdr| WireMessage::DagHeaderBroadcast(Box::new(hdr)))
             .map_err(|e| NetError::Serialization(e.to_string())),
         3 => {
@@ -276,7 +286,7 @@ pub fn decode_wire_message(bytes: &[u8]) -> Result<WireMessage, NetError> {
                 .map_err(|e| NetError::Serialization(e.to_string()))?;
             Ok(WireMessage::PeerExchange(addrs))
         }
-        4 => OnionPacket::decode_bytes(body)
+        4 => OnionPacket::decode_bytes_with_policy(body, pq_only)
             .map(|pkt| WireMessage::OnionRelay(Box::new(pkt)))
             .map_err(|e| NetError::Serialization(e.to_string())),
         5 => {
@@ -312,6 +322,11 @@ pub fn decode_wire_message(bytes: &[u8]) -> Result<WireMessage, NetError> {
             })
         }
         6 => {
+            if pq_only {
+                return Err(NetError::Serialization(String::from(
+                    "classical v1 checkpoint attestation disabled under pq_only_mode",
+                )));
+            }
             let mut r = BinReader::new(body);
             let epoch = r
                 .read_u64()
@@ -779,6 +794,12 @@ impl EncryptedPeerStream {
 
     /// Reads, authenticates, decrypts, and decodes a binary `WireMessage` frame.
     pub fn read_msg(&mut self) -> Result<WireMessage, NetError> {
+        self.read_msg_with_policy(false)
+    }
+
+    /// Reads, authenticates, decrypts, and decodes a binary `WireMessage` frame, rejecting
+    /// classical v1 frames before body parsing when `pq_only` is true.
+    pub fn read_msg_with_policy(&mut self, pq_only: bool) -> Result<WireMessage, NetError> {
         let mut probe = [0u8; 1];
         match self.stream.peek(&mut probe) {
             Ok(0) => return Err(NetError::Io(String::from("peer closed connection"))),
@@ -825,7 +846,7 @@ impl EncryptedPeerStream {
             .ok_or_else(|| NetError::Io(String::from("P2P recv counter exhausted")))?;
 
         apply_frame_cipher(&self.recv_enc, counter, &mut buf);
-        decode_wire_message(&buf)
+        decode_wire_message_with_policy(&buf, pq_only)
     }
 
     /// Borrows the underlying raw TCP stream for low-level adversarial framing tests.

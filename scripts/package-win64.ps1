@@ -76,6 +76,7 @@ try {
 
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-alpha-testnet.bat") (Join-Path $stagePath "start-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\stop-alpha-testnet.bat") (Join-Path $stagePath "stop-alpha-testnet.bat")
+    Copy-Item -Force (Join-Path $repoRoot "scripts\start-sim-visualizer.bat") (Join-Path $stagePath "start-sim-visualizer.bat")
 
     $quickstart = @'
 Veylith Alpha Testnet (Windows Prebuilt Bundle)
@@ -92,15 +93,17 @@ Included Files
 - veylith-explorer.exe   : Local read-only block explorer (http://127.0.0.1:8080)
 - veylith-desktop.exe    : Native desktop GUI wallet (Dual-lane Private + Public/Exchange)
 - veylith-wallet.exe     : CLI wallet and transaction builder
-- veylith-sim.exe        : Deterministic protocol and proof simulator
+- veylith-sim.exe        : Deterministic protocol, proof, and 3D network simulator (--serve 127.0.0.1:8790)
 - bsc-forensics.exe      : Read-only BSC snapshot forensics and proof builder
 - start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop local 2-node testnet
+- start-sim-visualizer.bat : Launch 3D network and VeyDAG visualizer (http://127.0.0.1:8790)
 
 Quickstart
 ----------
 1. Verify SHA-256 of this archive against its .sha256 file.
 2. Run start-alpha-testnet.bat to launch 2 local validators, explorer, and wallet GUI.
 3. Run stop-alpha-testnet.bat when finished.
+4. Run start-sim-visualizer.bat to launch the interactive 3D network and VeyDAG simulator.
 '@
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText((Join-Path $stagePath "QUICKSTART.txt"), ($quickstart + "`n"), $utf8NoBom)

@@ -11,10 +11,11 @@ use veylith_crypto::{
     PaymentDisclosureProof, PaymentUri,
 };
 use veylith_wallet::{
-    build_local_accumulator, build_preferred_private_send_tx, build_shield_from_public_tx,
+    build_local_accumulator, build_pq_shield_tx, build_pq_shielded_tx, build_pq_transparent_tx,
+    build_pq_unshield_tx, build_preferred_private_send_tx, build_shield_from_public_tx,
     build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
-    scan_notes, shield_to_address_motes, turnstile_privacy_warnings, verify_disclosure_via_node,
-    RpcClient, TurnstileFlow, WalletStore,
+    scan_notes, scan_pq_notes, shield_to_address_motes, turnstile_privacy_warnings,
+    verify_disclosure_via_node, RpcClient, TurnstileFlow, WalletStore,
 };
 use zeroize::Zeroizing;
 
@@ -35,6 +36,7 @@ fn print_usage() {
          \t--file <path>          Wallet JSON file (default: veylith-wallet.json)\n\
          \t--password-stdin       Read keystore passphrase safely from stdin (first line)\n\
          \t--password <pass>      Keystore passphrase (insecure in ps/history; prefer --password-stdin or VEYLITH_WALLET_PASSWORD)\n\
+         \t--legacy-v1            Use deprecated classical v1 addresses and transactions\n\
          \t-h, --help             Print this help message\n\
          \n\
          COMMANDS:\n\
@@ -176,6 +178,7 @@ fn run_cli() -> Result<(), String> {
     let wallet_path = PathBuf::from(
         take_opt_flag(&mut args, "--file")?.unwrap_or_else(|| String::from("veylith-wallet.json")),
     );
+    let legacy_v1 = take_bool_flag(&mut args, "--legacy-v1");
     let pass_stdin = take_bool_flag(&mut args, "--password-stdin");
     let cli_pass = take_opt_flag(&mut args, "--password")?.map(Zeroizing::new);
     if pass_stdin && cli_pass.is_some() {
@@ -219,15 +222,27 @@ fn run_cli() -> Result<(), String> {
         );
     }
 
+    let use_pq = |rpc: &RpcClient| -> bool {
+        if legacy_v1 {
+            false
+        } else {
+            rpc.fetch_state().map(|s| s.pq_only_mode).unwrap_or(true)
+        }
+    };
+
     match cmd.as_str() {
         "keygen" => {
             let name = take_flag_value(&mut args, "--name")?;
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let addr = {
+            let (pub_addr, priv_addr) = {
                 let entry = store.create_wallet(&mut OsRng, &name)?;
-                entry.formatted_address()
+                if legacy_v1 {
+                    (entry.public_address()?, entry.formatted_address())
+                } else {
+                    (entry.pq_public_address()?, entry.pq_private_address()?)
+                }
             };
             save_store_with_password(
                 &store,
@@ -235,7 +250,8 @@ fn run_cli() -> Result<(), String> {
                 password.as_deref().map(|s| s.as_str()),
             )?;
             println!("Created wallet '{name}' in {}", wallet_path.display());
-            println!("Stealth address: {addr}");
+            println!("Public address : {pub_addr}");
+            println!("Private address: {priv_addr}");
         }
         "address" => {
             let name = take_flag_value(&mut args, "--name")?;
@@ -243,14 +259,23 @@ fn run_cli() -> Result<(), String> {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             let entry = store.get_entry(&name)?;
-            println!("{}", entry.formatted_address());
+            if legacy_v1 {
+                println!("{}", entry.formatted_address());
+            } else {
+                println!("{}", entry.pq_private_address()?);
+            }
         }
         "public-address" => {
             let name = take_flag_value(&mut args, "--name")?;
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let addr = store.get_entry(&name)?.public_address()?;
+            let entry = store.get_entry(&name)?;
+            let addr = if legacy_v1 {
+                entry.public_address()?
+            } else {
+                entry.pq_public_address()?
+            };
             println!("{addr}");
         }
         "payment-uri" => {
@@ -278,10 +303,12 @@ fn run_cli() -> Result<(), String> {
                 AddressNetwork::Mainnet
             };
             let target = if is_public {
-                ParsedAddress::Public {
-                    network,
-                    pubkey: entry.transparent_keypair()?.public_key(),
-                }
+                let pubkey = if legacy_v1 {
+                    entry.transparent_keypair()?.public_key()
+                } else {
+                    entry.pq_signing_keypair()?.account_id()
+                };
+                ParsedAddress::Public { network, pubkey }
             } else {
                 ParsedAddress::Shielded {
                     network,
@@ -300,7 +327,12 @@ fn run_cli() -> Result<(), String> {
                 Some(raw) => raw,
                 None => {
                     let name = take_flag_value(&mut args, "--name")?;
-                    store.get_entry(&name)?.public_address()?
+                    let entry = store.get_entry(&name)?;
+                    if use_pq(&client) {
+                        entry.pq_public_address()?
+                    } else {
+                        entry.public_address()?
+                    }
                 }
             };
             if !args.is_empty() {
@@ -340,28 +372,52 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let sender = store.get_keypair(&from)?;
-            let to_pk = store.resolve_transparent_pubkey(&to)?;
-            let self_target = store
-                .get_entry(&from)
-                .and_then(|e| e.transparent_keypair())
-                .map(|kp| kp.public_key() == to_pk)
-                .unwrap_or(false);
-            for notice in
-                turnstile_privacy_warnings(TurnstileFlow::Unshield, amount_motes, self_target)
-            {
-                eprintln!("privacy notice: {notice}");
-            }
+            let pq = use_pq(&client);
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = build_unshield_tx(
-                &mut OsRng,
-                &client,
-                &sender,
-                to_pk,
-                amount_motes,
-                memo_tag,
-                fee_motes,
-            )?;
+            let tx = if pq {
+                let sender_entry = store.get_entry(&from)?;
+                let to_pk = store.resolve_pq_transparent_pubkey(&to)?;
+                let self_target = sender_entry
+                    .pq_signing_keypair()
+                    .map(|kp| kp.account_id() == to_pk)
+                    .unwrap_or(false);
+                for notice in
+                    turnstile_privacy_warnings(TurnstileFlow::Unshield, amount_motes, self_target)
+                {
+                    eprintln!("privacy notice: {notice}");
+                }
+                build_pq_unshield_tx(
+                    &mut OsRng,
+                    &client,
+                    sender_entry,
+                    to_pk,
+                    amount_motes,
+                    fee_motes,
+                    memo_tag,
+                )?
+            } else {
+                let sender = store.get_keypair(&from)?;
+                let to_pk = store.resolve_transparent_pubkey(&to)?;
+                let self_target = store
+                    .get_entry(&from)
+                    .and_then(|e| e.transparent_keypair())
+                    .map(|kp| kp.public_key() == to_pk)
+                    .unwrap_or(false);
+                for notice in
+                    turnstile_privacy_warnings(TurnstileFlow::Unshield, amount_motes, self_target)
+                {
+                    eprintln!("privacy notice: {notice}");
+                }
+                build_unshield_tx(
+                    &mut OsRng,
+                    &client,
+                    &sender,
+                    to_pk,
+                    amount_motes,
+                    memo_tag,
+                    fee_motes,
+                )?
+            };
             let resp = client.submit_tx(&tx)?;
             println!(
                 "Unshielded {} from '{from}' -> finalized at epoch {} round {} (tx {})",
@@ -386,18 +442,32 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let sender = store.get_entry(&from)?.transparent_keypair()?;
-            let to_pk = store.resolve_transparent_pubkey(&to)?;
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = build_transparent_send_tx(
-                &mut OsRng,
-                &client,
-                &sender,
-                to_pk,
-                amount_motes,
-                memo_tag,
-                fee_motes,
-            )?;
+            let tx = if use_pq(&client) {
+                let sender = store.get_entry(&from)?.pq_signing_keypair()?;
+                let to_pk = store.resolve_pq_transparent_pubkey(&to)?;
+                build_pq_transparent_tx(
+                    &mut OsRng,
+                    &client,
+                    &sender,
+                    to_pk,
+                    amount_motes,
+                    fee_motes,
+                    memo_tag,
+                )?
+            } else {
+                let sender = store.get_entry(&from)?.transparent_keypair()?;
+                let to_pk = store.resolve_transparent_pubkey(&to)?;
+                build_transparent_send_tx(
+                    &mut OsRng,
+                    &client,
+                    &sender,
+                    to_pk,
+                    amount_motes,
+                    memo_tag,
+                    fee_motes,
+                )?
+            };
             let resp = client.submit_tx(&tx)?;
             println!(
                 "Sent {} publicly from '{from}' -> finalized at epoch {} round {} (tx {})",
@@ -416,30 +486,57 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let sender = store.get_entry(&from)?.transparent_keypair()?;
-            let recipient = store.resolve_address(&to)?;
-            let self_target = store
-                .get_entry(&from)
-                .and_then(|e| e.to_keypair())
-                .map(|kp| kp.address() == recipient)
-                .unwrap_or(false);
-            for notice in turnstile_privacy_warnings(
-                TurnstileFlow::ShieldFromPublic,
-                amount_motes,
-                self_target,
-            ) {
-                eprintln!("privacy notice: {notice}");
-            }
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = build_shield_from_public_tx(
-                &mut OsRng,
-                &client,
-                &sender,
-                &recipient,
-                amount_motes,
-                fee_motes,
-                &memo,
-            )?;
+            let tx = if use_pq(&client) {
+                let sender_entry = store.get_entry(&from)?;
+                let sender = sender_entry.pq_signing_keypair()?;
+                let (owner_pk, kem_pk) = store.resolve_pq_private_target(&to)?;
+                let self_target = sender_entry
+                    .pq_note_owner_pk()
+                    .map(|pk| pk == owner_pk)
+                    .unwrap_or(false);
+                for notice in turnstile_privacy_warnings(
+                    TurnstileFlow::ShieldFromPublic,
+                    amount_motes,
+                    self_target,
+                ) {
+                    eprintln!("privacy notice: {notice}");
+                }
+                build_pq_shield_tx(
+                    &mut OsRng,
+                    &client,
+                    &sender,
+                    owner_pk,
+                    &kem_pk,
+                    amount_motes,
+                    fee_motes,
+                    &memo,
+                )?
+            } else {
+                let sender = store.get_entry(&from)?.transparent_keypair()?;
+                let recipient = store.resolve_address(&to)?;
+                let self_target = store
+                    .get_entry(&from)
+                    .and_then(|e| e.to_keypair())
+                    .map(|kp| kp.address() == recipient)
+                    .unwrap_or(false);
+                for notice in turnstile_privacy_warnings(
+                    TurnstileFlow::ShieldFromPublic,
+                    amount_motes,
+                    self_target,
+                ) {
+                    eprintln!("privacy notice: {notice}");
+                }
+                build_shield_from_public_tx(
+                    &mut OsRng,
+                    &client,
+                    &sender,
+                    &recipient,
+                    amount_motes,
+                    fee_motes,
+                    &memo,
+                )?
+            };
             let resp = client.submit_tx(&tx)?;
             println!(
                 "Shielded {} from public '{from}' -> finalized at epoch {} round {} (tx {})",
@@ -460,11 +557,16 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let recipient = store.resolve_address(&to)?;
-            let addr_str = format_stealth_address(&recipient);
+            let addr_str = if use_pq(&client) {
+                let pk = store.resolve_pq_transparent_pubkey(&to)?;
+                veylith_crypto::format_transparent_address(&pk)
+            } else {
+                let recipient = store.resolve_address(&to)?;
+                format_stealth_address(&recipient)
+            };
             let resp = client.request_faucet(&addr_str, amount_vylt)?;
             println!(
-                "Faucet shielded {amount_vylt} test VYLT -> finalized at epoch {} round {} (tx {})",
+                "Faucet funded {amount_vylt} test VYLT -> finalized at epoch {} round {} (tx {})",
                 resp.epoch, resp.committed_round, resp.tx_digest
             );
         }
@@ -493,33 +595,57 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let kp = store.get_keypair(&name)?;
-            let notes = client.fetch_notes()?;
-            let _acc = build_local_accumulator(&notes)?;
-            let scanned = scan_notes(&kp, &notes);
-            let unspent_total: u64 = scanned
-                .iter()
-                .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
-                .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
-            println!(
-                "Wallet '{name}' unspent balance: {}",
-                format_vylt(unspent_total)
-            );
-            for note in scanned {
-                let status = if note.spent { "spent" } else { "unspent" };
-                let amount_display = if note.asset_id == AssetId::NATIVE_VYLT {
-                    format_vylt(note.value_motes)
-                } else {
-                    format!(
-                        "{} units (asset {}..)",
-                        note.value_motes,
-                        &encode_hex(&note.asset_id.0)[..8]
-                    )
-                };
+            if use_pq(&client) {
+                let entry = store.get_entry(&name)?;
+                let pq_notes = client.fetch_pq_notes()?;
+                let scanned = scan_pq_notes(entry, &pq_notes)?;
+                let unspent_total: u64 = scanned
+                    .iter()
+                    .filter(|n| !n.spent)
+                    .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
                 println!(
-                    "  leaf #{:<3} | {:<7} | {:<22} | memo='{}'",
-                    note.leaf_index, status, amount_display, note.memo_text
+                    "Wallet '{name}' unspent PQ shielded balance: {}",
+                    format_vylt(unspent_total)
                 );
+                for note in scanned {
+                    let status = if note.spent { "spent" } else { "unspent" };
+                    println!(
+                        "  leaf #{:<3} | {:<7} | {:<22} | memo='{}'",
+                        note.leaf_index,
+                        status,
+                        format_vylt(note.value_motes),
+                        note.memo_text
+                    );
+                }
+            } else {
+                let kp = store.get_keypair(&name)?;
+                let notes = client.fetch_notes()?;
+                let _acc = build_local_accumulator(&notes)?;
+                let scanned = scan_notes(&kp, &notes);
+                let unspent_total: u64 = scanned
+                    .iter()
+                    .filter(|n| !n.spent && n.asset_id == AssetId::NATIVE_VYLT)
+                    .fold(0u64, |acc, n| acc.saturating_add(n.value_motes));
+                println!(
+                    "Wallet '{name}' unspent balance: {}",
+                    format_vylt(unspent_total)
+                );
+                for note in scanned {
+                    let status = if note.spent { "spent" } else { "unspent" };
+                    let amount_display = if note.asset_id == AssetId::NATIVE_VYLT {
+                        format_vylt(note.value_motes)
+                    } else {
+                        format!(
+                            "{} units (asset {}..)",
+                            note.value_motes,
+                            &encode_hex(&note.asset_id.0)[..8]
+                        )
+                    };
+                    println!(
+                        "  leaf #{:<3} | {:<7} | {:<22} | memo='{}'",
+                        note.leaf_index, status, amount_display, note.memo_text
+                    );
+                }
             }
         }
         "send" => {
@@ -531,18 +657,33 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let sender = store.get_keypair(&from)?;
-            let recipient = store.resolve_address(&to)?;
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = build_preferred_private_send_tx(
-                &mut OsRng,
-                &client,
-                &sender,
-                &recipient,
-                amount_motes,
-                fee_motes,
-                &memo,
-            )?;
+            let tx = if use_pq(&client) {
+                let sender_entry = store.get_entry(&from)?;
+                let (owner_pk, kem_pk) = store.resolve_pq_private_target(&to)?;
+                build_pq_shielded_tx(
+                    &mut OsRng,
+                    &client,
+                    sender_entry,
+                    owner_pk,
+                    &kem_pk,
+                    amount_motes,
+                    fee_motes,
+                    &memo,
+                )?
+            } else {
+                let sender = store.get_keypair(&from)?;
+                let recipient = store.resolve_address(&to)?;
+                build_preferred_private_send_tx(
+                    &mut OsRng,
+                    &client,
+                    &sender,
+                    &recipient,
+                    amount_motes,
+                    fee_motes,
+                    &memo,
+                )?
+            };
             let resp = client.submit_tx(&tx)?;
             println!(
                 "Sent {} from '{from}' -> finalized at epoch {} round {} (tx {})",

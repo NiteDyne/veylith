@@ -4,14 +4,34 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, FontFamily, RichText};
 use veylith_crypto::{parse_stealth_address, parse_transparent_address};
-use veylith_desktop::WalletController;
+use veylith_desktop::{SpendAuth, WalletController};
 use veylith_wallet::{
     format_vylt, parse_vylt_motes, turnstile_privacy_warnings, RpcClient, TurnstileFlow,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::theme::{card_frame, nested_frame, primary_button, Palette};
-use crate::{ActiveTab, SendMode, VeylithApp, WelcomeMode, WorkerEvent};
+use crate::{ActiveTab, BalanceLane, PendingTransferConfirm, VeylithApp, WelcomeMode, WorkerEvent};
+
+fn detect_address_lane(raw: &str) -> Option<BalanceLane> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.starts_with("VYLTPQ:") || up.starts_with("VYLTZ") || up.starts_with("VYTZ") {
+        Some(BalanceLane::Private)
+    } else if up.starts_with("VYLTP") || up.starts_with("VYTTP") || up.starts_with("VYLT_T") {
+        Some(BalanceLane::Public)
+    } else {
+        None
+    }
+}
+
+fn route_label(from: BalanceLane, to: BalanceLane) -> &'static str {
+    match (from, to) {
+        (BalanceLane::Private, BalanceLane::Private) => "Private -> Private",
+        (BalanceLane::Private, BalanceLane::Public) => "Private -> Public (Unshield)",
+        (BalanceLane::Public, BalanceLane::Public) => "Public -> Public",
+        (BalanceLane::Public, BalanceLane::Private) => "Public -> Private (Shield)",
+    }
+}
 
 struct AddressBoxSpec<'a> {
     heading: &'a str,
@@ -448,7 +468,7 @@ impl VeylithApp {
                         .strong(),
                 );
                 cols[1].label(
-                    RichText::new(format!("Public / Exchange | Nonce {}", self.public_nonce))
+                    RichText::new(format!("Public | Nonce {}", self.public_nonce))
                         .size(12.5)
                         .color(pal.muted),
                 );
@@ -491,12 +511,16 @@ impl VeylithApp {
                 }
             });
 
-            let active_addr = self.active_account.as_ref().and_then(|cur| {
-                self.accounts
-                    .iter()
-                    .find(|(n, _)| n == cur)
-                    .map(|(_, a)| a.clone())
-            });
+            let active_addr = if !self.private_address.is_empty() {
+                Some(self.private_address.clone())
+            } else {
+                self.active_account.as_ref().and_then(|cur| {
+                    self.accounts
+                        .iter()
+                        .find(|(n, _)| n == cur)
+                        .map(|(_, a)| a.clone())
+                })
+            };
             if let Some(addr) = active_addr {
                 ui.add_space(14.0);
                 self.render_copyable_address_box(
@@ -504,10 +528,10 @@ impl VeylithApp {
                     ctx,
                     pal,
                     AddressBoxSpec {
-                        heading: "Your Receive Address",
-                        button_label: "Copy Address",
+                        heading: "Private Address",
+                        button_label: "Copy",
                         address: &addr,
-                        copied_status: "Receive address copied.",
+                        copied_status: "Private address copied.",
                     },
                 );
                 if !self.public_address.is_empty() {
@@ -518,10 +542,10 @@ impl VeylithApp {
                         ctx,
                         pal,
                         AddressBoxSpec {
-                            heading: "Your Public / Exchange Address (VYLTP...)",
-                            button_label: "Copy Public Address",
+                            heading: "Public Address",
+                            button_label: "Copy",
                             address: &pub_addr,
-                            copied_status: "Public/exchange address copied.",
+                            copied_status: "Public address copied.",
                         },
                     );
                 }
@@ -610,11 +634,7 @@ impl VeylithApp {
 
     fn render_public_activity_card(&self, ui: &mut egui::Ui, pal: &Palette) {
         card_frame(pal).show(ui, |ui| {
-            ui.label(
-                RichText::new("Public & Exchange Activity")
-                    .size(16.0)
-                    .strong(),
-            );
+            ui.label(RichText::new("Public Activity").size(16.0).strong());
             ui.add_space(8.0);
             egui::Grid::new("public_tx_grid")
                 .num_columns(4)
@@ -657,66 +677,65 @@ impl VeylithApp {
     ) {
         self.render_centered_column(ui, 620.0, |this, ui| {
             card_frame(pal).show(ui, |ui| {
-                ui.label(RichText::new("Send Payment").size(18.0).strong());
+                ui.label(RichText::new("Send").size(18.0).strong());
                 ui.add_space(8.0);
+
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut this.send_mode, SendMode::Private, "Private");
+                    ui.label(RichText::new("From:").size(12.5).color(pal.muted));
                     ui.selectable_value(
-                        &mut this.send_mode,
-                        SendMode::Unshield,
-                        "To Public / Exchange",
+                        &mut this.send_from_lane,
+                        BalanceLane::Private,
+                        format!("Private ({})", format_vylt(this.balance_motes)),
                     );
-                    ui.selectable_value(&mut this.send_mode, SendMode::Public, "Public Transfer");
                     ui.selectable_value(
-                        &mut this.send_mode,
-                        SendMode::ShieldFromPublic,
-                        "Move to Private",
+                        &mut this.send_from_lane,
+                        BalanceLane::Public,
+                        format!("Public ({})", format_vylt(this.public_balance_motes)),
                     );
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
-                let (recip_lbl, recip_hint, btn_lbl) = match this.send_mode {
-                    SendMode::Private => (
-                        "Private Recipient (Stealth Address or Account)",
-                        "Paste a stealth receive address or pick an account below",
-                        "Send Private",
-                    ),
-                    SendMode::Unshield => (
-                        "Public / Exchange Address (VYLTP... or Account)",
-                        "Paste a VYLTP... address or pick an account below",
-                        "Unshield to Public",
-                    ),
-                    SendMode::Public => (
-                        "Public / Exchange Address (VYLTP... or Account)",
-                        "Paste a VYLTP... address or pick an account below",
-                        "Send Public",
-                    ),
-                    SendMode::ShieldFromPublic => (
-                        "Private Destination (leave empty for self)",
-                        "Optional: stealth address or account (defaults to this account)",
-                        "Shield to Private",
-                    ),
-                };
-
-                ui.label(RichText::new(recip_lbl).size(12.5).color(pal.muted));
+                ui.label(
+                    RichText::new("Recipient (Address or Account)")
+                        .size(12.5)
+                        .color(pal.muted),
+                );
                 ui.add(
                     egui::TextEdit::singleline(&mut this.send_to_input)
-                        .hint_text(recip_hint)
+                        .hint_text(
+                            "VYLTP... / VYLTPQ:... / account name (empty = self when shielding)",
+                        )
                         .desired_width(f32::INFINITY),
                 );
+
+                let detected_lane = detect_address_lane(&this.send_to_input);
+                if let Some(lane) = detected_lane {
+                    this.send_to_lane = lane;
+                } else {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("To Lane:").size(12.5).color(pal.muted));
+                        ui.selectable_value(
+                            &mut this.send_to_lane,
+                            BalanceLane::Private,
+                            "Private",
+                        );
+                        ui.selectable_value(&mut this.send_to_lane, BalanceLane::Public, "Public");
+                    });
+                }
 
                 let account_choices: Vec<String> = this
                     .accounts
                     .iter()
                     .filter(|(n, _)| {
-                        this.send_mode == SendMode::ShieldFromPublic
+                        this.send_from_lane != this.send_to_lane
                             || Some(n) != this.active_account.as_ref()
                     })
                     .map(|(n, _)| n.clone())
                     .collect();
                 if !account_choices.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Your accounts:").size(12.0).color(pal.muted));
+                        ui.label(RichText::new("Accounts:").size(12.0).color(pal.muted));
                         for name in account_choices {
                             if ui.small_button(&name).clicked() {
                                 this.send_to_input = name;
@@ -726,8 +745,7 @@ impl VeylithApp {
                 }
 
                 ui.add_space(6.0);
-                let is_public_dest =
-                    matches!(this.send_mode, SendMode::Unshield | SendMode::Public);
+                let is_public_dest = this.send_to_lane == BalanceLane::Public;
                 ui.columns(2, |cols| {
                     cols[0].label(RichText::new("Amount (VYLT)").size(12.5).color(pal.muted));
                     cols[0].add(
@@ -743,76 +761,67 @@ impl VeylithApp {
                         );
                         cols[1].add(
                             egui::TextEdit::singleline(&mut this.send_memo_tag_input)
-                                .hint_text("e.g. 123456 for exchanges")
+                                .hint_text("e.g. 123456")
                                 .desired_width(f32::INFINITY),
                         );
                     } else {
-                        cols[1].label(RichText::new("Note (optional)").size(12.5).color(pal.muted));
+                        cols[1].label(RichText::new("Memo (optional)").size(12.5).color(pal.muted));
                         cols[1].add(
                             egui::TextEdit::singleline(&mut this.send_memo_input)
-                                .hint_text("Only you and recipient see this")
+                                .hint_text("Encrypted note")
                                 .desired_width(f32::INFINITY),
                         );
                     }
                 });
 
-                ui.add_space(12.0);
-                if matches!(
-                    this.send_mode,
-                    SendMode::Unshield | SendMode::ShieldFromPublic
-                ) {
-                    let flow = if this.send_mode == SendMode::Unshield {
-                        TurnstileFlow::Unshield
-                    } else {
-                        TurnstileFlow::ShieldFromPublic
-                    };
-                    let parsed_motes = parse_vylt_motes(&this.send_amount_input).unwrap_or(0);
-                    let trimmed_to = this.send_to_input.trim();
-                    let active_alias_match = !trimmed_to.is_empty()
-                        && this.active_account.as_deref() == Some(trimmed_to);
-                    let is_self_target = match flow {
-                        TurnstileFlow::Unshield => {
-                            active_alias_match
-                                || (!trimmed_to.is_empty()
-                                    && !this.public_address.is_empty()
-                                    && parse_transparent_address(trimmed_to).ok()
-                                        == parse_transparent_address(&this.public_address).ok())
-                        }
-                        TurnstileFlow::ShieldFromPublic => {
-                            let active_stealth = this.active_account.as_deref().and_then(|cur| {
-                                this.accounts
-                                    .iter()
-                                    .find(|(n, _)| n == cur)
-                                    .map(|(_, a)| a.as_str())
-                            });
-                            trimmed_to.is_empty()
-                                || active_alias_match
-                                || active_stealth
-                                    .and_then(|a| {
-                                        Some(
-                                            parse_stealth_address(trimmed_to).ok()?
-                                                == parse_stealth_address(a).ok()?,
-                                        )
-                                    })
-                                    .unwrap_or(false)
-                        }
-                    };
-                    let notices = turnstile_privacy_warnings(flow, parsed_motes, is_self_target);
+                let parsed_amount = parse_vylt_motes(&this.send_amount_input);
+                let turnstile_warnings = this.compute_send_turnstile_warnings(
+                    this.send_from_lane,
+                    this.send_to_lane,
+                    parsed_amount.as_ref().copied().unwrap_or(0),
+                );
+                if !turnstile_warnings.is_empty() {
+                    ui.add_space(10.0);
                     nested_frame(pal).show(ui, |ui| {
-                        for msg in notices {
+                        for msg in &turnstile_warnings {
                             ui.label(RichText::new(msg).size(11.5).color(pal.muted));
                         }
                     });
-                    ui.add_space(8.0);
                 }
-                ui.label(
-                    RichText::new("Fee: node base fee")
-                        .size(12.5)
-                        .color(pal.muted),
-                );
-                ui.add_space(6.0);
+
+                ui.add_space(10.0);
+                let fee_motes = this.base_fee_motes;
+                let summary_line = match parsed_amount {
+                    Ok(amt) => match amt.checked_add(fee_motes) {
+                        Some(total) => format!(
+                            "Route: {}  |  Fee: {}  |  Total: {}",
+                            route_label(this.send_from_lane, this.send_to_lane),
+                            format_vylt(fee_motes),
+                            format_vylt(total)
+                        ),
+                        None => format!(
+                            "Route: {}  |  Fee: {}",
+                            route_label(this.send_from_lane, this.send_to_lane),
+                            format_vylt(fee_motes)
+                        ),
+                    },
+                    Err(_) => format!(
+                        "Route: {}  |  Fee: {}",
+                        route_label(this.send_from_lane, this.send_to_lane),
+                        format_vylt(fee_motes)
+                    ),
+                };
+                ui.label(RichText::new(summary_line).size(12.5).color(pal.muted));
+                ui.add_space(8.0);
+
                 if let Some(from) = this.active_account.clone() {
-                    if primary_button(ui, pal, !this.busy, btn_lbl, true) {
+                    if primary_button(
+                        ui,
+                        pal,
+                        !this.busy && this.pending_confirm.is_none(),
+                        "Review Transfer",
+                        true,
+                    ) {
                         let parsed_tag = if is_public_dest {
                             let raw_tag = this.send_memo_tag_input.trim();
                             if raw_tag.is_empty() {
@@ -825,50 +834,40 @@ impl VeylithApp {
                         } else {
                             Ok(None)
                         };
-                        match (parse_vylt_motes(&this.send_amount_input), parsed_tag) {
+                        match (parsed_amount, parsed_tag) {
                             (Ok(amount_motes), Ok(memo_tag)) => {
-                                let mode = this.send_mode;
-                                let to = this.send_to_input.trim().to_owned();
-                                let memo = this.send_memo_input.trim().to_owned();
-                                this.spawn_task(ctx, "Submitting transaction...", move |ctrl| {
-                                    let res = ctrl
-                                        .lock()
-                                        .map_err(|_| {
-                                            String::from("Wallet is busy, please try again.")
-                                        })
-                                        .and_then(|c| {
-                                            let sub = match mode {
-                                                SendMode::Private => c.send_private_motes(
-                                                    &from,
-                                                    &to,
-                                                    amount_motes,
-                                                    &memo,
-                                                )?,
-                                                SendMode::Unshield => c.unshield_motes(
-                                                    &from,
-                                                    &to,
-                                                    amount_motes,
-                                                    memo_tag,
-                                                )?,
-                                                SendMode::Public => c.send_public_motes(
-                                                    &from,
-                                                    &to,
-                                                    amount_motes,
-                                                    memo_tag,
-                                                )?,
-                                                SendMode::ShieldFromPublic => c
-                                                    .shield_public_motes(
-                                                        &from,
-                                                        &to,
-                                                        amount_motes,
-                                                        &memo,
-                                                    )?,
-                                            };
-                                            let snap = c.sync_account(&from)?;
-                                            Ok((amount_motes, sub.tx_digest, snap))
+                                let raw_target = this.send_to_input.trim().to_owned();
+                                let resolved = this
+                                    .ctrl
+                                    .lock()
+                                    .map_err(|_| String::from("Wallet is busy, please try again."))
+                                    .and_then(|c| {
+                                        c.resolve_preview_target(
+                                            &from,
+                                            &raw_target,
+                                            is_public_dest,
+                                            this.pq_only_mode,
+                                        )
+                                    });
+                                match resolved {
+                                    Ok(resolved_address) => {
+                                        this.confirm_spend_pass.zeroize();
+                                        this.pending_confirm = Some(PendingTransferConfirm {
+                                            from_account: from,
+                                            from_lane: this.send_from_lane,
+                                            to_lane: this.send_to_lane,
+                                            raw_target,
+                                            resolved_address,
+                                            amount_motes,
+                                            fee_motes,
+                                            memo: this.send_memo_input.trim().to_owned(),
+                                            memo_tag,
+                                            warnings: turnstile_warnings,
                                         });
-                                    WorkerEvent::SendDone(res)
-                                });
+                                        this.set_status("", false);
+                                    }
+                                    Err(err) => this.set_status(err, true),
+                                }
                             }
                             (Err(err), _) | (_, Err(err)) => this.set_status(err, true),
                         }
@@ -876,6 +875,224 @@ impl VeylithApp {
                 }
             });
         });
+
+        self.render_transfer_confirm_modal(ctx, pal);
+    }
+
+    fn compute_send_turnstile_warnings(
+        &self,
+        from_lane: BalanceLane,
+        to_lane: BalanceLane,
+        amount_motes: u64,
+    ) -> Vec<String> {
+        let flow = match (from_lane, to_lane) {
+            (BalanceLane::Private, BalanceLane::Public) => TurnstileFlow::Unshield,
+            (BalanceLane::Public, BalanceLane::Private) => TurnstileFlow::ShieldFromPublic,
+            _ => return Vec::new(),
+        };
+        let trimmed_to = self.send_to_input.trim();
+        let active_alias_match =
+            !trimmed_to.is_empty() && self.active_account.as_deref() == Some(trimmed_to);
+        let is_self_target = match flow {
+            TurnstileFlow::Unshield => {
+                active_alias_match
+                    || (!trimmed_to.is_empty()
+                        && !self.public_address.is_empty()
+                        && parse_transparent_address(trimmed_to).ok()
+                            == parse_transparent_address(&self.public_address).ok())
+            }
+            TurnstileFlow::ShieldFromPublic => {
+                let active_priv = if !self.private_address.is_empty() {
+                    Some(self.private_address.as_str())
+                } else {
+                    self.active_account.as_deref().and_then(|cur| {
+                        self.accounts
+                            .iter()
+                            .find(|(n, _)| n == cur)
+                            .map(|(_, a)| a.as_str())
+                    })
+                };
+                trimmed_to.is_empty()
+                    || active_alias_match
+                    || active_priv == Some(trimmed_to)
+                    || active_priv
+                        .and_then(|a| {
+                            Some(
+                                parse_stealth_address(trimmed_to).ok()?
+                                    == parse_stealth_address(a).ok()?,
+                            )
+                        })
+                        .unwrap_or(false)
+            }
+        };
+        turnstile_privacy_warnings(flow, amount_motes, is_self_target)
+    }
+
+    fn render_transfer_confirm_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(confirm) = self.pending_confirm.clone() else {
+            return;
+        };
+        let mut cancel_clicked = false;
+        let mut submit_clicked = false;
+
+        egui::Window::new("Confirm Transfer")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(480.0)
+            .max_width(480.0)
+            .show(ctx, |ui| {
+                nested_frame(pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Route: {}",
+                            route_label(confirm.from_lane, confirm.to_lane)
+                        ))
+                        .size(13.0)
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+                    let from_lane_str = match confirm.from_lane {
+                        BalanceLane::Private => "Private",
+                        BalanceLane::Public => "Public",
+                    };
+                    ui.label(
+                        RichText::new(format!("From: {} ({from_lane_str})", confirm.from_account))
+                            .size(12.5)
+                            .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Destination:").size(12.0).color(pal.muted));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&confirm.resolved_address)
+                                .family(FontFamily::Monospace)
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    let total_str = confirm
+                        .amount_motes
+                        .checked_add(confirm.fee_motes)
+                        .map(format_vylt)
+                        .unwrap_or_else(|| String::from("overflow"));
+                    ui.label(
+                        RichText::new(format!("Amount: {}", format_vylt(confirm.amount_motes)))
+                            .family(FontFamily::Monospace)
+                            .size(13.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("Fee:    {}", format_vylt(confirm.fee_motes)))
+                            .family(FontFamily::Monospace)
+                            .size(12.5)
+                            .color(pal.muted),
+                    );
+                    ui.label(
+                        RichText::new(format!("Total:  {total_str}"))
+                            .family(FontFamily::Monospace)
+                            .size(13.5)
+                            .strong(),
+                    );
+                    if let Some(tag) = confirm.memo_tag {
+                        ui.label(
+                            RichText::new(format!("Memo Tag: {tag}"))
+                                .size(12.0)
+                                .color(pal.muted),
+                        );
+                    } else if !confirm.memo.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Memo: {}", confirm.memo))
+                                .size(12.0)
+                                .color(pal.muted),
+                        );
+                    }
+                    if !confirm.warnings.is_empty() {
+                        ui.add_space(6.0);
+                        for w in &confirm.warnings {
+                            ui.label(RichText::new(w).size(11.5).color(pal.danger));
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Enter wallet passphrase to authorize signing:")
+                        .size(12.5)
+                        .color(pal.muted),
+                );
+                let enter_pressed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.confirm_spend_pass)
+                            .password(true)
+                            .hint_text("Wallet passphrase")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, pal, !self.busy, "Confirm & Sign", false)
+                        || (enter_pressed && !self.busy)
+                    {
+                        submit_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if cancel_clicked {
+            self.confirm_spend_pass.zeroize();
+            self.pending_confirm = None;
+            return;
+        }
+        if submit_clicked {
+            let auth = SpendAuth::Passphrase(Zeroizing::new(self.confirm_spend_pass.clone()));
+            self.confirm_spend_pass.zeroize();
+            self.spawn_task(ctx, "Authorizing and signing transaction...", move |ctrl| {
+                let res = ctrl
+                    .lock()
+                    .map_err(|_| String::from("Wallet is busy, please try again."))
+                    .and_then(|c| {
+                        c.verify_spend_auth(&auth)?;
+                        let sub = match (confirm.from_lane, confirm.to_lane) {
+                            (BalanceLane::Private, BalanceLane::Private) => c.send_private_motes(
+                                &confirm.from_account,
+                                &confirm.raw_target,
+                                confirm.amount_motes,
+                                &confirm.memo,
+                            )?,
+                            (BalanceLane::Private, BalanceLane::Public) => c.unshield_motes(
+                                &confirm.from_account,
+                                &confirm.raw_target,
+                                confirm.amount_motes,
+                                confirm.memo_tag,
+                            )?,
+                            (BalanceLane::Public, BalanceLane::Public) => c.send_public_motes(
+                                &confirm.from_account,
+                                &confirm.raw_target,
+                                confirm.amount_motes,
+                                confirm.memo_tag,
+                            )?,
+                            (BalanceLane::Public, BalanceLane::Private) => c.shield_public_motes(
+                                &confirm.from_account,
+                                &confirm.raw_target,
+                                confirm.amount_motes,
+                                &confirm.memo,
+                            )?,
+                        };
+                        let snap = c.sync_account(&confirm.from_account)?;
+                        Ok((confirm.amount_motes, sub.tx_digest, snap))
+                    });
+                WorkerEvent::SendDone(res)
+            });
+        }
     }
 
     pub(crate) fn render_receipts_tab(

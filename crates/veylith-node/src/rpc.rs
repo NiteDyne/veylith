@@ -380,18 +380,122 @@ fn tx_verify_weight(tx: &VeyTx) -> usize {
     }
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Zero-allocation pre-parse check verifying that a JSON `VeyTx` object begins with a canonical
+/// `TX_CRYPTO_SUITE_V2_PQ` variant tag before `serde_json` parses or allocates any classical fields.
+fn json_tx_prefix_is_pq(bytes: &[u8]) -> bool {
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return false;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if bytes.get(i) != Some(&b'"') {
+        return false;
+    }
+    let start = i + 1;
+    let mut end = start;
+    while end < bytes.len() && end - start <= 24 {
+        match bytes[end] {
+            b'"' => {
+                return matches!(
+                    &bytes[start..end],
+                    b"PqTransparent" | b"PqShield" | b"PqShielded" | b"PqUnshield" | b"PqSlash"
+                );
+            }
+            b'\\' => return false,
+            _ => end += 1,
+        }
+    }
+    false
+}
+
+/// Zero-allocation pre-parse check verifying that every element in a JSON `Vec<VeyTx>` array
+/// begins with a canonical `TX_CRYPTO_SUITE_V2_PQ` variant tag before `serde_json` runs.
+fn json_batch_all_pq(bytes: &[u8]) -> bool {
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return false;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b']') {
+        return true;
+    }
+    let mut count = 0usize;
+    while i < bytes.len() {
+        count += 1;
+        if count > crate::MAX_BATCH_TXS {
+            return false;
+        }
+        if !json_tx_prefix_is_pq(&bytes[i..]) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !closed {
+            return false;
+        }
+        i = skip_json_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b',') => {
+                i = skip_json_ws(bytes, i + 1);
+            }
+            Some(b']') => {
+                i = skip_json_ws(bytes, i + 1);
+                return i == bytes.len();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let requester_key = requester_ip_key(req);
-    {
+    let pq_only = {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
             return RpcReply::from_engine_err(status, msg);
         }
-    }
+        guard.is_pq_only_mode()
+    };
     let tx = if is_binary_content_type(req) {
-        match VeyTx::decode_binary(&req.body) {
+        match VeyTx::decode_binary_with_policy(&req.body, pq_only) {
             Ok(tx) => tx,
             Err(e) => {
                 return RpcReply::json_err(
@@ -402,6 +506,13 @@ fn handle_post_tx(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> 
             }
         }
     } else {
+        if pq_only && !json_tx_prefix_is_pq(&req.body) {
+            return RpcReply::json_err(
+                400,
+                "400 Bad Request",
+                "classical v1 transaction variant is disabled under pq_only_mode",
+            );
+        }
         match serde_json::from_slice::<VeyTx>(&req.body) {
             Ok(tx) => tx,
             Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid VeyTx JSON"),
@@ -465,16 +576,17 @@ fn submit_verified_tx_rpc(
 
 fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let requester_key = requester_ip_key(req);
-    {
+    let pq_only = {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         if let Err((status, msg)) = guard.check_tx_verify_budget(&requester_key, 1) {
             return RpcReply::from_engine_err(status, msg);
         }
-    }
+        guard.is_pq_only_mode()
+    };
     let txs = if is_binary_content_type(req) {
-        match VeyTx::decode_batch_binary(&req.body, MAX_BATCH_TXS) {
+        match VeyTx::decode_batch_binary_with_policy(&req.body, MAX_BATCH_TXS, pq_only) {
             Ok(v) => v,
             Err(e) => {
                 return RpcReply::json_err(
@@ -485,6 +597,13 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>
             }
         }
     } else {
+        if pq_only && !json_batch_all_pq(&req.body) {
+            return RpcReply::json_err(
+                400,
+                "400 Bad Request",
+                "classical v1 transaction variant is disabled under pq_only_mode",
+            );
+        }
         match serde_json::from_slice::<Vec<VeyTx>>(&req.body) {
             Ok(v) if v.len() <= MAX_BATCH_TXS => v,
             Ok(v) => {
@@ -610,7 +729,7 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
             "POST /api/onion requires Content-Type: application/octet-stream",
         );
     }
-    let packet = match OnionPacket::decode_bytes(&req.body) {
+    let packet = match OnionPacket::decode_bytes_with_policy(&req.body, pq_only) {
         Ok(pkt) => pkt,
         Err(e) => {
             return RpcReply::json_err(
@@ -620,13 +739,6 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
             );
         }
     };
-    if pq_only && packet.version < veylith_crypto::onion::ONION_VERSION_PQ {
-        return RpcReply::json_err(
-            400,
-            "400 Bad Request",
-            "classical v1 onion packets are disabled under pq_only_mode",
-        );
-    }
 
     let peel_result = match peel_onion_packet(&onion_key, &packet) {
         Ok(res) => res,
@@ -707,7 +819,7 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
             RpcReply::json_ok(&OnionSubmitResponse::Relayed)
         }
         OnionPeelResult::Exit { payload, .. } => {
-            let tx = match VeyTx::decode_binary(&payload) {
+            let tx = match VeyTx::decode_binary_with_policy(&payload, pq_only) {
                 Ok(tx) => tx,
                 Err(e) => {
                     return RpcReply::json_err(

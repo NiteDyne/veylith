@@ -961,8 +961,14 @@ impl VeyTx {
 
     /// Decodes a canonical compact binary `VeyTx`, rejecting oversized counts or trailing bytes.
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, LedgerError> {
+        Self::decode_binary_with_policy(bytes, false)
+    }
+
+    /// Decodes a canonical compact binary `VeyTx`, rejecting classical v1 tags (`0..=6`) at
+    /// byte 0 before any classical body decoding when `pq_only` is true.
+    pub fn decode_binary_with_policy(bytes: &[u8], pq_only: bool) -> Result<Self, LedgerError> {
         let mut r = codec::BinReader::new(bytes);
-        let tx = codec::read_tx(&mut r)?;
+        let tx = codec::read_tx_with_policy(&mut r, pq_only)?;
         r.finish()?;
         tx.validate_suite()?;
         Ok(tx)
@@ -1005,6 +1011,16 @@ impl VeyTx {
 
     /// Decodes a binary batch of up to `max_txs` transactions.
     pub fn decode_batch_binary(bytes: &[u8], max_txs: usize) -> Result<Vec<Self>, LedgerError> {
+        Self::decode_batch_binary_with_policy(bytes, max_txs, false)
+    }
+
+    /// Decodes a binary batch of up to `max_txs` transactions, rejecting classical v1 tags (`0..=6`)
+    /// at byte 0 before parsing any classical body when `pq_only` is true.
+    pub fn decode_batch_binary_with_policy(
+        bytes: &[u8],
+        max_txs: usize,
+        pq_only: bool,
+    ) -> Result<Vec<Self>, LedgerError> {
         let mut pos = 0usize;
         if bytes.len() < 4 {
             return Err(LedgerError::CorruptSnapshot(
@@ -1036,7 +1052,10 @@ impl VeyTx {
                     "invalid binary tx payload slice",
                 ));
             }
-            out.push(Self::decode_binary(&bytes[pos..pos + len])?);
+            out.push(Self::decode_binary_with_policy(
+                &bytes[pos..pos + len],
+                pq_only,
+            )?);
             pos += len;
         }
         if pos != bytes.len() {

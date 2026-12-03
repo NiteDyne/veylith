@@ -309,9 +309,17 @@ impl OnionPacket {
 
     /// Decodes constant-size `OnionPacket` bytes, enforcing exact packet length, version, and canonical KEM encoding.
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, OnionError> {
+        Self::decode_bytes_with_policy(bytes, false)
+    }
+
+    /// Decodes constant-size `OnionPacket` bytes, rejecting classical v1 packets at byte 0 when `pq_only` is true.
+    pub fn decode_bytes_with_policy(bytes: &[u8], pq_only: bool) -> Result<Self, OnionError> {
         let Some(&version) = bytes.first() else {
             return Err(OnionError::InvalidPacketSize);
         };
+        if pq_only && version != ONION_VERSION_PQ {
+            return Err(OnionError::UnsupportedVersion);
+        }
         match version {
             ONION_VERSION => {
                 if bytes.len() != ONION_PACKET_BYTES {

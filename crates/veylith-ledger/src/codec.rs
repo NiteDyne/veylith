@@ -954,7 +954,17 @@ fn read_mldsa_sig(r: &mut BinReader<'_>) -> Result<MlDsa65Signature, LedgerError
 }
 
 pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
-    match r.read_u8()? {
+    read_tx_with_policy(r, false)
+}
+
+/// Decodes one canonical binary `VeyTx`, rejecting classical v1 variant tags (`0..=6`)
+/// at byte 0 before parsing any classical fields when `pq_only` is true.
+pub fn read_tx_with_policy(r: &mut BinReader<'_>, pq_only: bool) -> Result<VeyTx, LedgerError> {
+    let tag = r.read_u8()?;
+    if pq_only && tag < 7 {
+        return Err(LedgerError::ClassicalSuiteSunset);
+    }
+    match tag {
         0 => {
             let anchor_root = r.read_bytes32()?;
             let in_len = r.read_len(MAX_TX_INPUTS)?;

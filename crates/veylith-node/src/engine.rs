@@ -89,6 +89,51 @@ pub fn parse_faucet_secret_hex(raw: &str) -> Result<TransparentKeypair, String> 
         .ok_or_else(|| String::from("zero faucet secret scalar disallowed"))
 }
 
+fn derive_deterministic_test_pq_faucet_keypair(seed: u64) -> veylith_crypto::MlDsa65Keypair {
+    let mut rng = DeterministicRng::from_seed(seed ^ 0x5051_4641_5543_4554);
+    veylith_crypto::MlDsa65Keypair::generate(&mut rng)
+}
+
+/// Parses a 32-byte hex `ML-DSA-65` seed into a post-quantum faucet keypair, zeroizing intermediate bytes.
+pub fn parse_pq_faucet_secret_hex(raw: &str) -> Result<veylith_crypto::MlDsa65Keypair, String> {
+    let seed = Zeroizing::new(
+        decode_hex32(raw.trim())
+            .ok_or_else(|| String::from("invalid 32-byte PQ faucet seed hex"))?,
+    );
+    veylith_crypto::MlDsa65Keypair::from_seed(&seed)
+        .map_err(|e| format!("invalid PQ faucet seed: {e}"))
+}
+
+/// Loads persisted CSPRNG `ML-DSA-65` faucet seed from `<data_dir>/pq_faucet_key.secret.hex` or generates a fresh `OsRng` key with `0o600` permissions.
+pub fn load_or_generate_pq_faucet_key(
+    data_dir: Option<&Path>,
+) -> Result<veylith_crypto::MlDsa65Keypair, String> {
+    if let Some(dir) = data_dir {
+        let key_path = dir.join("pq_faucet_key.secret.hex");
+        if key_path.exists() {
+            let meta = fs::metadata(&key_path)
+                .map_err(|e| format!("failed reading pq_faucet_key.secret.hex metadata: {e}"))?;
+            if meta.len() > 4096 {
+                return Err(String::from(
+                    "pq_faucet_key.secret.hex exceeds maximum size",
+                ));
+            }
+            let raw = Zeroizing::new(
+                fs::read_to_string(&key_path)
+                    .map_err(|e| format!("failed reading pq_faucet_key.secret.hex: {e}"))?,
+            );
+            return parse_pq_faucet_secret_hex(&raw);
+        }
+    }
+
+    let key = veylith_crypto::MlDsa65Keypair::generate(&mut OsRng);
+    if let Some(dir) = data_dir {
+        let secret_hex = Zeroizing::new(encode_hex(&*key.to_seed()));
+        write_secret_file_0600(dir, "pq_faucet_key.secret.hex", secret_hex.as_bytes())?;
+    }
+    Ok(key)
+}
+
 fn write_secret_file_0600(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(dir)
@@ -872,6 +917,7 @@ pub struct NodeEngine {
     max_faucet_vylt: u64,
     faucet_last_claim: HashMap<String, Instant>,
     faucet_key: Option<TransparentKeypair>,
+    pq_faucet_key: Option<veylith_crypto::MlDsa65Keypair>,
     faucet_next_nonce: u64,
     faucet_inflight_nonces: HashMap<u64, Instant>,
     faucet_inflight_requesters: HashMap<String, Instant>,
@@ -931,17 +977,29 @@ pub struct NodeEngine {
     needs_state_sync: bool,
 }
 
-/// Pre-validated inputs for constructing and proving a faucet shield transaction outside `RwLock<NodeEngine>`.
+/// Pre-validated payload variant for faucet tx construction outside `RwLock<NodeEngine>`.
+pub(crate) enum PreparedFaucetKind {
+    Classical {
+        mode: NodeMode,
+        recipient: StealthAddress,
+        transparent_in: u64,
+        anchor: [u8; 32],
+        faucet_key: Option<TransparentKeypair>,
+    },
+    PqTransparent {
+        to_pubkey: [u8; 32],
+        pq_faucet_key: veylith_crypto::MlDsa65Keypair,
+        nonce: u64,
+    },
+}
+
+/// Pre-validated inputs for constructing and proving a faucet transaction outside `RwLock<NodeEngine>`.
 pub(crate) struct PreparedFaucetShield {
     requester_key: String,
-    mode: NodeMode,
-    recipient: StealthAddress,
     amount_motes: u64,
     fee_motes: u64,
-    transparent_in: u64,
-    anchor: [u8; 32],
-    faucet_key: Option<TransparentKeypair>,
     used_nonce: Option<u64>,
+    kind: PreparedFaucetKind,
 }
 
 /// Outbound transactions, batch manifests, and DAG headers produced under lock to flush after releasing `RwLock<NodeEngine>`.
@@ -1097,6 +1155,39 @@ impl NodeEngine {
         faucet_pubkey_override: Option<[u8; 32]>,
         pq_only_mode: bool,
     ) -> Result<Self, String> {
+        let pq_faucet_key =
+            if pq_only_mode && config.enable_faucet && faucet_pubkey_override.is_none() {
+                Some(match config.mode {
+                    NodeMode::Demo => derive_deterministic_test_pq_faucet_keypair(config.seed),
+                    NodeMode::Testnet => veylith_crypto::MlDsa65Keypair::generate(&mut OsRng),
+                })
+            } else {
+                None
+            };
+        Self::new_with_store_and_faucet_pq_full(
+            config,
+            store,
+            validators,
+            pq_validators,
+            faucet_key,
+            pq_faucet_key,
+            faucet_pubkey_override,
+            pq_only_mode,
+        )
+    }
+
+    /// Boots a validator node with explicit classical and `ML-DSA-65` validator + faucet keys and optional genesis `pq_only_mode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_store_and_faucet_pq_full(
+        config: NodeConfig,
+        store: Option<Arc<dyn LedgerStore>>,
+        validators: Vec<TrapdoorValidatorKey>,
+        pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
+        faucet_key: Option<TransparentKeypair>,
+        pq_faucet_key: Option<veylith_crypto::MlDsa65Keypair>,
+        faucet_pubkey_override: Option<[u8; 32]>,
+        pq_only_mode: bool,
+    ) -> Result<Self, String> {
         if validators.is_empty() {
             return Err(String::from("node requires at least one validator"));
         }
@@ -1123,25 +1214,46 @@ impl NodeEngine {
             }
         }
         let epoch_rounds = config.resolved_epoch_rounds()?;
-        let testnet_faucet_pk = match config.mode {
-            NodeMode::Demo => None,
-            NodeMode::Testnet => {
-                if let (Some(ref fk), Some(pk)) = (&faucet_key, faucet_pubkey_override) {
-                    if fk.public_key() != pk {
-                        return Err(String::from(
-                            "faucet signing key does not match faucet_pubkey_override",
-                        ));
-                    }
-                }
-                let resolved_pk = faucet_pubkey_override
-                    .or_else(|| faucet_key.as_ref().map(|k| k.public_key()))
-                    .unwrap_or_else(|| TransparentKeypair::generate(&mut OsRng).public_key());
-                if config.enable_faucet && faucet_key.is_none() {
+        let genesis_faucet_pk = if pq_only_mode {
+            if let (Some(ref fk), Some(pk)) = (&pq_faucet_key, faucet_pubkey_override) {
+                if fk.account_id() != pk {
                     return Err(String::from(
-                        "faucet enabled in testnet mode without a faucet signing key",
+                        "PQ faucet signing key does not match faucet_pubkey_override",
                     ));
                 }
-                Some(resolved_pk)
+            }
+            if config.enable_faucet && pq_faucet_key.is_none() {
+                return Err(String::from(
+                    "faucet enabled in pq_only_mode without an ML-DSA-65 faucet signing key",
+                ));
+            }
+            let resolved_pk = faucet_pubkey_override
+                .or_else(|| pq_faucet_key.as_ref().map(|k| k.account_id()))
+                .unwrap_or_else(|| {
+                    veylith_crypto::MlDsa65Keypair::generate(&mut OsRng).account_id()
+                });
+            Some(resolved_pk)
+        } else {
+            match config.mode {
+                NodeMode::Demo => None,
+                NodeMode::Testnet => {
+                    if let (Some(ref fk), Some(pk)) = (&faucet_key, faucet_pubkey_override) {
+                        if fk.public_key() != pk {
+                            return Err(String::from(
+                                "faucet signing key does not match faucet_pubkey_override",
+                            ));
+                        }
+                    }
+                    let resolved_pk = faucet_pubkey_override
+                        .or_else(|| faucet_key.as_ref().map(|k| k.public_key()))
+                        .unwrap_or_else(|| TransparentKeypair::generate(&mut OsRng).public_key());
+                    if config.enable_faucet && faucet_key.is_none() {
+                        return Err(String::from(
+                            "faucet enabled in testnet mode without a faucet signing key",
+                        ));
+                    }
+                    Some(resolved_pk)
+                }
             }
         };
         let persisted_ledger = match &store {
@@ -1178,12 +1290,19 @@ impl NodeEngine {
                 epoch_rounds,
                 &validators,
                 &pq_validators,
-                testnet_faucet_pk,
+                genesis_faucet_pk,
                 pq_only_mode,
             )?,
         };
-        let mut engine =
-            Self::assemble_and_warmup(config, validators, pq_validators, store, faucet_key, chain)?;
+        let mut engine = Self::assemble_and_warmup(
+            config,
+            validators,
+            pq_validators,
+            store,
+            faucet_key,
+            pq_faucet_key,
+            chain,
+        )?;
         if had_persisted && pq_only_mode && !engine.ledger.pq_only_mode {
             engine.enable_pq_only_mode();
         }
@@ -1196,6 +1315,7 @@ impl NodeEngine {
         pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
         store: Option<Arc<dyn LedgerStore>>,
         faucet_key: Option<TransparentKeypair>,
+        pq_faucet_key: Option<veylith_crypto::MlDsa65Keypair>,
         mut chain: BootstrappedChain,
     ) -> Result<Self, String> {
         let mut rng = DeterministicRng::from_seed(config.seed);
@@ -1222,6 +1342,7 @@ impl NodeEngine {
             max_faucet_vylt: config.max_faucet_vylt.max(1),
             faucet_last_claim: HashMap::new(),
             faucet_key,
+            pq_faucet_key,
             faucet_next_nonce: 0,
             faucet_inflight_nonces: HashMap::new(),
             faucet_inflight_requesters: HashMap::new(),
@@ -1411,7 +1532,9 @@ impl NodeEngine {
     /// Attaches a live `veylith-net` P2P node for Dandelion++ transaction gossip.
     pub fn attach_p2p(&mut self, p2p: Arc<P2pNode>) {
         p2p.set_epoch(self.epoch);
-        p2p.set_pq_only_mode(self.ledger.pq_only_mode);
+        if self.ledger.pq_only_mode {
+            p2p.enable_pq_only_mode();
+        }
         self.p2p = Some(p2p);
         self.sync_p2p_committee_keys();
     }
@@ -1457,7 +1580,7 @@ impl NodeEngine {
         self.checkpoint_cache = None;
         self.last_signed_checkpoint = None;
         if let Some(ref p2p) = self.p2p {
-            p2p.set_pq_only_mode(true);
+            p2p.enable_pq_only_mode();
             self.sync_p2p_committee_keys();
         }
         if let Some(s) = &self.store {
@@ -2295,12 +2418,19 @@ impl NodeEngine {
             None
         };
 
-        self.faucet_next_nonce = self
-            .faucet_key
-            .as_ref()
-            .and_then(|fk| verified_ledger.transparent_accounts.get(&fk.public_key()))
-            .map(|a| a.nonce)
-            .unwrap_or(0);
+        self.faucet_next_nonce = if verified_ledger.pq_only_mode {
+            self.pq_faucet_key
+                .as_ref()
+                .and_then(|fk| verified_ledger.transparent_accounts.get(&fk.account_id()))
+                .map(|a| a.nonce)
+                .unwrap_or(0)
+        } else {
+            self.faucet_key
+                .as_ref()
+                .and_then(|fk| verified_ledger.transparent_accounts.get(&fk.public_key()))
+                .map(|a| a.nonce)
+                .unwrap_or(0)
+        };
         self.faucet_inflight_nonces.clear();
         self.faucet_inflight_requesters.clear();
         self.ledger = verified_ledger;
@@ -2331,7 +2461,9 @@ impl NodeEngine {
         self.p2p_sync_gaps = 0;
         if let Some(ref p2p) = self.p2p {
             p2p.set_epoch(self.epoch);
-            p2p.set_pq_only_mode(self.ledger.pq_only_mode);
+            if self.ledger.pq_only_mode {
+                p2p.enable_pq_only_mode();
+            }
         }
         self.sync_p2p_committee_keys();
         if let Some(s) = &self.store {
@@ -3907,7 +4039,9 @@ impl NodeEngine {
         }
         if let Some(ref p2p) = self.p2p {
             p2p.set_epoch(self.epoch);
-            p2p.set_pq_only_mode(self.ledger.pq_only_mode);
+            if self.ledger.pq_only_mode {
+                p2p.enable_pq_only_mode();
+            }
         }
         self.sync_p2p_committee_keys();
         Ok(())
@@ -5171,8 +5305,6 @@ impl NodeEngine {
             }
         }
 
-        let recipient =
-            parse_stealth_address_hex(address_raw).map_err(|e| ("400 Bad Request", e))?;
         let amount_motes = amount_vylt
             .checked_mul(MOTES_PER_VYLT)
             .ok_or_else(|| ("400 Bad Request", String::from("amount overflow")))?;
@@ -5180,6 +5312,88 @@ impl NodeEngine {
         let transparent_in = amount_motes
             .checked_add(fee_motes)
             .ok_or_else(|| ("400 Bad Request", String::from("amount + fee overflow")))?;
+
+        if self.ledger.pq_only_mode {
+            let trimmed = address_raw.trim();
+            let to_pubkey = veylith_crypto::parse_transparent_address(trimmed)
+                .ok()
+                .or_else(|| decode_hex32(trimmed))
+                .filter(veylith_crypto::is_pq_id)
+                .ok_or_else(|| {
+                    (
+                        "400 Bad Request",
+                        String::from(
+                            "pq_only_mode faucet requires a suite-v2 PQ VYLTP address or 64-char PQ hex ID",
+                        ),
+                    )
+                })?;
+            let Some(pq_faucet_key) = self.pq_faucet_key.clone() else {
+                return Err((
+                    "403 Forbidden",
+                    String::from("PQ faucet signing key is not configured on this node"),
+                ));
+            };
+            let from_id = pq_faucet_key.account_id();
+            let acct = self
+                .ledger
+                .transparent_accounts
+                .get(&from_id)
+                .copied()
+                .unwrap_or_default();
+            if acct.balance_motes < transparent_in {
+                return Err((
+                    "400 Bad Request",
+                    String::from("insufficient PQ faucet balance"),
+                ));
+            }
+            self.faucet_inflight_nonces
+                .retain(|_, ts| ts.elapsed() < FAUCET_INFLIGHT_NONCE_TTL);
+            let mut occupied_nonces: HashSet<u64> =
+                self.faucet_inflight_nonces.keys().copied().collect();
+            for (digest, vtx) in &self.pending_verified_txs {
+                if self.applied_tx_digests.contains(digest)
+                    || self.discarded_tx_digests.contains(digest)
+                {
+                    continue;
+                }
+                match vtx.tx() {
+                    VeyTx::PqTransparent {
+                        from_pubkey, nonce, ..
+                    }
+                    | VeyTx::PqShield {
+                        from_pubkey, nonce, ..
+                    } if from_pubkey.account_id() == from_id => {
+                        occupied_nonces.insert(*nonce);
+                    }
+                    _ => {}
+                }
+            }
+            if occupied_nonces.contains(&acct.nonce) {
+                return Err((
+                    "503 Service Unavailable",
+                    String::from("PQ faucet transaction already pending finality; retry shortly"),
+                ));
+            }
+            let nonce = acct.nonce;
+            self.faucet_next_nonce = nonce;
+            self.faucet_inflight_nonces.insert(nonce, Instant::now());
+            self.faucet_inflight_requesters
+                .insert(requester_key.to_owned(), Instant::now());
+            return Ok(PreparedFaucetShield {
+                requester_key: requester_key.to_owned(),
+                amount_motes,
+                fee_motes,
+                used_nonce: Some(nonce),
+                kind: PreparedFaucetKind::PqTransparent {
+                    to_pubkey,
+                    pq_faucet_key,
+                    nonce,
+                },
+            });
+        }
+
+        let recipient =
+            parse_stealth_address_hex(address_raw).map_err(|e| ("400 Bad Request", e))?;
 
         let (faucet_key, used_nonce) = match self.mode {
             NodeMode::Demo => {
@@ -5253,84 +5467,140 @@ impl NodeEngine {
 
         Ok(PreparedFaucetShield {
             requester_key: requester_key.to_owned(),
-            mode: self.mode,
-            recipient,
             amount_motes,
             fee_motes,
-            transparent_in,
-            anchor: self.ledger.accumulator.root(),
-            faucet_key,
             used_nonce,
+            kind: PreparedFaucetKind::Classical {
+                mode: self.mode,
+                recipient,
+                transparent_in,
+                anchor: self.ledger.accumulator.root(),
+                faucet_key,
+            },
         })
     }
 
     pub(crate) fn prove_faucet_shield(
         job: &PreparedFaucetShield,
     ) -> Result<VerifiedCryptoTx, (&'static str, String)> {
-        let tx_sk = random_nonzero_scalar(&mut OsRng);
-        let (stealth, shared) = derive_stealth_output(&job.recipient, tx_sk, 0)
-            .ok_or_else(|| ("400 Bad Request", String::from("failed stealth derivation")))?;
-        let blind = random_scalar(&mut OsRng);
-        let (commit, range_proof) = RangeProof64::prove(&mut OsRng, job.amount_motes, blind);
-        let memo = encrypt_note_memo(shared, &stealth, job.amount_motes, blind, "testnet-faucet");
-        let out = ShieldedOutput::new(stealth, commit, range_proof, memo);
-
-        let raw_tx = match job.mode {
-            NodeMode::Demo => {
-                let binding = compute_tx_binding(
-                    1,
-                    job.anchor,
-                    job.transparent_in,
-                    0,
+        let raw_tx = match &job.kind {
+            PreparedFaucetKind::PqTransparent {
+                to_pubkey,
+                pq_faucet_key,
+                nonce,
+            } => {
+                let from_id = pq_faucet_key.account_id();
+                let outputs = vec![veylith_ledger::TransparentOutput {
+                    to_pubkey: *to_pubkey,
+                    amount_motes: job.amount_motes,
+                    memo_tag: None,
+                }];
+                let binding = veylith_ledger::compute_pq_transparent_tx_binding(
+                    &from_id,
+                    *nonce,
+                    &outputs,
                     job.fee_motes,
-                    &[],
-                    &[out.commitment_hash],
                 );
-                let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
-                VeyTx::Mixed {
-                    anchor_root: job.anchor,
-                    transparent_in_motes: job.transparent_in,
-                    transparent_out_motes: 0,
-                    shielded_inputs: vec![],
-                    shielded_outputs: vec![out],
+                let signature = pq_faucet_key
+                    .sign(
+                        &mut OsRng,
+                        veylith_crypto::MLDSA65_TRANSPARENT_TX_DOMAIN,
+                        &binding,
+                    )
+                    .map_err(|e| {
+                        (
+                            "500 Internal Server Error",
+                            format!("PQ faucet sign failed: {e}"),
+                        )
+                    })?;
+                VeyTx::PqTransparent {
+                    from_pubkey: Box::new(pq_faucet_key.public_key()),
+                    nonce: *nonce,
+                    outputs,
                     fee_motes: job.fee_motes,
-                    excess_proof,
+                    signature: Box::new(signature),
                 }
             }
-            NodeMode::Testnet => {
-                let Some(faucet_key) = job.faucet_key.as_ref() else {
-                    return Err((
-                        "403 Forbidden",
-                        String::from("testnet faucet signing key is not configured on this node"),
-                    ));
-                };
-                let Some(nonce) = job.used_nonce else {
-                    return Err((
-                        "500 Internal Server Error",
-                        String::from("missing prepared faucet nonce"),
-                    ));
-                };
-                let from_pk = faucet_key.public_key();
-                let binding = compute_shield_tx_binding(
-                    job.anchor,
-                    &from_pk,
-                    nonce,
-                    job.transparent_in,
-                    &[out.commitment_hash],
-                    job.fee_motes,
-                );
-                let (sig_r, sig_s) = faucet_key.sign(&mut OsRng, SHIELD_TX_SIG_DOMAIN, &binding);
-                let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
-                VeyTx::Shield {
-                    anchor_root: job.anchor,
-                    from_pubkey: from_pk,
-                    nonce,
-                    transparent_in_motes: job.transparent_in,
-                    outputs: vec![out],
-                    fee_motes: job.fee_motes,
-                    excess_proof,
-                    sig_r,
-                    sig_s,
+            PreparedFaucetKind::Classical {
+                mode,
+                recipient,
+                transparent_in,
+                anchor,
+                faucet_key,
+            } => {
+                let tx_sk = random_nonzero_scalar(&mut OsRng);
+                let (stealth, shared) =
+                    derive_stealth_output(recipient, tx_sk, 0).ok_or_else(|| {
+                        ("400 Bad Request", String::from("failed stealth derivation"))
+                    })?;
+                let blind = random_scalar(&mut OsRng);
+                let (commit, range_proof) =
+                    RangeProof64::prove(&mut OsRng, job.amount_motes, blind);
+                let memo =
+                    encrypt_note_memo(shared, &stealth, job.amount_motes, blind, "testnet-faucet");
+                let out = ShieldedOutput::new(stealth, commit, range_proof, memo);
+
+                match mode {
+                    NodeMode::Demo => {
+                        let binding = compute_tx_binding(
+                            1,
+                            *anchor,
+                            *transparent_in,
+                            0,
+                            job.fee_motes,
+                            &[],
+                            &[out.commitment_hash],
+                        );
+                        let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
+                        VeyTx::Mixed {
+                            anchor_root: *anchor,
+                            transparent_in_motes: *transparent_in,
+                            transparent_out_motes: 0,
+                            shielded_inputs: vec![],
+                            shielded_outputs: vec![out],
+                            fee_motes: job.fee_motes,
+                            excess_proof,
+                        }
+                    }
+                    NodeMode::Testnet => {
+                        let Some(faucet_key) = faucet_key.as_ref() else {
+                            return Err((
+                                "403 Forbidden",
+                                String::from(
+                                    "testnet faucet signing key is not configured on this node",
+                                ),
+                            ));
+                        };
+                        let Some(nonce) = job.used_nonce else {
+                            return Err((
+                                "500 Internal Server Error",
+                                String::from("missing prepared faucet nonce"),
+                            ));
+                        };
+                        let from_pk = faucet_key.public_key();
+                        let binding = compute_shield_tx_binding(
+                            *anchor,
+                            &from_pk,
+                            nonce,
+                            *transparent_in,
+                            &[out.commitment_hash],
+                            job.fee_motes,
+                        );
+                        let (sig_r, sig_s) =
+                            faucet_key.sign(&mut OsRng, SHIELD_TX_SIG_DOMAIN, &binding);
+                        let excess_proof = prove_blinding_excess(&mut OsRng, blind, &binding);
+                        VeyTx::Shield {
+                            anchor_root: *anchor,
+                            from_pubkey: from_pk,
+                            nonce,
+                            transparent_in_motes: *transparent_in,
+                            outputs: vec![out],
+                            fee_motes: job.fee_motes,
+                            excess_proof,
+                            sig_r,
+                            sig_s,
+                        }
+                    }
                 }
             }
         };

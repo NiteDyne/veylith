@@ -60,6 +60,8 @@ use veylith_wallet::{
     verify_disclosure_via_node, RpcClient,
 };
 
+mod sim_viz;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     All,
@@ -72,11 +74,13 @@ enum Scenario {
     Fuzz,
     Stark,
     Fcmp,
+    Viz,
 }
 
 struct CliConfig {
     seed: u64,
     scenario: Scenario,
+    serve_addr: Option<String>,
     show_help: bool,
 }
 
@@ -89,7 +93,8 @@ fn print_usage() {
          \n\
          OPTIONS:\n\
          \t--seed <u64>           Deterministic simulation seed (default: 20261125)\n\
-         \t--scenario <name>      all | genesis | restitution | shielded | consensus | attacks | bench | fuzz | stark | fcmp (default: all)\n\
+         \t--scenario <name>      all | genesis | restitution | shielded | consensus | attacks | bench | fuzz | stark | fcmp | viz (default: all)\n\
+         \t--serve <host:port>    Serve interactive 3D network and VeyDAG visualizer (implies --scenario viz; default: 127.0.0.1:8790)\n\
          \t-h, --help             Print this help message"
     );
 }
@@ -98,6 +103,7 @@ fn parse_args() -> Result<CliConfig, String> {
     let mut cfg = CliConfig {
         seed: 20261125,
         scenario: Scenario::All,
+        serve_addr: None,
         show_help: false,
     };
 
@@ -116,6 +122,13 @@ fn parse_args() -> Result<CliConfig, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --seed value '{raw}': expected u64"))?;
             }
+            "--serve" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--serve requires a <host:port> argument"))?;
+                cfg.serve_addr = Some(raw);
+                cfg.scenario = Scenario::Viz;
+            }
             "--scenario" => {
                 let raw = args
                     .next()
@@ -131,9 +144,10 @@ fn parse_args() -> Result<CliConfig, String> {
                     "fuzz" => Scenario::Fuzz,
                     "stark" => Scenario::Stark,
                     "fcmp" => Scenario::Fcmp,
+                    "viz" => Scenario::Viz,
                     _ => {
                         return Err(format!(
-                            "unknown --scenario '{raw}': expected all, genesis, restitution, shielded, consensus, attacks, bench, fuzz, stark, or fcmp"
+                            "unknown --scenario '{raw}': expected all, genesis, restitution, shielded, consensus, attacks, bench, fuzz, stark, fcmp, or viz"
                         ));
                     }
                 };
@@ -3519,6 +3533,16 @@ fn main() -> ExitCode {
         Scenario::Fuzz => run_fuzz(&mut rng),
         Scenario::Stark => run_stark_benchmark(cfg.seed),
         Scenario::Fcmp => run_fcmp_benchmark(cfg.seed),
+        Scenario::Viz => {
+            let bind_addr = cfg
+                .serve_addr
+                .unwrap_or_else(|| String::from("127.0.0.1:8790"));
+            if let Err(err) = sim_viz::run_viz_server(&bind_addr, cfg.seed) {
+                eprintln!("visualizer server failed on {bind_addr}: {err}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::SUCCESS;
+        }
     }
 
     print_scope_boundary();

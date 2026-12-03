@@ -188,6 +188,68 @@ impl WalletEntry {
         let sk = self.pq_note_spend_sk()?;
         Ok(derive_owner_pk(*sk))
     }
+
+    /// Formats this wallet's self-contained `VeyNote v2` PQ private receive bundle
+    /// (`VYLTPQ:<64-hex-owner-pk>:<2432-hex-hybrid-kem-pk>`).
+    pub fn pq_private_address(&self) -> Result<String, String> {
+        let owner_pk = self.pq_note_owner_pk()?;
+        let kem_pk = self
+            .to_keypair()?
+            .hybrid_kem_public_key()
+            .ok_or_else(|| String::from("wallet entry is missing hybrid KEM keypair"))?;
+        let mut owner_bytes = [0u8; 32];
+        for (i, &limb) in owner_pk.iter().enumerate() {
+            owner_bytes[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+        }
+        Ok(format!(
+            "VYLTPQ:{}:{}",
+            encode_hex(&owner_bytes),
+            encode_hex(&kem_pk.to_byte_array())
+        ))
+    }
+}
+
+/// Parses a `VeyNote v2` PQ private receive bundle (`VYLTPQ:<64-hex-owner-pk>:<2432-hex-kem-pk>`).
+pub fn parse_pq_private_address(
+    raw: &str,
+) -> Result<(FcmpDigest, veylith_crypto::pq_kem::HybridKemPublicKey), String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("VYLTPQ:")
+        .or_else(|| trimmed.strip_prefix("vyltpq:"))
+        .ok_or_else(|| String::from("PQ private address must start with VYLTPQ:"))?;
+    let (owner_hex, kem_hex) = rest
+        .split_once(':')
+        .ok_or_else(|| String::from("invalid VYLTPQ address format"))?;
+    let owner_bytes = decode_hex32(owner_hex)
+        .ok_or_else(|| String::from("invalid 32-byte owner_pk hex in VYLTPQ address"))?;
+    let mut owner_pk = [0u64; 4];
+    for i in 0..4 {
+        let limb = u64::from_le_bytes([
+            owner_bytes[i * 8],
+            owner_bytes[i * 8 + 1],
+            owner_bytes[i * 8 + 2],
+            owner_bytes[i * 8 + 3],
+            owner_bytes[i * 8 + 4],
+            owner_bytes[i * 8 + 5],
+            owner_bytes[i * 8 + 6],
+            owner_bytes[i * 8 + 7],
+        ]);
+        if limb >= veylith_crypto::poseidon2::GOLDILOCKS_MODULUS {
+            return Err(String::from(
+                "non-canonical Goldilocks limb in VYLTPQ owner_pk",
+            ));
+        }
+        owner_pk[i] = limb;
+    }
+    if owner_pk == [0u64; 4] {
+        return Err(String::from("zero owner_pk disallowed in VYLTPQ address"));
+    }
+    let kem_bytes = veylith_crypto::decode_hex(kem_hex)
+        .ok_or_else(|| String::from("invalid hybrid KEM hex in VYLTPQ address"))?;
+    let kem_pk = veylith_crypto::pq_kem::HybridKemPublicKey::from_bytes(&kem_bytes)
+        .map_err(|e| format!("invalid hybrid KEM pubkey in VYLTPQ address: {e}"))?;
+    Ok((owner_pk, kem_pk))
 }
 
 /// On-disk JSON collection of named stealth wallets (zeroized on drop).
@@ -699,5 +761,36 @@ impl WalletStore {
             return Ok(entry.transparent_keypair()?.public_key());
         }
         parse_transparent_address(target).map_err(str::to_owned)
+    }
+
+    /// Resolves either a stored wallet label (using its suite-v2 `ML-DSA-65` `VYLTP...` ID)
+    /// or a raw suite-v2 PQ `VYLTP...` address.
+    pub fn resolve_pq_transparent_pubkey(&self, target: &str) -> Result<[u8; 32], String> {
+        if let Ok(entry) = self.get_entry(target) {
+            return Ok(entry.pq_signing_keypair()?.account_id());
+        }
+        let pk = parse_transparent_address(target).map_err(str::to_owned)?;
+        if !veylith_crypto::is_pq_id(&pk) {
+            return Err(String::from(
+                "address is a legacy v1 public key; PQ-only mode requires a suite-v2 PQ VYLTP address",
+            ));
+        }
+        Ok(pk)
+    }
+
+    /// Resolves either a stored wallet label or a `VYLTPQ:...` private receive bundle.
+    pub fn resolve_pq_private_target(
+        &self,
+        target: &str,
+    ) -> Result<(FcmpDigest, veylith_crypto::pq_kem::HybridKemPublicKey), String> {
+        if let Ok(entry) = self.get_entry(target) {
+            let owner_pk = entry.pq_note_owner_pk()?;
+            let kem_pk = entry
+                .to_keypair()?
+                .hybrid_kem_public_key()
+                .ok_or_else(|| String::from("wallet entry is missing hybrid KEM keypair"))?;
+            return Ok((owner_pk, kem_pk));
+        }
+        parse_pq_private_address(target)
     }
 }

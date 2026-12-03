@@ -22,7 +22,7 @@ use veylith_crypto::{is_valid_non_identity_point, random_nonzero_scalar};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    apply_frame_cipher, compute_frame_mac, decode_wire_message, encode_wire_message,
+    apply_frame_cipher, compute_frame_mac, decode_wire_message_with_policy, encode_wire_message,
     read_exact_with_deadline, NetError, WireMessage, MAX_P2P_FRAME_BYTES, MAX_P2P_FRAME_DURATION,
     WIRE_MAC_LEN,
 };
@@ -608,6 +608,12 @@ impl ObfsBridgeStream {
 
     /// Reads, unmasks length, authenticates MAC, decrypts, and decodes a `WireMessage`.
     pub fn read_msg(&mut self) -> Result<WireMessage, NetError> {
+        self.read_msg_with_policy(false)
+    }
+
+    /// Reads, unmasks length, authenticates MAC, decrypts, and decodes a `WireMessage`, rejecting
+    /// classical v1 frames before body parsing when `pq_only` is true.
+    pub fn read_msg_with_policy(&mut self, pq_only: bool) -> Result<WireMessage, NetError> {
         let mut probe = [0u8; 1];
         match self.stream.peek(&mut probe) {
             Ok(0) => return Err(NetError::Io(String::from("peer closed connection"))),
@@ -671,6 +677,6 @@ impl ObfsBridgeStream {
                 "obfuscated bridge padding length mismatch",
             )));
         }
-        decode_wire_message(&inner[6..6 + msg_len])
+        decode_wire_message_with_policy(&inner[6..6 + msg_len], pq_only)
     }
 }

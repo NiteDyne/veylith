@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, RichText};
 use veylith_crypto::PaymentDisclosureProof;
 use veylith_desktop::{SyncNoteItem, SyncSnapshot, WalletController};
-use veylith_node::TransparentTxRecord;
+use veylith_node::{TransparentTxRecord, DEFAULT_FEE_MOTES};
 use veylith_wallet::format_vylt;
 use zeroize::Zeroize;
 
@@ -25,11 +25,23 @@ pub(crate) enum ActiveTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SendMode {
+pub(crate) enum BalanceLane {
     Private,
-    Unshield,
     Public,
-    ShieldFromPublic,
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingTransferConfirm {
+    pub(crate) from_account: String,
+    pub(crate) from_lane: BalanceLane,
+    pub(crate) to_lane: BalanceLane,
+    pub(crate) raw_target: String,
+    pub(crate) resolved_address: String,
+    pub(crate) amount_motes: u64,
+    pub(crate) fee_motes: u64,
+    pub(crate) memo: String,
+    pub(crate) memo_tag: Option<u64>,
+    pub(crate) warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,6 +193,9 @@ pub(crate) struct VeylithApp {
     pub(crate) show_register_account: bool,
     pub(crate) new_account_input: String,
 
+    pub(crate) pq_only_mode: bool,
+    pub(crate) base_fee_motes: u64,
+    pub(crate) private_address: String,
     pub(crate) balance_motes: u64,
     pub(crate) public_address: String,
     pub(crate) public_balance_motes: u64,
@@ -189,11 +204,14 @@ pub(crate) struct VeylithApp {
     pub(crate) next_round: u64,
     pub(crate) notes: Vec<SyncNoteItem>,
 
-    pub(crate) send_mode: SendMode,
+    pub(crate) send_from_lane: BalanceLane,
+    pub(crate) send_to_lane: BalanceLane,
     pub(crate) send_to_input: String,
     pub(crate) send_amount_input: String,
     pub(crate) send_memo_input: String,
     pub(crate) send_memo_tag_input: String,
+    pub(crate) pending_confirm: Option<PendingTransferConfirm>,
+    pub(crate) confirm_spend_pass: String,
 
     pub(crate) selected_receipt_leaf: Option<usize>,
     pub(crate) shared_with_input: String,
@@ -244,6 +262,9 @@ impl VeylithApp {
             active_account: None,
             show_register_account: false,
             new_account_input: String::new(),
+            pq_only_mode: true,
+            base_fee_motes: DEFAULT_FEE_MOTES,
+            private_address: String::new(),
             balance_motes: 0,
             public_address: String::new(),
             public_balance_motes: 0,
@@ -251,11 +272,14 @@ impl VeylithApp {
             public_txs: Vec::new(),
             next_round: 0,
             notes: Vec::new(),
-            send_mode: SendMode::Private,
+            send_from_lane: BalanceLane::Private,
+            send_to_lane: BalanceLane::Private,
             send_to_input: String::new(),
             send_amount_input: String::from("10"),
             send_memo_input: String::new(),
             send_memo_tag_input: String::new(),
+            pending_confirm: None,
+            confirm_spend_pass: String::new(),
             selected_receipt_leaf: None,
             shared_with_input: String::from("Support Desk"),
             receipt_text: String::new(),
@@ -270,11 +294,14 @@ impl VeylithApp {
 
     fn clear_synced_account_view(&mut self) {
         self.notes.clear();
+        self.private_address.clear();
         self.balance_motes = 0;
         self.public_address.clear();
         self.public_balance_motes = 0;
         self.public_nonce = 0;
         self.public_txs.clear();
+        self.pending_confirm = None;
+        self.confirm_spend_pass.zeroize();
     }
 
     fn refresh_controller_metadata(&mut self) {
@@ -295,6 +322,9 @@ impl VeylithApp {
 
     fn apply_snapshot(&mut self, snap: SyncSnapshot) {
         self.active_account = Some(snap.account);
+        self.pq_only_mode = snap.pq_only_mode;
+        self.base_fee_motes = snap.base_fee_motes;
+        self.private_address = snap.private_address;
         self.balance_motes = snap.balance_motes;
         self.public_address = snap.public_address;
         self.public_balance_motes = snap.public_balance_motes;
@@ -394,6 +424,8 @@ impl VeylithApp {
                     WorkerEvent::SendDone(Ok((sent_motes, _txid, snap))) => {
                         self.send_memo_input.clear();
                         self.send_memo_tag_input.clear();
+                        self.pending_confirm = None;
+                        self.confirm_spend_pass.zeroize();
                         self.apply_snapshot(snap);
                         self.tab = ActiveTab::Home;
                         self.set_status(
@@ -401,7 +433,10 @@ impl VeylithApp {
                             false,
                         );
                     }
-                    WorkerEvent::SendDone(Err(e)) => self.set_status(friendly_error(e), true),
+                    WorkerEvent::SendDone(Err(e)) => {
+                        self.confirm_spend_pass.zeroize();
+                        self.set_status(friendly_error(e), true);
+                    }
                     WorkerEvent::ProofCreated(Ok((leaf, auditor, proof))) => {
                         self.receipt_text =
                             serde_json::to_string_pretty(&proof).unwrap_or_default();
@@ -471,6 +506,7 @@ impl Drop for VeylithApp {
     fn drop(&mut self) {
         self.password_input.zeroize();
         self.confirm_password_input.zeroize();
+        self.confirm_spend_pass.zeroize();
     }
 }
 

@@ -39,8 +39,8 @@ pub(crate) use wire::{
     WIRE_MAC_LEN,
 };
 pub use wire::{
-    decode_wire_message, encode_wire_message, EncryptedPeerStream, P2pCheckpointAttestation,
-    WireMessage, MAX_P2P_FRAME_BYTES,
+    decode_wire_message, decode_wire_message_with_policy, encode_wire_message, EncryptedPeerStream,
+    P2pCheckpointAttestation, WireMessage, MAX_P2P_FRAME_BYTES,
 };
 
 /// Wire transport protocol used by `P2pNode`.
@@ -178,7 +178,7 @@ pub(crate) struct NodeInner {
     received_manifests: VecDeque<BatchManifestEntry>,
     received_attestation_base: usize,
     received_attestations: VecDeque<P2pCheckpointAttestation>,
-    pq_only_mode: bool,
+    pub(crate) pq_only_mode: Arc<AtomicBool>,
 }
 
 fn manifest_seen_key(batch_root: [u8; 32]) -> [u8; 32] {
@@ -828,6 +828,7 @@ pub struct P2pNode {
     sender: OutboundSender,
     quic: Option<Arc<quic::QuicTransport>>,
     inner: Arc<Mutex<NodeInner>>,
+    pq_only_mode: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     accept_handle: Option<std::thread::JoinHandle<()>>,
     embargo_handle: Option<std::thread::JoinHandle<()>>,
@@ -908,8 +909,12 @@ impl P2pNode {
             received_manifests: VecDeque::new(),
             received_attestation_base: 0,
             received_attestations: VecDeque::new(),
-            pq_only_mode: false,
+            pq_only_mode: Arc::new(AtomicBool::new(false)),
         }));
+        let pq_only_mode = inner
+            .lock()
+            .map(|g| Arc::clone(&g.pq_only_mode))
+            .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let inflight_outbound = Arc::new(AtomicUsize::new(0));
@@ -1042,6 +1047,7 @@ impl P2pNode {
             sender,
             quic,
             inner,
+            pq_only_mode,
             shutdown,
             accept_handle,
             embargo_handle: Some(embargo_handle),
@@ -1426,17 +1432,16 @@ impl P2pNode {
         Ok(key)
     }
 
-    /// Enables or disables `pq_only_mode` on inbound P2P gossip (rejecting classical v1 txs,
-    /// v1 DAG headers, v1 classical onions, and classical Schnorr checkpoint attestations).
-    pub fn set_pq_only_mode(&self, enabled: bool) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.pq_only_mode = enabled;
-        }
+    /// Permanently enables irreversible `pq_only_mode` on this P2P node, rejecting classical v1
+    /// transactions, v1 DAG headers, v1 classical onions, and classical Schnorr checkpoint
+    /// attestations at frame decode (byte 0/1) and dispatch.
+    pub fn enable_pq_only_mode(&self) {
+        self.pq_only_mode.store(true, Ordering::Release);
     }
 
     /// Returns whether `pq_only_mode` is active on this P2P node.
     pub fn is_pq_only_mode(&self) -> bool {
-        self.inner.lock().map(|g| g.pq_only_mode).unwrap_or(false)
+        self.pq_only_mode.load(Ordering::Acquire)
     }
 
     /// Rebroadcasts locally signed checkpoint attestations to currently connected non-banned peers.
@@ -1601,7 +1606,10 @@ pub(crate) fn dispatch_inbound_wire_message(
     inner: &Arc<Mutex<NodeInner>>,
     sender: &OutboundSender,
 ) -> bool {
-    let pq_only = inner.lock().map(|g| g.pq_only_mode).unwrap_or(false);
+    let pq_only = inner
+        .lock()
+        .map(|g| g.pq_only_mode.load(Ordering::Acquire))
+        .unwrap_or(false);
     match msg {
         WireMessage::TxStem(tx_box) => {
             let tx = *tx_box;
@@ -1991,10 +1999,10 @@ enum InboundStream {
 }
 
 impl InboundStream {
-    fn read_msg(&mut self) -> Result<WireMessage, NetError> {
+    fn read_msg_with_policy(&mut self, pq_only: bool) -> Result<WireMessage, NetError> {
         match self {
-            Self::Tcp(s) => s.read_msg(),
-            Self::Obfs(s) => s.read_msg(),
+            Self::Tcp(s) => s.read_msg_with_policy(pq_only),
+            Self::Obfs(s) => s.read_msg_with_policy(pq_only),
         }
     }
 }
@@ -2175,6 +2183,10 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
         }
         Err(_) => return,
     };
+    let pq_only_flag = inner
+        .lock()
+        .map(|g| Arc::clone(&g.pq_only_mode))
+        .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
     let mut last_activity = Instant::now();
     let mut consecutive_timeouts = 0usize;
     let mut consecutive_noops = 0u32;
@@ -2192,7 +2204,8 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
             break;
         }
 
-        let msg = match encrypted.read_msg() {
+        let pq_only = pq_only_flag.load(Ordering::Acquire);
+        let msg = match encrypted.read_msg_with_policy(pq_only) {
             Ok(m) => {
                 consecutive_timeouts = 0;
                 m
