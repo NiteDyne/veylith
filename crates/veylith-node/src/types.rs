@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use veylith_consensus::DagHeader;
 use veylith_crypto::{parse_stealth_address, MerkleProof, PaymentDisclosureProof, StealthAddress};
-use veylith_ledger::{LedgerSnapshot, ShieldedOutput};
+use veylith_ledger::{IndexedPqOutput, LedgerSnapshot, ShieldedOutput};
 use veylith_net::BridgeTicket;
 /// Runtime mode controlling whether demo key-holding endpoints are exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +173,10 @@ pub struct NodeStateResponse {
     pub spent_nullifiers: Vec<String>,
     pub transparent_pool_motes: u64,
     pub shielded_pool_motes: u64,
+    #[serde(default)]
+    pub pq_shielded_pool_motes: u64,
+    #[serde(default)]
+    pub pq_only_mode: bool,
     pub burned_fees_motes: u64,
     pub total_slashed_motes: u64,
     #[serde(default)]
@@ -239,12 +243,18 @@ pub struct CheckpointStateSummary {
     pub last_wave_cert: Option<WaveCertSummary>,
 }
 
-/// Validator Schnorr attestation binding a `CheckpointSyncBundle` digest to a committee member.
+/// Validator attestation (classical Schnorr or post-quantum `ML-DSA-65`) binding a
+/// `CheckpointSyncBundle` digest to a committee member.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointAttestation {
     pub validator_burn_commitment: [u8; 32],
     pub sig_r: [u8; 32],
     pub sig_s: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig: Option<(
+        Box<veylith_crypto::MlDsa65PublicKey>,
+        Box<veylith_crypto::MlDsa65Signature>,
+    )>,
 }
 
 /// Authenticated state snapshot bundle served by `GET /api/checkpoint` for bounded catch-up sync.
@@ -283,6 +293,20 @@ pub struct NotesResponse {
     pub anchor_root: String,
     pub spent_nullifiers: Vec<String>,
     pub outputs: Vec<CommittedOutputDto>,
+    #[serde(default)]
+    pub from_leaf: usize,
+    #[serde(default)]
+    pub total_outputs: usize,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Paginated response returned by `GET /api/pq_notes` for `VeyNote v2` wallet scanning and FCMP syncing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqNotesResponse {
+    pub fcmp_root: [u64; 4],
+    pub spent_pq_nullifiers: Vec<[u64; 4]>,
+    pub outputs: Vec<IndexedPqOutput>,
     #[serde(default)]
     pub from_leaf: usize,
     #[serde(default)]

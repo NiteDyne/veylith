@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
+use veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
 use veylith_crypto::pq_kem::HybridKemCiphertext;
+use veylith_crypto::pq_sig::{MlDsa65PublicKey, MlDsa65Signature};
 use veylith_crypto::{
     hash32, is_valid_non_identity_point, AssetId, DomainHasher, EncryptedMemo, ExcessSchnorrProof,
     MerkleProof, OneTimeOutput, RangeProof64, RingSpendProof, RoundTrapdoorSig, SpendAuthProof,
     ValueCommitment, MEMO_PLAINTEXT_LEN,
 };
+use veylith_prover::{FcmpDigest, NoteV2TransferProof};
 
 use crate::{codec, LedgerError};
 
@@ -491,10 +494,12 @@ pub fn compute_shield_tx_binding(
 
 /// Canonical transaction cryptographic suite version 1 (Ristretto255 + Bulletproofs + Triptych).
 pub const TX_CRYPTO_SUITE_V1: u8 = 0x01;
+/// Canonical transaction cryptographic suite version 2 (FIPS 204 `ML-DSA-65` + `VeyNote v2` FRI-STARK).
+pub const TX_CRYPTO_SUITE_V2_PQ: u8 = 0x02;
 
 /// Returns `true` if `suite` is an active supported transaction cryptographic suite.
 pub fn is_supported_tx_suite(suite: u8) -> bool {
-    suite == TX_CRYPTO_SUITE_V1
+    suite == TX_CRYPTO_SUITE_V1 || suite == TX_CRYPTO_SUITE_V2_PQ
 }
 
 /// Validates an explicit transaction cryptographic suite identifier.
@@ -504,6 +509,139 @@ pub fn validate_tx_suite(suite: u8) -> Result<(), LedgerError> {
     } else {
         Err(LedgerError::UnsupportedCryptoSuite(suite))
     }
+}
+
+/// Post-quantum `VeyNote v2` shielded output stored in the Goldilocks Poseidon2 `FcmpTree`.
+///
+/// Carries zero elliptic-curve commitments or Bulletproofs: note value range (`< 2^59`) and
+/// commitment preimage integrity are proven inside `NoteV2TransferProof`, while `(kem_ct, memo)`
+/// deliver the encrypted opening to the recipient under `X25519 + ML-KEM-768`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqShieldedOutput {
+    pub note_commitment: FcmpDigest,
+    pub kem_ct: HybridKemCiphertext,
+    pub memo: EncryptedMemo,
+}
+
+impl PqShieldedOutput {
+    /// Verifies canonical Goldilocks limbs on `note_commitment` and fixed padded memo length.
+    pub fn verify_integrity(&self) -> Result<(), LedgerError> {
+        if self
+            .note_commitment
+            .iter()
+            .any(|&v| v >= GOLDILOCKS_MODULUS)
+        {
+            return Err(LedgerError::InvalidNoteCommitment);
+        }
+        if self.memo.ciphertext.len() != MEMO_PLAINTEXT_LEN {
+            return Err(LedgerError::InvalidMemo);
+        }
+        Ok(())
+    }
+}
+
+/// On-chain `VeyNote v2` output recorded along with its zero-based `FcmpTree` leaf index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedPqOutput {
+    pub leaf_index: usize,
+    pub output: PqShieldedOutput,
+}
+
+/// Computes the canonical 32-byte payload signed by `ML-DSA-65` consensus DAG headers (`suite = 2`)
+/// and verified by `VeyTx::PqSlash`.
+pub fn dag_header_mldsa_sign_payload(epoch: u64, round: u64, digest: &[u8; 32]) -> [u8; 32] {
+    hash32(
+        b"veylith.dag.header.mldsa.v2",
+        &[&epoch.to_le_bytes(), &round.to_le_bytes(), digest],
+    )
+}
+
+fn feed_fcmp_digest(hasher: &mut DomainHasher, d: &FcmpDigest) {
+    let mut buf = [0u8; 32];
+    for (i, &limb) in d.iter().enumerate() {
+        buf[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    hasher.update_part(&buf);
+}
+
+fn feed_pq_outputs(hasher: &mut DomainHasher, outputs: &[PqShieldedOutput]) {
+    hasher.update_part(&(outputs.len() as u64).to_le_bytes());
+    for out in outputs {
+        feed_fcmp_digest(hasher, &out.note_commitment);
+        hasher.update_part(&out.kem_ct.to_byte_array());
+        hasher.update_part(&out.memo.digest());
+    }
+}
+
+/// Computes the canonical binding digest signed by `VeyTx::PqTransparent` (`ML-DSA-65`).
+pub fn compute_pq_transparent_tx_binding(
+    from_account_id: &[u8; 32],
+    nonce: u64,
+    outputs: &[TransparentOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 4usize.saturating_add(outputs.len().saturating_mul(4));
+    let mut hasher = DomainHasher::new(b"veylith.tx.pq_transparent.v2", part_count);
+    hasher.update_part(from_account_id);
+    hasher.update_part(&nonce.to_le_bytes());
+    hasher.update_part(&fee_motes.to_le_bytes());
+    feed_transparent_outputs(&mut hasher, outputs);
+    hasher.finalize32()
+}
+
+/// Computes the canonical binding digest signed by `VeyTx::PqShield` (`ML-DSA-65` + STARK `tx_binding_digest`).
+pub fn compute_pq_shield_tx_binding(
+    anchor_root: &FcmpDigest,
+    from_account_id: &[u8; 32],
+    nonce: u64,
+    transparent_in_motes: u64,
+    outputs: &[PqShieldedOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 7usize.saturating_add(outputs.len().saturating_mul(3));
+    let mut hasher = DomainHasher::new(b"veylith.tx.pq_shield.v2", part_count);
+    hasher.update_part(&[8u8]);
+    feed_fcmp_digest(&mut hasher, anchor_root);
+    hasher.update_part(from_account_id);
+    hasher.update_part(&nonce.to_le_bytes());
+    hasher.update_part(&transparent_in_motes.to_le_bytes());
+    hasher.update_part(&fee_motes.to_le_bytes());
+    feed_pq_outputs(&mut hasher, outputs);
+    hasher.finalize32()
+}
+
+/// Computes the canonical binding digest bound into `VeyTx::PqShielded` (`VeyNote v2` STARK).
+pub fn compute_pq_shielded_tx_binding(
+    anchor_root: &FcmpDigest,
+    outputs: &[PqShieldedOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 4usize.saturating_add(outputs.len().saturating_mul(3));
+    let mut hasher = DomainHasher::new(b"veylith.tx.pq_shielded.v2", part_count);
+    hasher.update_part(&[9u8]);
+    feed_fcmp_digest(&mut hasher, anchor_root);
+    hasher.update_part(&fee_motes.to_le_bytes());
+    feed_pq_outputs(&mut hasher, outputs);
+    hasher.finalize32()
+}
+
+/// Computes the canonical binding digest bound into `VeyTx::PqUnshield` (`VeyNote v2` STARK).
+pub fn compute_pq_unshield_tx_binding(
+    anchor_root: &FcmpDigest,
+    shielded_change: &[PqShieldedOutput],
+    transparent_outputs: &[TransparentOutput],
+    fee_motes: u64,
+) -> [u8; 32] {
+    let part_count = 5usize
+        .saturating_add(shielded_change.len().saturating_mul(3))
+        .saturating_add(transparent_outputs.len().saturating_mul(4));
+    let mut hasher = DomainHasher::new(b"veylith.tx.pq_unshield.v2", part_count);
+    hasher.update_part(&[10u8]);
+    feed_fcmp_digest(&mut hasher, anchor_root);
+    hasher.update_part(&fee_motes.to_le_bytes());
+    feed_pq_outputs(&mut hasher, shielded_change);
+    feed_transparent_outputs(&mut hasher, transparent_outputs);
+    hasher.finalize32()
 }
 
 /// Canonical VeyTx variants.
@@ -574,6 +712,51 @@ pub enum VeyTx {
         sig_r: [u8; 32],
         sig_s: [u8; 32],
     },
+    /// Post-quantum FIPS 204 `ML-DSA-65` public / exchange account transfer (`t -> t`, `VYLTP...` suite v2).
+    PqTransparent {
+        from_pubkey: Box<MlDsa65PublicKey>,
+        nonce: u64,
+        outputs: Vec<TransparentOutput>,
+        fee_motes: u64,
+        signature: Box<MlDsa65Signature>,
+    },
+    /// Post-quantum deposit from an `ML-DSA-65` public account into `VeyNote v2` shielded notes (`t -> z_pq`).
+    PqShield {
+        anchor_root: FcmpDigest,
+        from_pubkey: Box<MlDsa65PublicKey>,
+        nonce: u64,
+        transparent_in_motes: u64,
+        outputs: Vec<PqShieldedOutput>,
+        fee_motes: u64,
+        proof: Box<NoteV2TransferProof>,
+        signature: Box<MlDsa65Signature>,
+    },
+    /// Pure post-quantum `VeyNote v2` private shielded transfer (`z_pq -> z_pq`, FRI-STARK only).
+    PqShielded {
+        anchor_root: FcmpDigest,
+        outputs: Vec<PqShieldedOutput>,
+        fee_motes: u64,
+        proof: Box<NoteV2TransferProof>,
+    },
+    /// Pure post-quantum withdrawal from `VeyNote v2` notes to public `VYLTP...` accounts (`z_pq -> t`).
+    PqUnshield {
+        anchor_root: FcmpDigest,
+        shielded_change: Vec<PqShieldedOutput>,
+        transparent_outputs: Vec<TransparentOutput>,
+        fee_motes: u64,
+        proof: Box<NoteV2TransferProof>,
+    },
+    /// Direct post-quantum `ML-DSA-65` double-sign equivocation slash proof (`digest_a < digest_b`).
+    PqSlash {
+        validator_id: [u8; 32],
+        pq_pubkey: Box<MlDsa65PublicKey>,
+        epoch: u64,
+        round: u64,
+        digest_a: [u8; 32],
+        sig_a: Box<MlDsa65Signature>,
+        digest_b: [u8; 32],
+        sig_b: Box<MlDsa65Signature>,
+    },
 }
 
 impl VeyTx {
@@ -587,6 +770,11 @@ impl VeyTx {
             | Self::Transparent { .. }
             | Self::Unshield { .. }
             | Self::Shield { .. } => TX_CRYPTO_SUITE_V1,
+            Self::PqTransparent { .. }
+            | Self::PqShield { .. }
+            | Self::PqShielded { .. }
+            | Self::PqUnshield { .. }
+            | Self::PqSlash { .. } => TX_CRYPTO_SUITE_V2_PQ,
         }
     }
 
@@ -710,6 +898,57 @@ impl VeyTx {
                     *fee_motes,
                 ))
             }
+            Self::PqTransparent {
+                from_pubkey,
+                nonce,
+                outputs,
+                fee_motes,
+                ..
+            } => Some(compute_pq_transparent_tx_binding(
+                &from_pubkey.account_id(),
+                *nonce,
+                outputs,
+                *fee_motes,
+            )),
+            Self::PqShield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                transparent_in_motes,
+                outputs,
+                fee_motes,
+                ..
+            } => Some(compute_pq_shield_tx_binding(
+                anchor_root,
+                &from_pubkey.account_id(),
+                *nonce,
+                *transparent_in_motes,
+                outputs,
+                *fee_motes,
+            )),
+            Self::PqShielded {
+                anchor_root,
+                outputs,
+                fee_motes,
+                ..
+            } => Some(compute_pq_shielded_tx_binding(
+                anchor_root,
+                outputs,
+                *fee_motes,
+            )),
+            Self::PqUnshield {
+                anchor_root,
+                shielded_change,
+                transparent_outputs,
+                fee_motes,
+                ..
+            } => Some(compute_pq_unshield_tx_binding(
+                anchor_root,
+                shielded_change,
+                transparent_outputs,
+                *fee_motes,
+            )),
+            Self::PqSlash { .. } => None,
         }
     }
 

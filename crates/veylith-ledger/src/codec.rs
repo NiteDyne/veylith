@@ -1,10 +1,18 @@
 //! Bounded canonical binary encoding helpers reused across `veylith-ledger`, `veylith-consensus`, and `veylith-net`.
 
 use crate::*;
+use veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
 use veylith_crypto::pq_kem::{HybridKemCiphertext, HYBRID_KEM_CIPHERTEXT_LEN};
+use veylith_crypto::pq_sig::{
+    MlDsa65PublicKey, MlDsa65Signature, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
+};
 use veylith_crypto::{
     AssetId, EncryptedMemo, ExcessSchnorrProof, MerkleProof, OneTimeOutput, RangeProof64,
     RingSpendProof, RoundTrapdoorSig, SpendAuthProof, ValueCommitment,
+};
+use veylith_prover::{
+    FcmpDigest, NoteV2PublicInputs, NoteV2TransferProof, MAX_NOTE_V2_OUTPUTS, MAX_NOTE_V2_SPENDS,
+    MAX_PROOF_JSON_BYTES,
 };
 const MAX_BINARY_MEMO_BYTES: usize = 4096;
 const MAX_MERKLE_PROOF_DEPTH: usize = 63;
@@ -723,7 +731,226 @@ pub fn write_tx(w: &mut BinWriter, tx: &VeyTx) {
             w.write_bytes32(sig_r);
             w.write_bytes32(sig_s);
         }
+        VeyTx::PqTransparent {
+            from_pubkey,
+            nonce,
+            outputs,
+            fee_motes,
+            signature,
+        } => {
+            w.write_u8(7);
+            w.write_bytes(from_pubkey.as_bytes());
+            w.write_u64(*nonce);
+            w.write_u32(outputs.len() as u32);
+            for out in outputs {
+                write_transparent_output(w, out);
+            }
+            w.write_u64(*fee_motes);
+            w.write_bytes(signature.as_bytes());
+        }
+        VeyTx::PqShield {
+            anchor_root,
+            from_pubkey,
+            nonce,
+            transparent_in_motes,
+            outputs,
+            fee_motes,
+            proof,
+            signature,
+        } => {
+            w.write_u8(8);
+            write_fcmp_digest(w, anchor_root);
+            w.write_bytes(from_pubkey.as_bytes());
+            w.write_u64(*nonce);
+            w.write_u64(*transparent_in_motes);
+            w.write_u32(outputs.len() as u32);
+            for out in outputs {
+                write_pq_output(w, out);
+            }
+            w.write_u64(*fee_motes);
+            write_note_v2_proof(w, proof);
+            w.write_bytes(signature.as_bytes());
+        }
+        VeyTx::PqShielded {
+            anchor_root,
+            outputs,
+            fee_motes,
+            proof,
+        } => {
+            w.write_u8(9);
+            write_fcmp_digest(w, anchor_root);
+            w.write_u32(outputs.len() as u32);
+            for out in outputs {
+                write_pq_output(w, out);
+            }
+            w.write_u64(*fee_motes);
+            write_note_v2_proof(w, proof);
+        }
+        VeyTx::PqUnshield {
+            anchor_root,
+            shielded_change,
+            transparent_outputs,
+            fee_motes,
+            proof,
+        } => {
+            w.write_u8(10);
+            write_fcmp_digest(w, anchor_root);
+            w.write_u32(shielded_change.len() as u32);
+            for out in shielded_change {
+                write_pq_output(w, out);
+            }
+            w.write_u32(transparent_outputs.len() as u32);
+            for out in transparent_outputs {
+                write_transparent_output(w, out);
+            }
+            w.write_u64(*fee_motes);
+            write_note_v2_proof(w, proof);
+        }
+        VeyTx::PqSlash {
+            validator_id,
+            pq_pubkey,
+            epoch,
+            round,
+            digest_a,
+            sig_a,
+            digest_b,
+            sig_b,
+        } => {
+            w.write_u8(11);
+            w.write_bytes32(validator_id);
+            w.write_bytes(pq_pubkey.as_bytes());
+            w.write_u64(*epoch);
+            w.write_u64(*round);
+            w.write_bytes32(digest_a);
+            w.write_bytes(sig_a.as_bytes());
+            w.write_bytes32(digest_b);
+            w.write_bytes(sig_b.as_bytes());
+        }
     }
+}
+
+pub fn write_fcmp_digest(w: &mut BinWriter, d: &FcmpDigest) {
+    for &limb in d {
+        w.write_u64(limb);
+    }
+}
+
+pub fn read_fcmp_digest(r: &mut BinReader<'_>) -> Result<FcmpDigest, LedgerError> {
+    let mut out = [0u64; 4];
+    for limb in &mut out {
+        let v = r.read_u64()?;
+        if v >= GOLDILOCKS_MODULUS {
+            return Err(LedgerError::CorruptSnapshot(
+                "non-canonical Goldilocks limb in FcmpDigest",
+            ));
+        }
+        *limb = v;
+    }
+    Ok(out)
+}
+
+pub fn write_pq_output(w: &mut BinWriter, out: &PqShieldedOutput) {
+    write_fcmp_digest(w, &out.note_commitment);
+    let ct_raw = out.kem_ct.to_byte_array();
+    w.write_bytes(&ct_raw);
+    w.write_bytes(&out.memo.ciphertext);
+    w.write_bytes32(&out.memo.tag);
+}
+
+pub fn read_pq_output(r: &mut BinReader<'_>) -> Result<PqShieldedOutput, LedgerError> {
+    let note_commitment = read_fcmp_digest(r)?;
+    let ct_bytes = r.read_bytes(HYBRID_KEM_CIPHERTEXT_LEN)?;
+    let kem_ct = HybridKemCiphertext::from_bytes(&ct_bytes)
+        .map_err(|_| LedgerError::CorruptSnapshot("invalid PQ shielded output KEM ciphertext"))?;
+    let ciphertext = r.read_bytes(MAX_BINARY_MEMO_BYTES)?;
+    let tag = r.read_bytes32()?;
+    Ok(PqShieldedOutput {
+        note_commitment,
+        kem_ct,
+        memo: EncryptedMemo { ciphertext, tag },
+    })
+}
+
+fn write_note_v2_proof(w: &mut BinWriter, proof: &NoteV2TransferProof) {
+    let pi = &proof.public_inputs;
+    write_fcmp_digest(w, &pi.fcmp_root);
+    write_fcmp_digest(w, &pi.init_nf_digest);
+    write_fcmp_digest(w, &pi.final_nf_digest);
+    write_fcmp_digest(w, &pi.init_out_digest);
+    write_fcmp_digest(w, &pi.final_out_digest);
+    w.write_u64(pi.transparent_in_motes);
+    w.write_u64(pi.transparent_out_motes);
+    w.write_u64(pi.fee_motes);
+    w.write_u64(pi.spend_count);
+    w.write_u64(pi.output_count);
+    write_fcmp_digest(w, &pi.tx_binding_digest);
+    w.write_u32(pi.trace_rows as u32);
+    w.write_u32(proof.nullifiers.len() as u32);
+    for nf in &proof.nullifiers {
+        write_fcmp_digest(w, nf);
+    }
+    w.write_u32(proof.output_commitments.len() as u32);
+    for cm in &proof.output_commitments {
+        write_fcmp_digest(w, cm);
+    }
+    w.write_bytes(&proof.proof_json);
+}
+
+fn read_note_v2_proof(r: &mut BinReader<'_>) -> Result<NoteV2TransferProof, LedgerError> {
+    let fcmp_root = read_fcmp_digest(r)?;
+    let init_nf_digest = read_fcmp_digest(r)?;
+    let final_nf_digest = read_fcmp_digest(r)?;
+    let init_out_digest = read_fcmp_digest(r)?;
+    let final_out_digest = read_fcmp_digest(r)?;
+    let transparent_in_motes = r.read_u64()?;
+    let transparent_out_motes = r.read_u64()?;
+    let fee_motes = r.read_u64()?;
+    let spend_count = r.read_u64()?;
+    let output_count = r.read_u64()?;
+    let tx_binding_digest = read_fcmp_digest(r)?;
+    let trace_rows = r.read_u32()? as usize;
+    let nf_len = r.read_len(MAX_NOTE_V2_SPENDS)?;
+    let mut nullifiers = Vec::with_capacity(nf_len);
+    for _ in 0..nf_len {
+        nullifiers.push(read_fcmp_digest(r)?);
+    }
+    let out_len = r.read_len(MAX_NOTE_V2_OUTPUTS)?;
+    let mut output_commitments = Vec::with_capacity(out_len);
+    for _ in 0..out_len {
+        output_commitments.push(read_fcmp_digest(r)?);
+    }
+    let proof_json = r.read_bytes(MAX_PROOF_JSON_BYTES)?;
+    Ok(NoteV2TransferProof {
+        public_inputs: NoteV2PublicInputs {
+            fcmp_root,
+            init_nf_digest,
+            final_nf_digest,
+            init_out_digest,
+            final_out_digest,
+            transparent_in_motes,
+            transparent_out_motes,
+            fee_motes,
+            spend_count,
+            output_count,
+            tx_binding_digest,
+            trace_rows,
+        },
+        nullifiers,
+        output_commitments,
+        proof_json,
+    })
+}
+
+fn read_mldsa_pk(r: &mut BinReader<'_>) -> Result<MlDsa65PublicKey, LedgerError> {
+    let bytes = r.read_bytes(MLDSA65_PUBLIC_KEY_LEN)?;
+    MlDsa65PublicKey::from_bytes(&bytes)
+        .map_err(|_| LedgerError::CorruptSnapshot("invalid ML-DSA-65 public key"))
+}
+
+fn read_mldsa_sig(r: &mut BinReader<'_>) -> Result<MlDsa65Signature, LedgerError> {
+    let bytes = r.read_bytes(MLDSA65_SIGNATURE_LEN)?;
+    MlDsa65Signature::from_bytes(&bytes)
+        .map_err(|_| LedgerError::CorruptSnapshot("invalid ML-DSA-65 signature"))
 }
 
 pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
@@ -882,6 +1109,106 @@ pub fn read_tx(r: &mut BinReader<'_>) -> Result<VeyTx, LedgerError> {
                 excess_proof: ExcessSchnorrProof { r_point, s_scalar },
                 sig_r,
                 sig_s,
+            })
+        }
+        7 => {
+            let from_pubkey = Box::new(read_mldsa_pk(r)?);
+            let nonce = r.read_u64()?;
+            let out_len = r.read_len(MAX_TX_OUTPUTS)?;
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 41));
+            for _ in 0..out_len {
+                outputs.push(read_transparent_output(r)?);
+            }
+            let fee_motes = r.read_u64()?;
+            let signature = Box::new(read_mldsa_sig(r)?);
+            Ok(VeyTx::PqTransparent {
+                from_pubkey,
+                nonce,
+                outputs,
+                fee_motes,
+                signature,
+            })
+        }
+        8 => {
+            let anchor_root = read_fcmp_digest(r)?;
+            let from_pubkey = Box::new(read_mldsa_pk(r)?);
+            let nonce = r.read_u64()?;
+            let transparent_in_motes = r.read_u64()?;
+            let out_len = r.read_len(MAX_NOTE_V2_OUTPUTS)?;
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 1_200));
+            for _ in 0..out_len {
+                outputs.push(read_pq_output(r)?);
+            }
+            let fee_motes = r.read_u64()?;
+            let proof = Box::new(read_note_v2_proof(r)?);
+            let signature = Box::new(read_mldsa_sig(r)?);
+            Ok(VeyTx::PqShield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                transparent_in_motes,
+                outputs,
+                fee_motes,
+                proof,
+                signature,
+            })
+        }
+        9 => {
+            let anchor_root = read_fcmp_digest(r)?;
+            let out_len = r.read_len(MAX_NOTE_V2_OUTPUTS)?;
+            let mut outputs = Vec::with_capacity(r.bounded_cap(out_len, 1_200));
+            for _ in 0..out_len {
+                outputs.push(read_pq_output(r)?);
+            }
+            let fee_motes = r.read_u64()?;
+            let proof = Box::new(read_note_v2_proof(r)?);
+            Ok(VeyTx::PqShielded {
+                anchor_root,
+                outputs,
+                fee_motes,
+                proof,
+            })
+        }
+        10 => {
+            let anchor_root = read_fcmp_digest(r)?;
+            let chg_len = r.read_len(MAX_NOTE_V2_OUTPUTS)?;
+            let mut shielded_change = Vec::with_capacity(r.bounded_cap(chg_len, 1_200));
+            for _ in 0..chg_len {
+                shielded_change.push(read_pq_output(r)?);
+            }
+            let out_len = r.read_len(MAX_TX_OUTPUTS)?;
+            let mut transparent_outputs = Vec::with_capacity(r.bounded_cap(out_len, 41));
+            for _ in 0..out_len {
+                transparent_outputs.push(read_transparent_output(r)?);
+            }
+            let fee_motes = r.read_u64()?;
+            let proof = Box::new(read_note_v2_proof(r)?);
+            Ok(VeyTx::PqUnshield {
+                anchor_root,
+                shielded_change,
+                transparent_outputs,
+                fee_motes,
+                proof,
+            })
+        }
+        11 => {
+            let validator_id = r.read_bytes32()?;
+            let pq_pubkey = Box::new(read_mldsa_pk(r)?);
+            let epoch = r.read_u64()?;
+            let round = r.read_u64()?;
+            let digest_a = r.read_bytes32()?;
+            let sig_a = Box::new(read_mldsa_sig(r)?);
+            let digest_b = r.read_bytes32()?;
+            let sig_b = Box::new(read_mldsa_sig(r)?);
+            Ok(VeyTx::PqSlash {
+                validator_id,
+                pq_pubkey,
+                epoch,
+                round,
+                digest_a,
+                sig_a,
+                digest_b,
+                sig_b,
             })
         }
         _ => Err(LedgerError::CorruptSnapshot("unknown binary VeyTx tag")),

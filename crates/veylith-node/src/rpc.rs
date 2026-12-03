@@ -125,7 +125,7 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 pub fn node_route_max_body_bytes(path: &str) -> usize {
     match path {
         "/api/tx/batch" => MAX_HTTP_BODY_BYTES,
-        "/api/tx" => 512 * 1024,
+        "/api/tx" => 2 * 1024 * 1024,
         "/api/onion" => 64 * 1024,
         "/api/verify_disclosure" | "/api/demo/verify_disclosure" => 32 * 1024,
         _ => 16 * 1024,
@@ -226,6 +226,38 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
                 return RpcReply::poisoned_lock();
             };
             RpcReply::json_ok(&guard.notes_snapshot_range(from_leaf, limit))
+        }
+        "/api/pq_notes" => {
+            let from_leaf = match query_param(query, "from_leaf") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return RpcReply::json_err(
+                            400,
+                            "400 Bad Request",
+                            "invalid from_leaf query parameter",
+                        );
+                    }
+                },
+                None => 0,
+            };
+            let limit = match query_param(query, "limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        return RpcReply::json_err(
+                            400,
+                            "400 Bad Request",
+                            "invalid limit query parameter",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let Ok(guard) = engine.read() else {
+                return RpcReply::poisoned_lock();
+            };
+            RpcReply::json_ok(&guard.pq_notes_snapshot_range(from_leaf, limit))
         }
         "/api/proof" => {
             let Some(leaf_index) = query_param(query, "leaf_index").and_then(|s| s.parse().ok())
@@ -343,6 +375,8 @@ fn tx_verify_weight(tx: &VeyTx) -> usize {
             .max(1),
         VeyTx::Shield { outputs, .. } => outputs.len().max(1),
         VeyTx::Transparent { .. } | VeyTx::Slash { .. } => 1,
+        VeyTx::PqTransparent { .. } | VeyTx::PqSlash { .. } => 2,
+        VeyTx::PqShield { .. } | VeyTx::PqShielded { .. } | VeyTx::PqUnshield { .. } => 8,
     }
 }
 
@@ -555,14 +589,18 @@ fn handle_post_tx_batch(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>
 
 fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -> RpcReply {
     let requester_key = requester_ip_key(req);
-    let (onion_key, p2p_opt) = {
+    let (onion_key, p2p_opt, pq_only) = {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
         if let Err((status, msg)) = guard.check_onion_rate_limit(&requester_key) {
             return RpcReply::from_engine_err(status, msg);
         }
-        (guard.active_onion_keypair(), guard.p2p_node())
+        (
+            guard.active_onion_keypair(),
+            guard.p2p_node(),
+            guard.is_pq_only_mode(),
+        )
     };
 
     if !is_binary_content_type(req) {
@@ -582,6 +620,13 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
             );
         }
     };
+    if pq_only && packet.version < veylith_crypto::onion::ONION_VERSION_PQ {
+        return RpcReply::json_err(
+            400,
+            "400 Bad Request",
+            "classical v1 onion packets are disabled under pq_only_mode",
+        );
+    }
 
     let peel_result = match peel_onion_packet(&onion_key, &packet) {
         Ok(res) => res,

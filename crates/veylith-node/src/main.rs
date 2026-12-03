@@ -20,9 +20,9 @@ use veylith_net::{
 };
 use veylith_node::http::{HttpServerOptions, TlsServerConfig};
 use veylith_node::{
-    load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_validator_keys,
-    parse_faucet_secret_hex, random_os_seed, run_http_server_with_options, try_spawn_p2p_sync_loop,
-    NodeConfig, NodeEngine, NodeMode,
+    load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_pq_validator_keys,
+    load_or_generate_validator_keys, parse_faucet_secret_hex, random_os_seed,
+    run_http_server_with_options, try_spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
 use zeroize::Zeroizing;
@@ -57,6 +57,7 @@ struct NodeCliConfig {
     tls_key: Option<PathBuf>,
     tls_self_signed: bool,
     allowed_hosts: Vec<String>,
+    pq_only_mode: bool,
     show_help: bool,
 }
 
@@ -90,6 +91,7 @@ fn print_usage() {
          \t--seed <u64>                    Deterministic genesis seed (default: 20261125)\n\
          \t--data-dir <path>               Optional persistent storage directory (BLAKE3-verified)\n\
          \t--storage <redb|file>           Storage backend when --data-dir is set (default: redb)\n\
+         \t--pq-only                       Reject classical v1 txs, headers, onions, and attestations\n\
          \t-h, --help                      Print this help message"
     );
 }
@@ -120,9 +122,9 @@ fn parse_faucet_pubkey_arg(raw: &str) -> Result<[u8; 32], String> {
             format!("invalid --faucet-pubkey '{trimmed}': expected VYLTP... or 64-char hex")
         })?
     };
-    if !is_valid_non_identity_point(&pk) {
+    if !veylith_crypto::is_valid_account_or_validator_id(&pk) {
         return Err(String::from(
-            "invalid --faucet-pubkey: non-canonical or identity point",
+            "invalid --faucet-pubkey: non-canonical or identity account key",
         ));
     }
     Ok(pk)
@@ -153,6 +155,7 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         tls_key: None,
         tls_self_signed: false,
         allowed_hosts: Vec::new(),
+        pq_only_mode: false,
         show_help: false,
     };
 
@@ -162,6 +165,9 @@ fn parse_args() -> Result<NodeCliConfig, String> {
             "-h" | "--help" => {
                 cfg.show_help = true;
                 return Ok(cfg);
+            }
+            "--pq-only" => {
+                cfg.pq_only_mode = true;
             }
             "--mode" => {
                 let raw = args
@@ -524,6 +530,14 @@ fn main() -> ExitCode {
                 .map(|_| TrapdoorValidatorKey::generate(&mut rng))
                 .collect())
         };
+        let pq_validators = if !cfg.explicit_seed {
+            load_or_generate_pq_validator_keys(cfg.data_dir.as_deref())
+        } else {
+            let mut pq_rng = DeterministicRng::from_seed(cfg.seed ^ 0x5051_5641_4C5F_4B45);
+            Ok((0..4)
+                .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut pq_rng))
+                .collect())
+        };
         let faucet_pair: Result<(Option<_>, Option<[u8; 32]>), String> =
             if let Some(secret_raw) = cfg.faucet_secret.as_ref() {
                 parse_faucet_secret_hex(secret_raw).and_then(|fk| {
@@ -547,13 +561,39 @@ fn main() -> ExitCode {
             } else {
                 Ok((None, None))
             };
-        match (validators, faucet_pair) {
-            (Ok(v), Ok((fk, fpk))) => {
+        match (validators, pq_validators, faucet_pair) {
+            (Ok(v), Ok(pq_v), Ok((fk, fpk))) => {
                 testnet_faucet_pk = fpk;
-                NodeEngine::new_with_store_and_faucet(node_cfg, store, v, fk, fpk)
+                NodeEngine::new_with_store_and_faucet_pq(
+                    node_cfg,
+                    store,
+                    v,
+                    pq_v,
+                    fk,
+                    fpk,
+                    cfg.pq_only_mode,
+                )
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
         }
+    } else if cfg.pq_only_mode {
+        let mut rng = DeterministicRng::from_seed(cfg.seed);
+        let validators: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let mut pq_rng = DeterministicRng::from_seed(cfg.seed ^ 0x5051_5641_4C5F_4B45);
+        let pq_validators: Vec<veylith_crypto::MlDsa65Keypair> = (0..4)
+            .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut pq_rng))
+            .collect();
+        NodeEngine::new_with_store_and_faucet_pq(
+            node_cfg,
+            store,
+            validators,
+            pq_validators,
+            None,
+            None,
+            true,
+        )
     } else {
         NodeEngine::new_with_store_default(node_cfg, store)
     };

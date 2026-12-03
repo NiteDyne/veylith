@@ -12,9 +12,10 @@ use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use veylith_consensus::{
-    compute_batch_root, empty_batch_root, select_epoch_committee_stake_weighted,
-    BatchManifestEntry, ConsensusError, DagHeader, EpochValidator, StakeCandidate, VeyDag,
-    DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS, MAX_HEADERS_PER_AUTHOR_ROUND,
+    compute_batch_root, empty_batch_root, select_epoch_committee_pq_hash,
+    select_epoch_committee_stake_weighted, BatchManifestEntry, ConsensusError, DagHeader,
+    EpochValidator, StakeCandidate, VeyDag, DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS,
+    MAX_HEADERS_PER_AUTHOR_ROUND,
 };
 use veylith_crypto::onion::OnionKeypair;
 use veylith_crypto::pq_kem::recover_hybrid_stealth_secret;
@@ -194,14 +195,61 @@ struct BootstrappedChain {
     restored: Option<RestoredConsensusData>,
 }
 
+type CommitteeAndSchedules = (
+    Vec<EpochValidator>,
+    Vec<Option<EpochTrapdoorSchedule>>,
+    bool,
+);
+
 impl BootstrappedChain {
     fn build_committee_and_schedules(
         ledger: &LedgerState,
         epoch: u64,
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
-    ) -> Result<(Vec<EpochValidator>, Vec<Option<EpochTrapdoorSchedule>>), String> {
+        pq_validators: &[veylith_crypto::MlDsa65Keypair],
+    ) -> Result<CommitteeAndSchedules, String> {
         let has_epoch_stakes = ledger.stakes.iter().any(|s| s.epoch == epoch);
+        let epoch_uses_pq = ledger.pq_only_mode
+            || ledger
+                .stakes
+                .iter()
+                .any(|s| s.epoch == epoch && veylith_crypto::is_pq_id(&s.burn_commitment));
+        if epoch_uses_pq {
+            let mut committee = Vec::new();
+            let mut seen = HashSet::new();
+            if has_epoch_stakes {
+                for s in &ledger.stakes {
+                    if s.epoch == epoch
+                        && s.epoch_rounds == epoch_rounds
+                        && veylith_crypto::is_pq_id(&s.burn_commitment)
+                        && seen.insert(s.burn_commitment)
+                    {
+                        committee.push(EpochValidator {
+                            burn_commitment: s.burn_commitment,
+                            epoch_slope_root: s.epoch_slope_root,
+                        });
+                    }
+                }
+            } else {
+                for kp in pq_validators {
+                    let vid = kp.validator_id();
+                    let is_slashed = ledger
+                        .stakes
+                        .iter()
+                        .any(|s| s.burn_commitment == vid && s.slashed);
+                    if !is_slashed && seen.insert(vid) {
+                        committee.push(EpochValidator {
+                            burn_commitment: vid,
+                            epoch_slope_root: kp.public_key().pk_commitment(),
+                        });
+                    }
+                }
+            }
+            if !committee.is_empty() {
+                return Ok((committee, vec![None; validators.len()], true));
+            }
+        }
         let mut committee = Vec::with_capacity(validators.len());
         let mut schedules = Vec::with_capacity(validators.len());
         for v in validators {
@@ -230,13 +278,14 @@ impl BootstrappedChain {
             });
             schedules.push(if is_slashed { None } else { Some(sched) });
         }
-        Ok((committee, schedules))
+        Ok((committee, schedules, false))
     }
 
     fn from_persisted(
         persisted_ledger: LedgerState,
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
+        pq_validators: &[veylith_crypto::MlDsa65Keypair],
     ) -> Result<Self, String> {
         let last_epoch = persisted_ledger
             .stakes
@@ -244,20 +293,23 @@ impl BootstrappedChain {
             .map(|s| s.epoch)
             .max()
             .unwrap_or(1);
-        let dummy_committee: Vec<EpochValidator> = validators
-            .iter()
-            .map(|v| EpochValidator {
-                burn_commitment: v.burn_commitment,
-                epoch_slope_root: [0u8; 32],
-            })
-            .collect();
-        let dummy_dag = VeyDag::new(last_epoch, epoch_rounds, dummy_committee)
+        let (committee, schedules, is_pq) = Self::build_committee_and_schedules(
+            &persisted_ledger,
+            last_epoch,
+            epoch_rounds,
+            validators,
+            pq_validators,
+        )?;
+        let mut dag = VeyDag::new(last_epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag init failed: {e}"))?;
+        if is_pq || persisted_ledger.pq_only_mode {
+            dag.enable_pq_only_mode();
+        }
         Ok(Self {
             ledger: persisted_ledger,
-            dag: dummy_dag,
+            dag,
             epoch: last_epoch,
-            schedules: vec![None; validators.len()],
+            schedules,
             loaded_persisted: true,
             restored: None,
         })
@@ -269,6 +321,7 @@ impl BootstrappedChain {
         store: &dyn LedgerStore,
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
+        pq_validators: &[veylith_crypto::MlDsa65Keypair],
     ) -> Result<Self, String> {
         let mut state: PersistedConsensusState = serde_json::from_slice(raw_consensus)
             .map_err(|e| format!("corrupt persisted consensus state: {e}"))?;
@@ -292,11 +345,12 @@ impl BootstrappedChain {
             .unwrap_or(1);
 
         if persisted_epoch == state.epoch.saturating_add(1) && persisted_epoch > state.epoch {
-            let (committee, schedules) = Self::build_committee_and_schedules(
+            let (committee, schedules, is_pq) = Self::build_committee_and_schedules(
                 &persisted_ledger,
                 persisted_epoch,
                 epoch_rounds,
                 validators,
+                pq_validators,
             )?;
             NodeEngine::verify_stakes_match_committee(
                 &persisted_ledger,
@@ -304,8 +358,11 @@ impl BootstrappedChain {
                 epoch_rounds,
                 &committee,
             )?;
-            let dag = VeyDag::new(persisted_epoch, epoch_rounds, committee)
+            let mut dag = VeyDag::new(persisted_epoch, epoch_rounds, committee)
                 .map_err(|e| format!("dag rollover restore init failed: {e}"))?;
+            if is_pq || persisted_ledger.pq_only_mode {
+                dag.enable_pq_only_mode();
+            }
             state.epoch = persisted_epoch;
             state.epoch_rounds = epoch_rounds;
             state.next_round = 0;
@@ -350,14 +407,18 @@ impl BootstrappedChain {
             ));
         }
 
-        let (committee, schedules) = Self::build_committee_and_schedules(
+        let (committee, schedules, is_pq) = Self::build_committee_and_schedules(
             &persisted_ledger,
             state.epoch,
             epoch_rounds,
             validators,
+            pq_validators,
         )?;
         let mut dag = VeyDag::new(state.epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag restore init failed: {e}"))?;
+        if is_pq || persisted_ledger.pq_only_mode {
+            dag.enable_pq_only_mode();
+        }
         state
             .dag_headers
             .sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
@@ -416,7 +477,9 @@ impl BootstrappedChain {
     fn fresh_genesis(
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
+        pq_validators: &[veylith_crypto::MlDsa65Keypair],
         testnet_faucet_pk: Option<[u8; 32]>,
+        pq_only_mode: bool,
     ) -> Result<Self, String> {
         let mut victim_tree = MerkleAccumulator::default();
         victim_tree.append(RestitutionVault::victim_claim_leaf(
@@ -436,6 +499,39 @@ impl BootstrappedChain {
         }
 
         let epoch = 1u64;
+        if pq_only_mode {
+            ledger.enable_pq_only_mode();
+            let mut committee = Vec::with_capacity(pq_validators.len());
+            for kp in pq_validators {
+                let vid = kp.validator_id();
+                let pk_commit = kp.public_key().pk_commitment();
+                ledger
+                    .register_stake(
+                        epoch,
+                        epoch_rounds,
+                        vid,
+                        pk_commit,
+                        VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT,
+                    )
+                    .map_err(|e| format!("PQ stake register failed: {e}"))?;
+                committee.push(EpochValidator {
+                    burn_commitment: vid,
+                    epoch_slope_root: pk_commit,
+                });
+            }
+            let mut dag = VeyDag::new(epoch, epoch_rounds, committee)
+                .map_err(|e| format!("PQ dag init failed: {e}"))?;
+            dag.enable_pq_only_mode();
+            return Ok(Self {
+                ledger,
+                dag,
+                epoch,
+                schedules: vec![None; validators.len()],
+                loaded_persisted: false,
+                restored: None,
+            });
+        }
+
         let mut schedules = Vec::with_capacity(validators.len());
         let mut committee = Vec::with_capacity(validators.len());
         for v in validators {
@@ -643,6 +739,85 @@ pub fn load_or_generate_validator_keys(
     Ok(validators)
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersistedPqValidatorKeyRecord {
+    seed_hex: String,
+    validator_id_hex: String,
+}
+
+impl Drop for PersistedPqValidatorKeyRecord {
+    fn drop(&mut self) {
+        self.seed_hex.zeroize();
+    }
+}
+
+/// Loads persisted CSPRNG `ML-DSA-65` validator secrets from `<data_dir>/pq_validator_keys.secret.json`
+/// or creates fresh `OsRng` keys (`0o600` permissions on Unix).
+pub fn load_or_generate_pq_validator_keys(
+    data_dir: Option<&Path>,
+) -> Result<Vec<veylith_crypto::MlDsa65Keypair>, String> {
+    if let Some(dir) = data_dir {
+        let key_path = dir.join("pq_validator_keys.secret.json");
+        if key_path.exists() {
+            let meta = fs::metadata(&key_path)
+                .map_err(|e| format!("failed reading PQ validator key metadata: {e}"))?;
+            if meta.len() > 256 * 1024 {
+                return Err(String::from(
+                    "pq_validator_keys.secret.json exceeds maximum size",
+                ));
+            }
+            let raw = Zeroizing::new(
+                fs::read_to_string(&key_path)
+                    .map_err(|e| format!("failed reading pq_validator_keys.secret.json: {e}"))?,
+            );
+            let records: Vec<PersistedPqValidatorKeyRecord> = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid pq_validator_keys.secret.json: {e}"))?;
+            if records.len() != 4 {
+                return Err(String::from(
+                    "pq_validator_keys.secret.json must contain 4 validators",
+                ));
+            }
+            let mut out = Vec::with_capacity(4);
+            for rec in records {
+                let seed = Zeroizing::new(
+                    decode_hex32(&rec.seed_hex)
+                        .ok_or_else(|| String::from("invalid PQ validator seed_hex"))?,
+                );
+                let expected_vid = decode_hex32(&rec.validator_id_hex)
+                    .ok_or_else(|| String::from("invalid PQ validator_id_hex"))?;
+                let kp = veylith_crypto::MlDsa65Keypair::from_seed(&seed)
+                    .map_err(|e| format!("invalid PQ validator seed: {e}"))?;
+                if kp.validator_id() != expected_vid {
+                    return Err(String::from(
+                        "PQ validator_id does not match persisted ML-DSA-65 seed",
+                    ));
+                }
+                out.push(kp);
+            }
+            return Ok(out);
+        }
+    }
+
+    let validators: Vec<veylith_crypto::MlDsa65Keypair> = (0..4)
+        .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut OsRng))
+        .collect();
+    if let Some(dir) = data_dir {
+        let records: Vec<PersistedPqValidatorKeyRecord> = validators
+            .iter()
+            .map(|kp| PersistedPqValidatorKeyRecord {
+                seed_hex: encode_hex(&*kp.to_seed()),
+                validator_id_hex: encode_hex(&kp.validator_id()),
+            })
+            .collect();
+        let encoded = Zeroizing::new(
+            serde_json::to_vec_pretty(&records)
+                .map_err(|e| format!("failed serializing PQ validator keys: {e}"))?,
+        );
+        write_secret_file_0600(dir, "pq_validator_keys.secret.json", &encoded)?;
+    }
+    Ok(validators)
+}
+
 /// Generates an OS CSPRNG 64-bit routing seed for standalone node networking.
 pub fn random_os_seed() -> u64 {
     OsRng.next_u64()
@@ -711,6 +886,7 @@ pub struct NodeEngine {
     pending_remote_headers: VecDeque<DagHeader>,
     pub(crate) pending_next_epoch_headers: VecDeque<DagHeader>,
     pub(crate) validators: Vec<TrapdoorValidatorKey>,
+    pub(crate) pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
     schedules: Vec<Option<EpochTrapdoorSchedule>>,
     signed_rounds: HashMap<(u64, u64, [u8; 32]), [u8; 32]>,
     demo_wallets: Vec<(String, StealthKeypair)>,
@@ -889,8 +1065,52 @@ impl NodeEngine {
         faucet_key: Option<TransparentKeypair>,
         faucet_pubkey_override: Option<[u8; 32]>,
     ) -> Result<Self, String> {
+        let pq_validators: Vec<veylith_crypto::MlDsa65Keypair> = match config.mode {
+            NodeMode::Demo => {
+                let mut pq_rng = DeterministicRng::from_seed(config.seed ^ 0x5051_5641_4C5F_4B45);
+                (0..validators.len())
+                    .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut pq_rng))
+                    .collect()
+            }
+            NodeMode::Testnet => (0..validators.len())
+                .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut OsRng))
+                .collect(),
+        };
+        Self::new_with_store_and_faucet_pq(
+            config,
+            store,
+            validators,
+            pq_validators,
+            faucet_key,
+            faucet_pubkey_override,
+            false,
+        )
+    }
+
+    /// Boots a validator node with explicit classical and `ML-DSA-65` PQ validator keys and optional genesis `pq_only_mode`.
+    pub fn new_with_store_and_faucet_pq(
+        config: NodeConfig,
+        store: Option<Arc<dyn LedgerStore>>,
+        validators: Vec<TrapdoorValidatorKey>,
+        pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
+        faucet_key: Option<TransparentKeypair>,
+        faucet_pubkey_override: Option<[u8; 32]>,
+        pq_only_mode: bool,
+    ) -> Result<Self, String> {
         if validators.is_empty() {
             return Err(String::from("node requires at least one validator"));
+        }
+        if pq_only_mode && pq_validators.is_empty() {
+            return Err(String::from(
+                "pq_only_mode requires at least one ML-DSA-65 validator key",
+            ));
+        }
+        if !pq_validators.is_empty() && pq_validators.len() != validators.len() {
+            return Err(format!(
+                "PQ validator count {} must match committee size {}",
+                pq_validators.len(),
+                validators.len()
+            ));
         }
         if let Some(slots) = &config.validator_slots {
             for &s in slots {
@@ -936,6 +1156,7 @@ impl NodeEngine {
                 .map_err(|e| format!("failed loading persisted consensus state: {e}"))?,
             _ => None,
         };
+        let had_persisted = persisted_ledger.is_some();
         let chain = match (persisted_ledger, persisted_consensus, &store) {
             (Some(ledger), Some(raw_consensus), Some(s)) => {
                 BootstrappedChain::from_persisted_with_consensus(
@@ -944,21 +1165,35 @@ impl NodeEngine {
                     s.as_ref(),
                     epoch_rounds,
                     &validators,
+                    &pq_validators,
                 )?
             }
-            (Some(ledger), _, _) => {
-                BootstrappedChain::from_persisted(ledger, epoch_rounds, &validators)?
-            }
-            (None, _, _) => {
-                BootstrappedChain::fresh_genesis(epoch_rounds, &validators, testnet_faucet_pk)?
-            }
+            (Some(ledger), _, _) => BootstrappedChain::from_persisted(
+                ledger,
+                epoch_rounds,
+                &validators,
+                &pq_validators,
+            )?,
+            (None, _, _) => BootstrappedChain::fresh_genesis(
+                epoch_rounds,
+                &validators,
+                &pq_validators,
+                testnet_faucet_pk,
+                pq_only_mode,
+            )?,
         };
-        Self::assemble_and_warmup(config, validators, store, faucet_key, chain)
+        let mut engine =
+            Self::assemble_and_warmup(config, validators, pq_validators, store, faucet_key, chain)?;
+        if had_persisted && pq_only_mode && !engine.ledger.pq_only_mode {
+            engine.enable_pq_only_mode();
+        }
+        Ok(engine)
     }
 
     fn assemble_and_warmup(
         config: NodeConfig,
         validators: Vec<TrapdoorValidatorKey>,
+        pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
         store: Option<Arc<dyn LedgerStore>>,
         faucet_key: Option<TransparentKeypair>,
         mut chain: BootstrappedChain,
@@ -1001,6 +1236,7 @@ impl NodeEngine {
             pending_remote_headers: VecDeque::new(),
             pending_next_epoch_headers: VecDeque::new(),
             validators,
+            pq_validators,
             schedules: chain.schedules,
             signed_rounds: HashMap::new(),
             demo_wallets,
@@ -1150,9 +1386,17 @@ impl NodeEngine {
                 .copied()
                 .filter(|burn| !self.is_burn_slashed_locally(burn))
                 .collect();
-            for v in &self.validators {
-                if !self.is_burn_slashed_locally(&v.burn_commitment) {
-                    keys.insert(v.burn_commitment);
+            if !self.ledger.pq_only_mode {
+                for v in &self.validators {
+                    if !self.is_burn_slashed_locally(&v.burn_commitment) {
+                        keys.insert(v.burn_commitment);
+                    }
+                }
+            }
+            for v in &self.pq_validators {
+                let vid = v.validator_id();
+                if !self.is_burn_slashed_locally(&vid) {
+                    keys.insert(vid);
                 }
             }
             for bond in self.ledger.validator_bonds.values() {
@@ -1167,8 +1411,64 @@ impl NodeEngine {
     /// Attaches a live `veylith-net` P2P node for Dandelion++ transaction gossip.
     pub fn attach_p2p(&mut self, p2p: Arc<P2pNode>) {
         p2p.set_epoch(self.epoch);
+        p2p.set_pq_only_mode(self.ledger.pq_only_mode);
         self.p2p = Some(p2p);
         self.sync_p2p_committee_keys();
+    }
+
+    /// Enables irreversible `pq_only_mode` across ledger, consensus DAG, and attached P2P gossip,
+    /// rejecting classical v1 transactions, v1 DAG headers, v1 onions, and classical attestations.
+    ///
+    /// When activated at fresh genesis (`next_round == 0` and empty DAG), switches the active epoch
+    /// committee to `ML-DSA-65` post-quantum validators and enables `DAG_HEADER_SUITE_V2_MLDSA`.
+    pub fn enable_pq_only_mode(&mut self) {
+        self.ledger.enable_pq_only_mode();
+        if self.next_round == 0 && self.dag.headers.is_empty() && !self.pq_validators.is_empty() {
+            let mut pq_committee = Vec::with_capacity(self.pq_validators.len());
+            for kp in &self.pq_validators {
+                let vid = kp.validator_id();
+                let pk_commit = kp.public_key().pk_commitment();
+                let _ = self.ledger.register_stake(
+                    self.epoch,
+                    self.epoch_rounds,
+                    vid,
+                    pk_commit,
+                    VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT,
+                );
+                pq_committee.push(EpochValidator {
+                    burn_commitment: vid,
+                    epoch_slope_root: pk_commit,
+                });
+            }
+            if let Ok(mut pq_dag) = VeyDag::new_with_beacon(
+                self.epoch,
+                self.epoch_rounds,
+                pq_committee,
+                self.dag.epoch_beacon,
+            ) {
+                pq_dag.enable_pq_only_mode();
+                self.dag = pq_dag;
+                self.schedules = vec![None; self.validators.len()];
+                self.sync_p2p_committee_keys();
+            }
+        } else if self.dag.committee.keys().all(veylith_crypto::is_pq_id) {
+            self.dag.enable_pq_only_mode();
+        }
+        self.checkpoint_cache = None;
+        self.last_signed_checkpoint = None;
+        if let Some(ref p2p) = self.p2p {
+            p2p.set_pq_only_mode(true);
+            self.sync_p2p_committee_keys();
+        }
+        if let Some(s) = &self.store {
+            let _ = s.save_ledger(&self.ledger);
+            let _ = self.persist_consensus_checkpoint();
+        }
+    }
+
+    /// Returns whether `pq_only_mode` is active on this node.
+    pub fn is_pq_only_mode(&self) -> bool {
+        self.ledger.pq_only_mode
     }
 
     /// Configures the persistent `<data-dir>/peers.json` path updated by `spawn_p2p_sync_loop`.
@@ -1382,7 +1682,42 @@ impl NodeEngine {
             .filter(|(d, _)| *d == state_digest)
             .map(|(_, atts)| atts.as_slice());
         for idx in self.local_signer_indices() {
-            if let Some(v) = self.validators.get(idx) {
+            if self.dag.pq_only_mode {
+                if let Some(pq_v) = self.pq_validators.get(idx) {
+                    let vid = pq_v.validator_id();
+                    if !self.is_active_committee_signer(&vid) {
+                        continue;
+                    }
+                    if let Some(existing) = cached_local.and_then(|list| {
+                        list.iter()
+                            .find(|a| a.validator_burn_commitment == vid && a.pq_sig.is_some())
+                    }) {
+                        merged.insert(
+                            vid,
+                            CheckpointAttestation {
+                                validator_burn_commitment: existing.validator_burn_commitment,
+                                sig_r: existing.sig_r,
+                                sig_s: existing.sig_s,
+                                pq_sig: existing.pq_sig.clone(),
+                            },
+                        );
+                    } else if let Ok(sig) = pq_v.sign(
+                        &mut OsRng,
+                        veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
+                        &state_digest,
+                    ) {
+                        merged.insert(
+                            vid,
+                            CheckpointAttestation {
+                                validator_burn_commitment: vid,
+                                sig_r: [0u8; 32],
+                                sig_s: [0u8; 32],
+                                pq_sig: Some((Box::new(pq_v.public_key()), Box::new(sig))),
+                            },
+                        );
+                    }
+                }
+            } else if let Some(v) = self.validators.get(idx) {
                 if !self.is_active_committee_signer(&v.burn_commitment) {
                     continue;
                 }
@@ -1396,6 +1731,7 @@ impl NodeEngine {
                             validator_burn_commitment: existing.validator_burn_commitment,
                             sig_r: existing.sig_r,
                             sig_s: existing.sig_s,
+                            pq_sig: existing.pq_sig.clone(),
                         },
                     );
                 } else {
@@ -1406,6 +1742,7 @@ impl NodeEngine {
                             validator_burn_commitment: v.burn_commitment,
                             sig_r,
                             sig_s,
+                            pq_sig: None,
                         },
                     );
                 }
@@ -1445,7 +1782,27 @@ impl NodeEngine {
         }
         let mut atts = Vec::new();
         for idx in self.local_signer_indices() {
-            if let Some(v) = self.validators.get(idx) {
+            if self.dag.pq_only_mode {
+                if let Some(pq_v) = self.pq_validators.get(idx) {
+                    let vid = pq_v.validator_id();
+                    if self.is_active_committee_signer(&vid) {
+                        if let Ok(sig) = pq_v.sign(
+                            &mut OsRng,
+                            veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
+                            &state_digest,
+                        ) {
+                            atts.push(P2pCheckpointAttestation::new_pq(
+                                summary.epoch,
+                                summary.next_round,
+                                state_digest,
+                                vid,
+                                pq_v.public_key(),
+                                sig,
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(v) = self.validators.get(idx) {
                 if self.is_active_committee_signer(&v.burn_commitment) {
                     let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &state_digest);
                     atts.push(P2pCheckpointAttestation {
@@ -1455,6 +1812,7 @@ impl NodeEngine {
                         validator_burn_commitment: v.burn_commitment,
                         sig_r,
                         sig_s,
+                        pq_sig: None,
                     });
                 }
             }
@@ -1492,12 +1850,20 @@ impl NodeEngine {
                     continue;
                 }
             }
-            if !verify_checkpoint_sig(
-                &att.validator_burn_commitment,
-                &att.bundle_digest,
-                &att.sig_r,
-                &att.sig_s,
-            ) {
+            if self.ledger.pq_only_mode && att.pq_sig.is_none() {
+                continue;
+            }
+            if let Some((ref pq_pk, _)) = att.pq_sig {
+                let expected = self
+                    .dag
+                    .committee
+                    .get(&att.validator_burn_commitment)
+                    .copied();
+                if expected != Some(pq_pk.pk_commitment()) {
+                    continue;
+                }
+            }
+            if veylith_net::PreVerifyGate::preverify_checkpoint_attestation(&att).is_err() {
                 continue;
             }
             if !self
@@ -1548,6 +1914,7 @@ impl NodeEngine {
                     validator_burn_commitment: att.validator_burn_commitment,
                     sig_r: att.sig_r,
                     sig_s: att.sig_s,
+                    pq_sig: att.pq_sig,
                 });
                 accepted += 1;
             }
@@ -1673,6 +2040,11 @@ impl NodeEngine {
 
         let verified_ledger = LedgerState::from_snapshot(bundle.snapshot)
             .map_err(|e| format!("checkpoint snapshot failed ledger verification: {e}"))?;
+        if self.ledger.pq_only_mode && !verified_ledger.pq_only_mode {
+            return Err(String::from(
+                "cannot downgrade active pq_only_mode via checkpoint import",
+            ));
+        }
         if verified_ledger.accumulator.root() != bundle.summary.accumulator_root
             || verified_ledger.poseidon2_accumulator.root() != bundle.summary.poseidon2_root
         {
@@ -1693,11 +2065,12 @@ impl NodeEngine {
             ));
         }
 
-        let (committee, schedules) = BootstrappedChain::build_committee_and_schedules(
+        let (committee, schedules, is_pq) = BootstrappedChain::build_committee_and_schedules(
             &verified_ledger,
             bundle.summary.epoch,
             self.epoch_rounds,
             &self.validators,
+            &self.pq_validators,
         )?;
         Self::verify_stakes_match_committee(
             &verified_ledger,
@@ -1707,6 +2080,9 @@ impl NodeEngine {
         )?;
         let mut dag = VeyDag::new(bundle.summary.epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("checkpoint DAG init failed: {e}"))?;
+        if is_pq || verified_ledger.pq_only_mode {
+            dag.enable_pq_only_mode();
+        }
         if bundle.summary.epoch == self.epoch && dag.committee != self.dag.committee {
             return Err(String::from(
                 "same-epoch checkpoint committee mismatches trusted local committee",
@@ -1746,6 +2122,7 @@ impl NodeEngine {
         let mut seen_attestation_signers = HashSet::with_capacity(bundle.attestations.len());
         let mut local_quorum_count = 0usize;
         let mut imported_quorum_count = 0usize;
+        let require_pq = self.ledger.pq_only_mode || verified_ledger.pq_only_mode;
         for att in &bundle.attestations {
             let in_local = local_active_burns.contains(&att.validator_burn_commitment);
             let in_imported = imported_active_burns.contains(&att.validator_burn_commitment);
@@ -1759,15 +2136,68 @@ impl NodeEngine {
                     "duplicate validator attestation in checkpoint bundle",
                 ));
             }
-            if !verify_checkpoint_sig(
-                &att.validator_burn_commitment,
-                &expected_state_digest,
-                &att.sig_r,
-                &att.sig_s,
-            ) {
+            if require_pq && att.pq_sig.is_none() {
                 return Err(String::from(
-                    "invalid validator Schnorr attestation in checkpoint bundle",
+                    "classical checkpoint attestation rejected under pq_only_mode",
                 ));
+            }
+            if let Some((pq_pk, pq_sig)) = att.pq_sig.as_ref() {
+                if !veylith_crypto::is_pq_id(&att.validator_burn_commitment)
+                    || pq_pk.validator_id() != att.validator_burn_commitment
+                    || att.sig_r != [0u8; 32]
+                    || att.sig_s != [0u8; 32]
+                {
+                    return Err(String::from(
+                        "malformed PQ validator attestation in checkpoint bundle",
+                    ));
+                }
+                let expected_pk_commit = pq_pk.pk_commitment();
+                if in_local {
+                    let local_commit = self
+                        .dag
+                        .committee
+                        .get(&att.validator_burn_commitment)
+                        .copied();
+                    if local_commit != Some(expected_pk_commit) {
+                        return Err(String::from(
+                            "PQ checkpoint attestation public key mismatches trusted local committee commitment",
+                        ));
+                    }
+                }
+                if in_imported {
+                    let imported_commit =
+                        dag.committee.get(&att.validator_burn_commitment).copied();
+                    if imported_commit != Some(expected_pk_commit) {
+                        return Err(String::from(
+                            "PQ checkpoint attestation public key mismatches imported committee commitment",
+                        ));
+                    }
+                }
+                if !pq_pk.verify(
+                    veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
+                    &expected_state_digest,
+                    pq_sig,
+                ) {
+                    return Err(String::from(
+                        "invalid validator ML-DSA-65 attestation in checkpoint bundle",
+                    ));
+                }
+            } else {
+                if veylith_crypto::is_pq_id(&att.validator_burn_commitment) {
+                    return Err(String::from(
+                        "PQ validator ID used with classical checkpoint attestation",
+                    ));
+                }
+                if !verify_checkpoint_sig(
+                    &att.validator_burn_commitment,
+                    &expected_state_digest,
+                    &att.sig_r,
+                    &att.sig_s,
+                ) {
+                    return Err(String::from(
+                        "invalid validator Schnorr attestation in checkpoint bundle",
+                    ));
+                }
             }
             if in_local {
                 local_quorum_count += 1;
@@ -1901,6 +2331,7 @@ impl NodeEngine {
         self.p2p_sync_gaps = 0;
         if let Some(ref p2p) = self.p2p {
             p2p.set_epoch(self.epoch);
+            p2p.set_pq_only_mode(self.ledger.pq_only_mode);
         }
         self.sync_p2p_committee_keys();
         if let Some(s) = &self.store {
@@ -2083,6 +2514,13 @@ impl NodeEngine {
             }
             Ok(())
         };
+        if self.ledger.pq_only_mode && tx.tx_suite_version() < veylith_ledger::TX_CRYPTO_SUITE_V2_PQ
+        {
+            return Err((
+                "400 Bad Request",
+                String::from("classical v1 cryptographic suite is disabled under pq_only_mode"),
+            ));
+        }
         match tx {
             VeyTx::Shielded {
                 anchor_root,
@@ -2206,7 +2644,109 @@ impl NodeEngine {
                     ));
                 }
             }
-            VeyTx::Slash { .. } => {}
+            VeyTx::Slash { .. } | VeyTx::PqSlash { .. } => {}
+            VeyTx::PqTransparent {
+                from_pubkey,
+                nonce,
+                fee_motes,
+                ..
+            } => {
+                check_fee(*fee_motes)?;
+                let from_id = from_pubkey.account_id();
+                let Some(acct) = self.ledger.transparent_accounts.get(&from_id) else {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("unknown PQ transparent sender account"),
+                    ));
+                };
+                if *nonce < acct.nonce {
+                    return Err((
+                        "400 Bad Request",
+                        format!("stale transparent nonce {nonce} < {}", acct.nonce),
+                    ));
+                }
+                if acct.balance_motes < *fee_motes {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("insufficient transparent balance for fee"),
+                    ));
+                }
+            }
+            VeyTx::PqShield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                fee_motes,
+                ..
+            } => {
+                check_fee(*fee_motes)?;
+                if !self.ledger.valid_fcmp_roots.contains(anchor_root) {
+                    return Err(("400 Bad Request", String::from("unknown PQ anchor root")));
+                }
+                let from_id = from_pubkey.account_id();
+                let Some(acct) = self.ledger.transparent_accounts.get(&from_id) else {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("unknown PQ transparent sender account"),
+                    ));
+                };
+                if *nonce < acct.nonce {
+                    return Err((
+                        "400 Bad Request",
+                        format!("stale transparent nonce {nonce} < {}", acct.nonce),
+                    ));
+                }
+                if acct.balance_motes < *fee_motes {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("insufficient transparent balance for fee"),
+                    ));
+                }
+            }
+            VeyTx::PqShielded {
+                anchor_root,
+                fee_motes,
+                proof,
+                ..
+            } => {
+                if proof.nullifiers.is_empty() {
+                    return Err(("400 Bad Request", String::from("empty PQ shielded inputs")));
+                }
+                check_fee(*fee_motes)?;
+                if !self.ledger.valid_fcmp_roots.contains(anchor_root) {
+                    return Err(("400 Bad Request", String::from("unknown PQ anchor root")));
+                }
+                for nf in &proof.nullifiers {
+                    if self.ledger.spent_pq_nullifiers.contains(nf) {
+                        return Err((
+                            "400 Bad Request",
+                            String::from("duplicate PQ nullifier already spent"),
+                        ));
+                    }
+                }
+            }
+            VeyTx::PqUnshield {
+                anchor_root,
+                fee_motes,
+                proof,
+                ..
+            } => {
+                if proof.nullifiers.is_empty() {
+                    return Err(("400 Bad Request", String::from("empty PQ unshield inputs")));
+                }
+                check_fee(*fee_motes)?;
+                if !self.ledger.valid_fcmp_roots.contains(anchor_root) {
+                    return Err(("400 Bad Request", String::from("unknown PQ anchor root")));
+                }
+                for nf in &proof.nullifiers {
+                    if self.ledger.spent_pq_nullifiers.contains(nf) {
+                        return Err((
+                            "400 Bad Request",
+                            String::from("duplicate PQ nullifier already spent"),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2282,20 +2822,32 @@ impl NodeEngine {
         })
     }
 
-    fn active_validator_indices(&self) -> Vec<usize> {
-        self.validators
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, v)| {
+    fn active_validator_burn_at(&self, idx: usize) -> Option<[u8; 32]> {
+        if self.dag.pq_only_mode {
+            self.pq_validators.get(idx).map(|v| v.validator_id())
+        } else {
+            self.validators.get(idx).map(|v| v.burn_commitment)
+        }
+    }
+
+    pub(crate) fn active_validator_indices(&self) -> Vec<usize> {
+        let count = if self.dag.pq_only_mode {
+            self.pq_validators.len()
+        } else {
+            self.validators.len()
+        };
+        (0..count)
+            .filter_map(|idx| {
+                let burn = self.active_validator_burn_at(idx)?;
                 let is_slashed = self
                     .ledger
                     .stakes
                     .iter()
-                    .any(|s| s.burn_commitment == v.burn_commitment && s.slashed);
+                    .any(|s| s.burn_commitment == burn && s.slashed);
                 if is_slashed {
                     return None;
                 }
-                if let Some(bond) = self.validator_bond_for_burn(&v.burn_commitment) {
+                if let Some(bond) = self.validator_bond_for_burn(&burn) {
                     if bond.slashed
                         || bond.unbonding_unlock_epoch.is_some()
                         || bond.total_self_bond_motes().unwrap_or(0) < MIN_VALIDATOR_SELF_BOND_MOTES
@@ -2351,7 +2903,7 @@ impl NodeEngine {
         let local_burn: HashSet<[u8; 32]> = self
             .local_signer_indices()
             .into_iter()
-            .map(|i| self.validators[i].burn_commitment)
+            .filter_map(|i| self.active_validator_burn_at(i))
             .collect();
         let tail_start = self.next_round.saturating_sub(2);
         for r in start..self.next_round {
@@ -2702,7 +3254,12 @@ impl NodeEngine {
             VeyTx::Transparent { .. }
             | VeyTx::Shield { .. }
             | VeyTx::Mixed { .. }
-            | VeyTx::Slash { .. } => hash32(b"veylith.wave.tx_nf.v1", &[&tx_digest]),
+            | VeyTx::Slash { .. }
+            | VeyTx::PqTransparent { .. }
+            | VeyTx::PqShield { .. }
+            | VeyTx::PqShielded { .. }
+            | VeyTx::PqUnshield { .. }
+            | VeyTx::PqSlash { .. } => hash32(b"veylith.wave.tx_nf.v1", &[&tx_digest]),
         };
 
         let shielded_outputs: &[ShieldedOutput] = match tx {
@@ -2715,7 +3272,13 @@ impl NodeEngine {
             VeyTx::Unshield {
                 shielded_change, ..
             } => shielded_change.as_slice(),
-            VeyTx::Transparent { .. } | VeyTx::Slash { .. } => &[],
+            VeyTx::Transparent { .. }
+            | VeyTx::Slash { .. }
+            | VeyTx::PqTransparent { .. }
+            | VeyTx::PqShield { .. }
+            | VeyTx::PqShielded { .. }
+            | VeyTx::PqUnshield { .. }
+            | VeyTx::PqSlash { .. } => &[],
         };
         let output_commitment = if shielded_outputs.len() == 1 {
             shielded_outputs[0].commitment_hash
@@ -2731,10 +3294,13 @@ impl NodeEngine {
         };
 
         let (out_motes, fee_motes) = match tx {
-            VeyTx::Shielded { fee_motes, .. } | VeyTx::RingShielded { fee_motes, .. } => {
-                (0u64, *fee_motes)
-            }
+            VeyTx::Shielded { fee_motes, .. }
+            | VeyTx::RingShielded { fee_motes, .. }
+            | VeyTx::PqShielded { fee_motes, .. } => (0u64, *fee_motes),
             VeyTx::Transparent {
+                outputs, fee_motes, ..
+            }
+            | VeyTx::PqTransparent {
                 outputs, fee_motes, ..
             } => {
                 let mut sum = 0u64;
@@ -2749,6 +3315,11 @@ impl NodeEngine {
                 transparent_in_motes,
                 fee_motes,
                 ..
+            }
+            | VeyTx::PqShield {
+                transparent_in_motes,
+                fee_motes,
+                ..
             } => (
                 transparent_in_motes
                     .checked_sub(*fee_motes)
@@ -2756,6 +3327,11 @@ impl NodeEngine {
                 *fee_motes,
             ),
             VeyTx::Unshield {
+                transparent_outputs,
+                fee_motes,
+                ..
+            }
+            | VeyTx::PqUnshield {
                 transparent_outputs,
                 fee_motes,
                 ..
@@ -2781,7 +3357,7 @@ impl NodeEngine {
                 };
                 (out, *fee_motes)
             }
-            VeyTx::Slash { .. } => (0u64, 0u64),
+            VeyTx::Slash { .. } | VeyTx::PqSlash { .. } => (0u64, 0u64),
         };
 
         if out_motes >= MAX_OUT_MOTES {
@@ -2883,7 +3459,8 @@ impl NodeEngine {
                             continue;
                         };
                         wave_removed_pending.push(tx_d);
-                        let is_slash = matches!(vtx.tx(), VeyTx::Slash { .. });
+                        let is_slash =
+                            matches!(vtx.tx(), VeyTx::Slash { .. } | VeyTx::PqSlash { .. });
                         let slash_blocked = is_slash && active_val_count <= 1;
                         let Ok(row) = Self::build_wave_transition_row(tx_d, vtx.tx()) else {
                             wave_discarded_digests.push(tx_d);
@@ -3126,69 +3703,160 @@ impl NodeEngine {
             .ok_or_else(|| String::from("epoch counter overflow"))?;
         let mut committee = Vec::new();
         let mut next_schedules = Vec::with_capacity(self.validators.len());
-        let mut active: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
-            self.active_validator_indices().into_iter().collect()
-        } else {
-            let known_burns: HashSet<[u8; 32]> =
-                self.validators.iter().map(|v| v.burn_commitment).collect();
-            let candidates: Vec<StakeCandidate> = self
-                .ledger
-                .validator_bonds
-                .values()
-                .filter(|b| known_burns.contains(&b.burn_commitment))
-                .map(StakeCandidate::from)
-                .collect();
-            let epoch_beacon = hash32(
-                b"veylith.node.epoch_beacon.v1",
-                &[&next_epoch.to_le_bytes(), &self.ledger.accumulator.root()],
-            );
-            let elected_burns: HashSet<[u8; 32]> = select_epoch_committee_stake_weighted(
-                &candidates,
-                epoch_beacon,
-                self.validators.len(),
-            )
-            .into_iter()
-            .filter_map(|vid| {
-                self.ledger
-                    .validator_bonds
-                    .get(&vid)
-                    .map(|b| b.burn_commitment)
-            })
-            .collect();
-            self.active_validator_indices()
-                .into_iter()
-                .filter(|idx| elected_burns.contains(&self.validators[*idx].burn_commitment))
-                .collect()
-        };
-        if active.is_empty() {
-            active = self.active_validator_indices().into_iter().collect();
-        }
-
         let mut pending_stakes: Vec<([u8; 32], [u8; 32], u64)> = Vec::new();
-        for (idx, v) in self.validators.iter().enumerate() {
-            if active.contains(&idx) {
-                let sched = v
-                    .prepare_epoch(next_epoch, self.epoch_rounds)
-                    .ok_or_else(|| String::from("failed to prepare rollover epoch"))?;
-                let stake_motes = self
-                    .validator_bond_for_burn(&v.burn_commitment)
-                    .and_then(|b| b.total_self_bond_motes().ok())
-                    .filter(|&m| m >= MIN_VALIDATOR_SELF_BOND_MOTES)
-                    .unwrap_or(VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT);
-                pending_stakes.push((v.burn_commitment, sched.epoch_slope_root, stake_motes));
-                committee.push(EpochValidator {
-                    burn_commitment: v.burn_commitment,
-                    epoch_slope_root: sched.epoch_slope_root,
-                });
-                next_schedules.push(Some(sched));
+        let next_pq_mode = self.ledger.pq_only_mode && !self.pq_validators.is_empty();
+
+        if next_pq_mode {
+            let mut active_pq: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
+                (0..self.pq_validators.len())
+                    .filter(|&idx| {
+                        let vid = self.pq_validators[idx].validator_id();
+                        !self
+                            .ledger
+                            .stakes
+                            .iter()
+                            .any(|s| s.burn_commitment == vid && s.slashed)
+                    })
+                    .collect()
             } else {
-                next_schedules.push(None);
+                let known_pq_ids: HashSet<[u8; 32]> = self
+                    .pq_validators
+                    .iter()
+                    .map(|v| v.validator_id())
+                    .collect();
+                let candidates: Vec<StakeCandidate> = self
+                    .ledger
+                    .validator_bonds
+                    .values()
+                    .filter(|b| known_pq_ids.contains(&b.burn_commitment))
+                    .map(StakeCandidate::from)
+                    .collect();
+                let epoch_beacon = hash32(
+                    b"veylith.node.epoch_beacon.v2",
+                    &[&next_epoch.to_le_bytes(), &self.ledger.accumulator.root()],
+                );
+                let elected_ids: HashSet<[u8; 32]> = select_epoch_committee_pq_hash(
+                    next_epoch,
+                    &candidates,
+                    epoch_beacon,
+                    self.pq_validators.len(),
+                )
+                .into_iter()
+                .filter_map(|vid| {
+                    self.ledger
+                        .validator_bonds
+                        .get(&vid)
+                        .map(|b| b.burn_commitment)
+                })
+                .collect();
+                (0..self.pq_validators.len())
+                    .filter(|&idx| {
+                        let vid = self.pq_validators[idx].validator_id();
+                        elected_ids.contains(&vid)
+                            && !self
+                                .ledger
+                                .stakes
+                                .iter()
+                                .any(|s| s.burn_commitment == vid && s.slashed)
+                    })
+                    .collect()
+            };
+            if active_pq.is_empty() {
+                active_pq = (0..self.pq_validators.len())
+                    .filter(|&idx| {
+                        let vid = self.pq_validators[idx].validator_id();
+                        !self
+                            .ledger
+                            .stakes
+                            .iter()
+                            .any(|s| s.burn_commitment == vid && s.slashed)
+                    })
+                    .collect();
+            }
+            for (idx, pq_v) in self.pq_validators.iter().enumerate() {
+                if active_pq.contains(&idx) {
+                    let vid = pq_v.validator_id();
+                    let pk_commit = pq_v.public_key().pk_commitment();
+                    let stake_motes = self
+                        .validator_bond_for_burn(&vid)
+                        .and_then(|b| b.total_self_bond_motes().ok())
+                        .filter(|&m| m >= MIN_VALIDATOR_SELF_BOND_MOTES)
+                        .unwrap_or(VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT);
+                    pending_stakes.push((vid, pk_commit, stake_motes));
+                    committee.push(EpochValidator {
+                        burn_commitment: vid,
+                        epoch_slope_root: pk_commit,
+                    });
+                }
+            }
+            next_schedules.resize(self.validators.len(), None);
+        } else {
+            let mut active: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
+                self.active_validator_indices().into_iter().collect()
+            } else {
+                let known_burns: HashSet<[u8; 32]> =
+                    self.validators.iter().map(|v| v.burn_commitment).collect();
+                let candidates: Vec<StakeCandidate> = self
+                    .ledger
+                    .validator_bonds
+                    .values()
+                    .filter(|b| known_burns.contains(&b.burn_commitment))
+                    .map(StakeCandidate::from)
+                    .collect();
+                let epoch_beacon = hash32(
+                    b"veylith.node.epoch_beacon.v1",
+                    &[&next_epoch.to_le_bytes(), &self.ledger.accumulator.root()],
+                );
+                let elected_burns: HashSet<[u8; 32]> = select_epoch_committee_stake_weighted(
+                    &candidates,
+                    epoch_beacon,
+                    self.validators.len(),
+                )
+                .into_iter()
+                .filter_map(|vid| {
+                    self.ledger
+                        .validator_bonds
+                        .get(&vid)
+                        .map(|b| b.burn_commitment)
+                })
+                .collect();
+                self.active_validator_indices()
+                    .into_iter()
+                    .filter(|idx| elected_burns.contains(&self.validators[*idx].burn_commitment))
+                    .collect()
+            };
+            if active.is_empty() {
+                active = self.active_validator_indices().into_iter().collect();
+            }
+
+            for (idx, v) in self.validators.iter().enumerate() {
+                if active.contains(&idx) {
+                    let sched = v
+                        .prepare_epoch(next_epoch, self.epoch_rounds)
+                        .ok_or_else(|| String::from("failed to prepare rollover epoch"))?;
+                    let stake_motes = self
+                        .validator_bond_for_burn(&v.burn_commitment)
+                        .and_then(|b| b.total_self_bond_motes().ok())
+                        .filter(|&m| m >= MIN_VALIDATOR_SELF_BOND_MOTES)
+                        .unwrap_or(VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT);
+                    pending_stakes.push((v.burn_commitment, sched.epoch_slope_root, stake_motes));
+                    committee.push(EpochValidator {
+                        burn_commitment: v.burn_commitment,
+                        epoch_slope_root: sched.epoch_slope_root,
+                    });
+                    next_schedules.push(Some(sched));
+                } else {
+                    next_schedules.push(None);
+                }
             }
         }
 
         // Validate DAG initialization and stake registration preconditions before mutating `self`.
-        let next_dag = VeyDag::new(next_epoch, self.epoch_rounds, committee)
+        let mut next_dag = VeyDag::new(next_epoch, self.epoch_rounds, committee)
             .map_err(|e| format!("rollover dag init failed: {e}"))?;
+        if next_pq_mode {
+            next_dag.enable_pq_only_mode();
+        }
         let mut staged_ledger = self.ledger.clone();
         for &(burn, slope_root, stake_motes) in &pending_stakes {
             staged_ledger
@@ -3239,6 +3907,7 @@ impl NodeEngine {
         }
         if let Some(ref p2p) = self.p2p {
             p2p.set_epoch(self.epoch);
+            p2p.set_pq_only_mode(self.ledger.pq_only_mode);
         }
         self.sync_p2p_committee_keys();
         Ok(())
@@ -3379,6 +4048,58 @@ impl NodeEngine {
         let mut emitted = Vec::with_capacity(signers.len());
 
         for idx in signers {
+            if self.dag.pq_only_mode {
+                let Some(pq_v) = self.pq_validators.get(idx) else {
+                    continue;
+                };
+                let vid = pq_v.validator_id();
+                if self.dag.headers.contains_key(&(round, vid)) {
+                    continue;
+                }
+                let d = DagHeader::compute_digest(
+                    veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA,
+                    self.epoch,
+                    round,
+                    &vid,
+                    &parents,
+                    &batch_root,
+                );
+                if let Some(prev) = self.signed_rounds.get(&(self.epoch, round, vid)) {
+                    if *prev != d {
+                        return Err(format!(
+                            "anti-equivocation guard blocked conflicting PQ signature at epoch {} round {round}",
+                            self.epoch
+                        ));
+                    }
+                }
+                if let Some(s) = &self.store {
+                    s.record_signed_round(self.epoch, round, vid, d)
+                        .map_err(|e| format!("anti-equivocation WAL blocked header: {e}"))?;
+                }
+                self.signed_rounds.insert((self.epoch, round, vid), d);
+                let payload = veylith_ledger::dag_header_mldsa_sign_payload(self.epoch, round, &d);
+                let pq_sig = pq_v
+                    .sign(
+                        &mut OsRng,
+                        veylith_crypto::MLDSA65_DAG_HEADER_DOMAIN,
+                        &payload,
+                    )
+                    .map_err(|e| format!("ML-DSA-65 header sign failed: {e}"))?;
+                let header = DagHeader::new_pq(
+                    self.epoch,
+                    round,
+                    vid,
+                    parents.clone(),
+                    batch_root,
+                    pq_v.public_key(),
+                    pq_sig,
+                );
+                self.dag
+                    .insert_header(header.clone())
+                    .map_err(|e| format!("dag insert failed: {e}"))?;
+                emitted.push(header);
+                continue;
+            }
             let v = &self.validators[idx];
             if self.dag.headers.contains_key(&(round, v.burn_commitment)) {
                 continue;
@@ -3581,10 +4302,15 @@ impl NodeEngine {
                 if hdr.epoch == self.epoch + 1 && hdr.round < self.epoch_rounds {
                     let known_author =
                         self.dag.committee.contains_key(&hdr.author_burn_commitment)
+                            || (!self.ledger.pq_only_mode
+                                && self
+                                    .validators
+                                    .iter()
+                                    .any(|v| v.burn_commitment == hdr.author_burn_commitment))
                             || self
-                                .validators
+                                .pq_validators
                                 .iter()
-                                .any(|v| v.burn_commitment == hdr.author_burn_commitment)
+                                .any(|v| v.validator_id() == hdr.author_burn_commitment)
                             || self.ledger.validator_bonds.values().any(|b| {
                                 !b.slashed && b.burn_commitment == hdr.author_burn_commitment
                             });
@@ -3805,10 +4531,80 @@ impl NodeEngine {
                 };
                 self.push_transparent_history_entry(*from_pubkey, rec);
             }
+            VeyTx::PqTransparent {
+                from_pubkey,
+                nonce,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                let from_id = from_pubkey.account_id();
+                let from_addr = format_transparent_address(&from_id);
+                for out in outputs {
+                    let rec = TransparentTxRecord {
+                        digest: digest_hex.to_owned(),
+                        kind: kind.to_owned(),
+                        committed_round,
+                        from_address: Some(from_addr.clone()),
+                        nonce: Some(*nonce),
+                        to_address: format_transparent_address(&out.to_pubkey),
+                        amount_motes: out.amount_motes,
+                        memo_tag: out.memo_tag,
+                        fee_motes: *fee_motes,
+                    };
+                    self.push_transparent_history_entry(from_id, rec.clone());
+                    if out.to_pubkey != from_id {
+                        self.push_transparent_history_entry(out.to_pubkey, rec);
+                    }
+                }
+            }
+            VeyTx::PqShield {
+                from_pubkey,
+                nonce,
+                transparent_in_motes,
+                fee_motes,
+                ..
+            } => {
+                let from_id = from_pubkey.account_id();
+                let rec = TransparentTxRecord {
+                    digest: digest_hex.to_owned(),
+                    kind: kind.to_owned(),
+                    committed_round,
+                    from_address: Some(format_transparent_address(&from_id)),
+                    nonce: Some(*nonce),
+                    to_address: String::from("pq_shielded_pool"),
+                    amount_motes: transparent_in_motes.saturating_sub(*fee_motes),
+                    memo_tag: None,
+                    fee_motes: *fee_motes,
+                };
+                self.push_transparent_history_entry(from_id, rec);
+            }
+            VeyTx::PqUnshield {
+                transparent_outputs,
+                fee_motes,
+                ..
+            } => {
+                for out in transparent_outputs {
+                    let rec = TransparentTxRecord {
+                        digest: digest_hex.to_owned(),
+                        kind: kind.to_owned(),
+                        committed_round,
+                        from_address: None,
+                        nonce: None,
+                        to_address: format_transparent_address(&out.to_pubkey),
+                        amount_motes: out.amount_motes,
+                        memo_tag: out.memo_tag,
+                        fee_motes: *fee_motes,
+                    };
+                    self.push_transparent_history_entry(out.to_pubkey, rec);
+                }
+            }
             VeyTx::Mixed { .. }
             | VeyTx::Shielded { .. }
             | VeyTx::RingShielded { .. }
-            | VeyTx::Slash { .. } => {}
+            | VeyTx::Slash { .. }
+            | VeyTx::PqShielded { .. }
+            | VeyTx::PqSlash { .. } => {}
         }
     }
 
@@ -3912,6 +4708,54 @@ impl NodeEngine {
                 String::from("Validator Slashed"),
                 String::from("Double-sign detected: stake burned"),
             ),
+            VeyTx::PqTransparent { outputs, .. } => {
+                let total: u64 = outputs
+                    .iter()
+                    .fold(0u64, |acc, o| acc.saturating_add(o.amount_motes));
+                (
+                    String::from("PQ Public Transfer"),
+                    format!(
+                        "{} VYLT across {} output(s) (ML-DSA-65)",
+                        total / MOTES_PER_VYLT,
+                        outputs.len()
+                    ),
+                )
+            }
+            VeyTx::PqShield {
+                transparent_in_motes,
+                fee_motes,
+                ..
+            } => (
+                String::from("PQ Shield"),
+                format!(
+                    "{} VYLT shielded into VeyNote v2 STARK pool",
+                    transparent_in_motes.saturating_sub(*fee_motes) / MOTES_PER_VYLT
+                ),
+            ),
+            VeyTx::PqShielded { .. } => (
+                String::from("PQ Private Transfer"),
+                String::from("VeyNote v2 FRI-STARK transfer"),
+            ),
+            VeyTx::PqUnshield {
+                transparent_outputs,
+                ..
+            } => {
+                let total: u64 = transparent_outputs
+                    .iter()
+                    .fold(0u64, |acc, o| acc.saturating_add(o.amount_motes));
+                (
+                    String::from("PQ Unshield"),
+                    format!(
+                        "{} VYLT moved to {} public output(s) (VeyNote v2)",
+                        total / MOTES_PER_VYLT,
+                        transparent_outputs.len()
+                    ),
+                )
+            }
+            VeyTx::PqSlash { .. } => (
+                String::from("PQ Validator Slashed"),
+                String::from("ML-DSA-65 double-sign detected: stake burned"),
+            ),
         }
     }
 
@@ -3969,7 +4813,9 @@ impl NodeEngine {
         if self.discarded_tx_digests.contains(&digest) {
             return Err(String::from("transaction already discarded"));
         }
-        if matches!(vtx.tx(), VeyTx::Slash { .. }) && self.active_validator_indices().len() <= 1 {
+        if matches!(vtx.tx(), VeyTx::Slash { .. } | VeyTx::PqSlash { .. })
+            && self.active_validator_indices().len() <= 1
+        {
             return Err(String::from(
                 "cannot slash last active validator without emptying committee",
             ));
@@ -4062,7 +4908,8 @@ impl NodeEngine {
                 rejected += 1;
                 continue;
             }
-            if matches!(vtx.tx(), VeyTx::Slash { .. }) && self.active_validator_indices().len() <= 1
+            if matches!(vtx.tx(), VeyTx::Slash { .. } | VeyTx::PqSlash { .. })
+                && self.active_validator_indices().len() <= 1
             {
                 rejected += 1;
                 continue;
@@ -4202,7 +5049,7 @@ impl NodeEngine {
             if !self.allow_external_gossip_tx(vtx.tx()) {
                 continue;
             }
-            let slash_blocked = matches!(vtx.tx(), VeyTx::Slash { .. })
+            let slash_blocked = matches!(vtx.tx(), VeyTx::Slash { .. } | VeyTx::PqSlash { .. })
                 && self.active_validator_indices().len() <= 1;
             let fee_ok = self.ledger.validate_tx_fee(vtx.tx()).is_ok();
             let ledger_check = self.ledger.check_verified_tx_admissible(&vtx);
@@ -4966,36 +5813,77 @@ impl NodeEngine {
         }
         let target_round = self.next_round - 1;
         let idx = active[0];
-        let v = &self.validators[idx];
-        let sched = self.schedules[idx]
-            .as_ref()
-            .ok_or_else(|| String::from("missing epoch schedule"))?;
-        let existing = self
-            .dag
-            .headers
-            .get(&(target_round, v.burn_commitment))
-            .ok_or_else(|| String::from("validator has no header at latest round"))?
-            .clone();
-
         let conflict_root = hash32(
             b"veylith.equivocation.conflict.v1",
             &[&self.epoch.to_le_bytes(), &target_round.to_le_bytes()],
         );
-        let placeholder = v
-            .sign_round_header(sched, target_round, [0u8; 32])
-            .ok_or_else(|| String::from("failed signing conflict header"))?;
-        let mut evil = DagHeader::new(
-            self.epoch,
-            target_round,
-            v.burn_commitment,
-            existing.parents,
-            conflict_root,
-            placeholder,
-        );
-        let d_evil = evil.digest();
-        evil.round_sig = v
-            .sign_round_header(sched, target_round, d_evil)
-            .ok_or_else(|| String::from("failed signing conflict header"))?;
+        let evil = if self.dag.pq_only_mode {
+            let pq_v = self
+                .pq_validators
+                .get(idx)
+                .ok_or_else(|| String::from("missing PQ validator key"))?;
+            let vid = pq_v.validator_id();
+            let existing = self
+                .dag
+                .headers
+                .get(&(target_round, vid))
+                .ok_or_else(|| String::from("PQ validator has no header at latest round"))?
+                .clone();
+            let d_evil = DagHeader::compute_digest(
+                veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA,
+                self.epoch,
+                target_round,
+                &vid,
+                &existing.parents,
+                &conflict_root,
+            );
+            let payload =
+                veylith_ledger::dag_header_mldsa_sign_payload(self.epoch, target_round, &d_evil);
+            let pq_sig = pq_v
+                .sign(
+                    &mut OsRng,
+                    veylith_crypto::MLDSA65_DAG_HEADER_DOMAIN,
+                    &payload,
+                )
+                .map_err(|e| format!("failed signing PQ conflict header: {e}"))?;
+            DagHeader::new_pq(
+                self.epoch,
+                target_round,
+                vid,
+                existing.parents,
+                conflict_root,
+                pq_v.public_key(),
+                pq_sig,
+            )
+        } else {
+            let v = &self.validators[idx];
+            let sched = self.schedules[idx]
+                .as_ref()
+                .ok_or_else(|| String::from("missing epoch schedule"))?;
+            let existing = self
+                .dag
+                .headers
+                .get(&(target_round, v.burn_commitment))
+                .ok_or_else(|| String::from("validator has no header at latest round"))?
+                .clone();
+
+            let placeholder = v
+                .sign_round_header(sched, target_round, [0u8; 32])
+                .ok_or_else(|| String::from("failed signing conflict header"))?;
+            let mut evil = DagHeader::new(
+                self.epoch,
+                target_round,
+                v.burn_commitment,
+                existing.parents,
+                conflict_root,
+                placeholder,
+            );
+            let d_evil = evil.digest();
+            evil.round_sig = v
+                .sign_round_header(sched, target_round, d_evil)
+                .ok_or_else(|| String::from("failed signing conflict header"))?;
+            evil
+        };
 
         let evidence = self
             .dag
@@ -5055,21 +5943,22 @@ impl NodeEngine {
             latest_stakes.insert(s.burn_commitment, (s.staked_motes, s.slashed));
         }
 
-        let validators = self
-            .validators
-            .iter()
-            .enumerate()
-            .map(|(index, v)| {
-                let (staked_motes, slashed) = latest_stakes
-                    .get(&v.burn_commitment)
-                    .copied()
-                    .unwrap_or((0, false));
-                ValidatorSummary {
+        let val_count = if self.dag.pq_only_mode {
+            self.pq_validators.len()
+        } else {
+            self.validators.len()
+        };
+        let validators = (0..val_count)
+            .filter_map(|index| {
+                let burn = self.active_validator_burn_at(index)?;
+                let (staked_motes, slashed) =
+                    latest_stakes.get(&burn).copied().unwrap_or((0, false));
+                Some(ValidatorSummary {
                     index,
-                    burn_commitment: encode_hex(&v.burn_commitment),
+                    burn_commitment: encode_hex(&burn),
                     staked_motes,
                     slashed,
-                }
+                })
             })
             .collect();
 
@@ -5109,6 +5998,8 @@ impl NodeEngine {
             spent_nullifiers,
             transparent_pool_motes: self.ledger.transparent_pool_motes,
             shielded_pool_motes: self.ledger.shielded_pool_motes,
+            pq_shielded_pool_motes: self.ledger.pq_shielded_pool_motes,
+            pq_only_mode: self.ledger.pq_only_mode,
             burned_fees_motes: self.ledger.burned_fees_motes,
             total_slashed_motes: self.ledger.total_slashed_motes,
             base_fee_motes: self.ledger.fee_market.base_fee_motes,
@@ -5157,6 +6048,31 @@ impl NodeEngine {
     /// Returns all committed shielded notes along with demo-wallet scan metadata.
     pub fn notes_snapshot(&self) -> NotesResponse {
         self.notes_snapshot_range(0, None)
+    }
+
+    /// Returns a paginated slice of committed `VeyNote v2` post-quantum shielded notes starting at `from_leaf`.
+    pub fn pq_notes_snapshot_range(
+        &self,
+        from_leaf: usize,
+        limit: Option<usize>,
+    ) -> PqNotesResponse {
+        let cap = limit
+            .unwrap_or(DEFAULT_NOTES_PAGE_LIMIT)
+            .clamp(1, MAX_NOTES_PAGE_LIMIT);
+        let total_outputs = self.ledger.pq_committed_outputs.len();
+        let start = from_leaf.min(total_outputs);
+        let end = start.saturating_add(cap).min(total_outputs);
+        let mut spent_pq_nullifiers: Vec<[u64; 4]> =
+            self.ledger.spent_pq_nullifiers.iter().copied().collect();
+        spent_pq_nullifiers.sort();
+        PqNotesResponse {
+            fcmp_root: self.ledger.pq_note_tree.root(),
+            spent_pq_nullifiers,
+            outputs: self.ledger.pq_committed_outputs[start..end].to_vec(),
+            from_leaf: start,
+            total_outputs,
+            has_more: end < total_outputs,
+        }
     }
 
     /// Returns a paginated slice of committed shielded notes starting at `from_leaf` (`limit` defaults to `DEFAULT_NOTES_PAGE_LIMIT` and clamps to `1..=MAX_NOTES_PAGE_LIMIT`).

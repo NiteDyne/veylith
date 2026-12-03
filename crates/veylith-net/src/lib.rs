@@ -18,6 +18,7 @@ mod dandelion;
 mod discovery;
 mod obfs;
 mod peer;
+mod pq_tls;
 mod quic;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ pub use dandelion::*;
 pub use discovery::*;
 pub use obfs::{BridgeKeypair, ObfsBridgeStream, ObfsReplayFilter};
 pub use peer::*;
+pub use pq_tls::pq_tls_crypto_provider;
 pub(crate) use wire::{
     apply_frame_cipher, compute_frame_mac, read_exact_with_deadline, MAX_P2P_FRAME_DURATION,
     WIRE_MAC_LEN,
@@ -176,6 +178,7 @@ pub(crate) struct NodeInner {
     received_manifests: VecDeque<BatchManifestEntry>,
     received_attestation_base: usize,
     received_attestations: VecDeque<P2pCheckpointAttestation>,
+    pq_only_mode: bool,
 }
 
 fn manifest_seen_key(batch_root: [u8; 32]) -> [u8; 32] {
@@ -905,6 +908,7 @@ impl P2pNode {
             received_manifests: VecDeque::new(),
             received_attestation_base: 0,
             received_attestations: VecDeque::new(),
+            pq_only_mode: false,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -1412,7 +1416,7 @@ impl P2pNode {
             if !guard.gate.record_seen(key) {
                 return Ok(key);
             }
-            guard.push_attestation(att);
+            guard.push_attestation(att.clone());
             guard.non_banned_peers()
         };
         let msg = WireMessage::CheckpointAttest(att);
@@ -1422,12 +1426,25 @@ impl P2pNode {
         Ok(key)
     }
 
+    /// Enables or disables `pq_only_mode` on inbound P2P gossip (rejecting classical v1 txs,
+    /// v1 DAG headers, v1 classical onions, and classical Schnorr checkpoint attestations).
+    pub fn set_pq_only_mode(&self, enabled: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.pq_only_mode = enabled;
+        }
+    }
+
+    /// Returns whether `pq_only_mode` is active on this P2P node.
+    pub fn is_pq_only_mode(&self) -> bool {
+        self.inner.lock().map(|g| g.pq_only_mode).unwrap_or(false)
+    }
+
     /// Rebroadcasts locally signed checkpoint attestations to currently connected non-banned peers.
     pub fn rebroadcast_checkpoint_attestations(&self, atts: &[P2pCheckpointAttestation]) {
         if atts.is_empty() {
             return;
         }
-        self.send_messages_to_known_peers(atts.iter().copied().map(WireMessage::CheckpointAttest));
+        self.send_messages_to_known_peers(atts.iter().cloned().map(WireMessage::CheckpointAttest));
     }
 
     /// Returns unique validated checkpoint attestations from `offset`, the updated cursor, and
@@ -1584,9 +1601,14 @@ pub(crate) fn dispatch_inbound_wire_message(
     inner: &Arc<Mutex<NodeInner>>,
     sender: &OutboundSender,
 ) -> bool {
+    let pq_only = inner.lock().map(|g| g.pq_only_mode).unwrap_or(false);
     match msg {
         WireMessage::TxStem(tx_box) => {
             let tx = *tx_box;
+            if pq_only && tx.tx_suite_version() < veylith_ledger::TX_CRYPTO_SUITE_V2_PQ {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return false;
+            }
             let Ok(digest) = PreVerifyGate::tx_digest(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return false;
@@ -1637,6 +1659,10 @@ pub(crate) fn dispatch_inbound_wire_message(
         }
         WireMessage::TxFluff(tx_box) => {
             let tx = *tx_box;
+            if pq_only && tx.tx_suite_version() < veylith_ledger::TX_CRYPTO_SUITE_V2_PQ {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return false;
+            }
             let Ok(digest) = PreVerifyGate::tx_digest(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return false;
@@ -1677,6 +1703,10 @@ pub(crate) fn dispatch_inbound_wire_message(
         }
         WireMessage::DagHeaderBroadcast(hdr_box) => {
             let hdr = *hdr_box;
+            if pq_only && hdr.crypto_suite < veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return false;
+            }
             let pre_digest = hdr.digest();
             let (already_seen, committee_rejected, epoch_out_of_window, peer_rate_ok) = inner
                 .lock()
@@ -1798,6 +1828,10 @@ pub(crate) fn dispatch_inbound_wire_message(
             }
         }
         WireMessage::OnionRelay(pkt_box) => {
+            if pq_only && pkt_box.version < veylith_crypto::onion::ONION_VERSION_PQ {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return false;
+            }
             let (onion_key, local_addr, bridge_keys, rate_ok) = {
                 let Ok(mut guard) = inner.lock() else {
                     return false;
@@ -1864,6 +1898,10 @@ pub(crate) fn dispatch_inbound_wire_message(
                     let Ok(tx) = VeyTx::decode_binary(&payload) else {
                         return false;
                     };
+                    if pq_only && tx.tx_suite_version() < veylith_ledger::TX_CRYPTO_SUITE_V2_PQ {
+                        penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                        return false;
+                    }
                     let Ok(pre_digest) = PreVerifyGate::tx_digest(&tx) else {
                         return false;
                     };
@@ -1882,6 +1920,10 @@ pub(crate) fn dispatch_inbound_wire_message(
             }
         }
         WireMessage::CheckpointAttest(att) => {
+            if pq_only && att.pq_sig.is_none() {
+                penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                return false;
+            }
             let pre_key = PreVerifyGate::checkpoint_attestation_key(&att);
             let (already_seen, committee_rejected, epoch_out_of_window, peer_rate_ok) = inner
                 .lock()
@@ -1920,7 +1962,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                 {
                     None
                 } else {
-                    guard.push_attestation(att);
+                    guard.push_attestation(att.clone());
                     Some(
                         guard
                             .non_banned_peers()

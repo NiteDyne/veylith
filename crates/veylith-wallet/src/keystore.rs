@@ -8,9 +8,11 @@ use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{
-    decode_hex32, encode_hex, format_stealth_address_for_network, parse_transparent_address,
-    AddressNetwork, StealthAddress, StealthKeypair, TransparentKeypair,
+    decode_hex32, encode_hex, format_stealth_address_for_network, format_transparent_address,
+    format_transparent_address_for_network, parse_transparent_address, AddressNetwork,
+    MlDsa65Keypair, StealthAddress, StealthKeypair, TransparentKeypair,
 };
+use veylith_prover::{bytes32_to_fcmp_digest, derive_owner_pk, FcmpDigest};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::scanner::parse_stealth_address;
@@ -27,7 +29,7 @@ const MAX_BALLOON_MEM_BLOCKS: u32 = 4_194_304;
 const MAX_BALLOON_TIME_ROUNDS: u32 = 32;
 
 /// Serializable wallet keypair record stored locally in JSON (secret fields zeroized on drop).
-#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct WalletEntry {
     #[zeroize(skip)]
     pub name: String,
@@ -35,10 +37,27 @@ pub struct WalletEntry {
     pub spend_sk_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_kem_seed_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_mldsa_seed_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_note_sk_hex: Option<String>,
     #[zeroize(skip)]
     pub view_pk_hex: String,
     #[zeroize(skip)]
     pub spend_pk_hex: String,
+}
+
+impl std::fmt::Debug for WalletEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalletEntry")
+            .field("name", &self.name)
+            .field("view_pk_hex", &self.view_pk_hex)
+            .field("spend_pk_hex", &self.spend_pk_hex)
+            .field("has_pq_kem", &self.pq_kem_seed_hex.is_some())
+            .field("has_pq_mldsa", &self.pq_mldsa_seed_hex.is_some())
+            .field("has_pq_note", &self.pq_note_sk_hex.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WalletEntry {
@@ -114,6 +133,60 @@ impl WalletEntry {
     /// Returns this wallet's `VYLTP...` (`Mainnet`) or `VYTTP...` (`Testnet`) public address.
     pub fn public_address_for_network(&self, network: AddressNetwork) -> Result<String, String> {
         Ok(self.transparent_keypair()?.address_for_network(network))
+    }
+
+    /// Reconstructs this wallet's independent post-quantum FIPS 204 `ML-DSA-65` signing keypair.
+    pub fn pq_signing_keypair(&self) -> Result<MlDsa65Keypair, String> {
+        let seed_hex = self
+            .pq_mldsa_seed_hex
+            .as_deref()
+            .ok_or_else(|| String::from("wallet entry has no PQ ML-DSA-65 seed"))?;
+        let mut seed = decode_hex32(seed_hex)
+            .ok_or_else(|| String::from("invalid pq_mldsa_seed hex in wallet entry"))?;
+        let res =
+            MlDsa65Keypair::from_seed(&seed).map_err(|e| format!("invalid PQ ML-DSA-65 seed: {e}"));
+        seed.zeroize();
+        res
+    }
+
+    /// Returns this wallet's post-quantum suite-v2 `VYLTP...` (`Mainnet`) or `VYTTP...` (`Testnet`) address.
+    pub fn pq_public_address_for_network(&self, network: AddressNetwork) -> Result<String, String> {
+        let id = self.pq_signing_keypair()?.account_id();
+        Ok(format_transparent_address_for_network(&id, network))
+    }
+
+    /// Returns this wallet's post-quantum suite-v2 `VYLTP...` public address.
+    pub fn pq_public_address(&self) -> Result<String, String> {
+        let id = self.pq_signing_keypair()?.account_id();
+        Ok(format_transparent_address(&id))
+    }
+
+    /// Reconstructs this wallet's independent `VeyNote v2` Goldilocks spend secret (`spend_sk`),
+    /// wrapped in `Zeroizing` so error returns never leave secret limbs unzeroized on the stack.
+    pub fn pq_note_spend_sk(&self) -> Result<Zeroizing<FcmpDigest>, String> {
+        let sk_hex = self
+            .pq_note_sk_hex
+            .as_deref()
+            .ok_or_else(|| String::from("wallet entry has no VeyNote v2 spend key"))?;
+        let mut raw = decode_hex32(sk_hex)
+            .ok_or_else(|| String::from("invalid pq_note_sk hex in wallet entry"))?;
+        if raw == [0u8; 32] {
+            return Err(String::from("wallet entry contains all-zero pq_note_sk"));
+        }
+        let digest = Zeroizing::new(bytes32_to_fcmp_digest(&raw));
+        raw.zeroize();
+        if *digest == [0u64; 4] {
+            return Err(String::from(
+                "wallet entry contains zero VeyNote v2 spend_sk",
+            ));
+        }
+        Ok(digest)
+    }
+
+    /// Derives this wallet's `VeyNote v2` public owner key (`Poseidon2(spend_sk, DOMAIN_PK)`).
+    pub fn pq_note_owner_pk(&self) -> Result<FcmpDigest, String> {
+        let sk = self.pq_note_spend_sk()?;
+        Ok(derive_owner_pk(*sk))
     }
 }
 
@@ -570,11 +643,27 @@ impl WalletStore {
         }
         let kp = StealthKeypair::generate(rng);
         let addr = kp.address();
+        let mut pq_mldsa_seed = Zeroizing::new([0u8; 32]);
+        loop {
+            rng.fill_bytes(&mut *pq_mldsa_seed);
+            if MlDsa65Keypair::from_seed(&pq_mldsa_seed).is_ok() {
+                break;
+            }
+        }
+        let mut pq_note_sk = Zeroizing::new([0u8; 32]);
+        loop {
+            rng.fill_bytes(&mut *pq_note_sk);
+            if bytes32_to_fcmp_digest(&pq_note_sk) != [0u64; 4] {
+                break;
+            }
+        }
         self.wallets.push(WalletEntry {
             name: name.to_owned(),
             view_sk_hex: encode_hex(&kp.view_sk.to_bytes()),
             spend_sk_hex: encode_hex(&kp.spend_sk.to_bytes()),
             pq_kem_seed_hex: kp.kem_seed().map(|s| encode_hex(&*s)),
+            pq_mldsa_seed_hex: Some(encode_hex(&*pq_mldsa_seed)),
+            pq_note_sk_hex: Some(encode_hex(&*pq_note_sk)),
             view_pk_hex: encode_hex(&addr.view_pk),
             spend_pk_hex: encode_hex(&addr.spend_pk),
         });

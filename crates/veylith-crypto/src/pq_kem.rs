@@ -818,10 +818,373 @@ pub fn recover_hybrid_stealth_secret(
     Ok(recovered)
 }
 
+/// TLS 1.3 `X25519MLKEM768` (`0x11EC`, draft-ietf-tls-ecdhe-mlkem) client key share byte length (`1,216`).
+pub const TLS_X25519_MLKEM768_CLIENT_SHARE_LEN: usize =
+    MLKEM768_PUBLIC_KEY_LEN + X25519_PUBLIC_KEY_LEN;
+/// TLS 1.3 `X25519MLKEM768` (`0x11EC`) server key share byte length (`1,120`).
+pub const TLS_X25519_MLKEM768_SERVER_SHARE_LEN: usize =
+    MLKEM768_CIPHERTEXT_LEN + X25519_PUBLIC_KEY_LEN;
+/// TLS 1.3 `X25519MLKEM768` (`0x11EC`) raw combined shared secret length (`64`: `mlkem_ss || x25519_ss`).
+pub const TLS_X25519_MLKEM768_SHARED_SECRET_LEN: usize = 64;
+
+/// Ephemeral TLS 1.3 `X25519MLKEM768` client key exchange state (zeroized on drop).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct TlsX25519MlKem768Keypair {
+    x25519_sk: [u8; X25519_SECRET_KEY_LEN],
+    mlkem768_dk: ml_kem_768::DecapsKey,
+    #[zeroize(skip)]
+    client_share: Vec<u8>,
+}
+
+impl TlsX25519MlKem768Keypair {
+    /// Generates a fresh ephemeral client key share (`mlkem768_ek[1184] || x25519_pk[32]`).
+    pub fn generate(rng: &mut impl CryptoRngCore) -> Result<Self, PqKemError> {
+        let mut x_sk = Zeroizing::new([0u8; X25519_SECRET_KEY_LEN]);
+        let mut x_pk_opt = None;
+        for _ in 0..64 {
+            rng.fill_bytes(&mut *x_sk);
+            let pt = MontgomeryPoint::mul_base_clamped(*x_sk);
+            if !is_zero_x25519_output_ct(&pt) && is_canonical_nonzero_x25519_u(pt.as_bytes()) {
+                x_pk_opt = Some(*pt.as_bytes());
+                break;
+            }
+        }
+        let x_pk = x_pk_opt.ok_or(PqKemError::RngFailure)?;
+        let (ek, dk) =
+            ml_kem_768::KG::try_keygen_with_rng(rng).map_err(|_| PqKemError::RngFailure)?;
+        let ek_bytes = ek.into_bytes();
+        let mut client_share = Vec::with_capacity(TLS_X25519_MLKEM768_CLIENT_SHARE_LEN);
+        client_share.extend_from_slice(&ek_bytes);
+        client_share.extend_from_slice(&x_pk);
+        let out_sk = core::mem::replace(&mut *x_sk, [0u8; X25519_SECRET_KEY_LEN]);
+        Ok(Self {
+            x25519_sk: out_sk,
+            mlkem768_dk: dk,
+            client_share,
+        })
+    }
+
+    /// Returns the `1,216`-byte TLS 1.3 `X25519MLKEM768` client `KeyShareEntry` bytes.
+    #[must_use]
+    pub fn client_share(&self) -> &[u8] {
+        &self.client_share
+    }
+
+    /// Decapsulates the server's `1,120`-byte `KeyShareEntry` (`mlkem768_ct || x25519_pk`) into
+    /// the raw 64-byte TLS 1.3 shared secret (`mlkem_ss || x25519_ss`).
+    pub fn complete(
+        self,
+        server_share: &[u8],
+    ) -> Result<Zeroizing<[u8; TLS_X25519_MLKEM768_SHARED_SECRET_LEN]>, PqKemError> {
+        if server_share.len() != TLS_X25519_MLKEM768_SERVER_SHARE_LEN {
+            return Err(PqKemError::InvalidCiphertextLength {
+                expected: TLS_X25519_MLKEM768_SERVER_SHARE_LEN,
+                actual: server_share.len(),
+            });
+        }
+        let mut ct_arr = [0u8; MLKEM768_CIPHERTEXT_LEN];
+        ct_arr.copy_from_slice(&server_share[..MLKEM768_CIPHERTEXT_LEN]);
+        let mut srv_x_pk = [0u8; X25519_PUBLIC_KEY_LEN];
+        srv_x_pk.copy_from_slice(&server_share[MLKEM768_CIPHERTEXT_LEN..]);
+        if !is_canonical_nonzero_x25519_u(&srv_x_pk) {
+            return Err(PqKemError::InvalidX25519Key);
+        }
+        let mut x_shared_pt = MontgomeryPoint(srv_x_pk).mul_clamped(self.x25519_sk);
+        if is_zero_x25519_output_ct(&x_shared_pt) {
+            x_shared_pt.0.zeroize();
+            return Err(PqKemError::LowOrderSharedSecret);
+        }
+        let ct = ml_kem_768::CipherText::try_from_bytes(ct_arr)
+            .map_err(|_| PqKemError::InvalidMlKemCiphertext)?;
+        let mlkem_ss = Zeroizing::new(
+            self.mlkem768_dk
+                .try_decaps(&ct)
+                .map_err(|_| PqKemError::InvalidMlKemCiphertext)?
+                .into_bytes(),
+        );
+        let mut out = Zeroizing::new([0u8; TLS_X25519_MLKEM768_SHARED_SECRET_LEN]);
+        out[..32].copy_from_slice(&*mlkem_ss);
+        out[32..].copy_from_slice(x_shared_pt.as_bytes());
+        x_shared_pt.0.zeroize();
+        Ok(out)
+    }
+
+    /// Server-side `X25519MLKEM768` encapsulation against a `1,216`-byte client `KeyShareEntry`.
+    /// Returns `(server_share_1120B, shared_secret_64B)`.
+    pub fn encapsulate_for_tls(
+        rng: &mut impl CryptoRngCore,
+        client_share: &[u8],
+    ) -> Result<
+        (
+            Vec<u8>,
+            Zeroizing<[u8; TLS_X25519_MLKEM768_SHARED_SECRET_LEN]>,
+        ),
+        PqKemError,
+    > {
+        if client_share.len() != TLS_X25519_MLKEM768_CLIENT_SHARE_LEN {
+            return Err(PqKemError::InvalidPublicKeyLength {
+                expected: TLS_X25519_MLKEM768_CLIENT_SHARE_LEN,
+                actual: client_share.len(),
+            });
+        }
+        let mut ek_arr = [0u8; MLKEM768_PUBLIC_KEY_LEN];
+        ek_arr.copy_from_slice(&client_share[..MLKEM768_PUBLIC_KEY_LEN]);
+        let mut cli_x_pk = [0u8; X25519_PUBLIC_KEY_LEN];
+        cli_x_pk.copy_from_slice(&client_share[MLKEM768_PUBLIC_KEY_LEN..]);
+        if !is_canonical_nonzero_x25519_u(&cli_x_pk) {
+            return Err(PqKemError::InvalidX25519Key);
+        }
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
+            .map_err(|_| PqKemError::InvalidMlKemPublicKey)?;
+
+        // Generate a single valid ephemeral X25519 keypair before ML-KEM encapsulation so
+        // low-order client Curve25519 points fail fast without retrying or doing ML-KEM work.
+        let mut srv_x_sk = Zeroizing::new([0u8; X25519_SECRET_KEY_LEN]);
+        let mut srv_x_pk_opt = None;
+        for _ in 0..64 {
+            rng.fill_bytes(&mut *srv_x_sk);
+            let pk_pt = MontgomeryPoint::mul_base_clamped(*srv_x_sk);
+            if !is_zero_x25519_output_ct(&pk_pt) && is_canonical_nonzero_x25519_u(pk_pt.as_bytes())
+            {
+                srv_x_pk_opt = Some(*pk_pt.as_bytes());
+                break;
+            }
+        }
+        let srv_x_pk = srv_x_pk_opt.ok_or(PqKemError::RngFailure)?;
+        let mut x_shared_pt = MontgomeryPoint(cli_x_pk).mul_clamped(*srv_x_sk);
+        if is_zero_x25519_output_ct(&x_shared_pt) {
+            x_shared_pt.0.zeroize();
+            return Err(PqKemError::LowOrderSharedSecret);
+        }
+
+        let (mlkem_ss_raw, ct_raw) = ek
+            .try_encaps_with_rng(rng)
+            .map_err(|_| PqKemError::RngFailure)?;
+        let mlkem_ss = Zeroizing::new(mlkem_ss_raw.into_bytes());
+        let ct_bytes = ct_raw.into_bytes();
+
+        let mut server_share = Vec::with_capacity(TLS_X25519_MLKEM768_SERVER_SHARE_LEN);
+        server_share.extend_from_slice(&ct_bytes);
+        server_share.extend_from_slice(&srv_x_pk);
+        let mut out = Zeroizing::new([0u8; TLS_X25519_MLKEM768_SHARED_SECRET_LEN]);
+        out[..32].copy_from_slice(&*mlkem_ss);
+        out[32..].copy_from_slice(x_shared_pt.as_bytes());
+        x_shared_pt.0.zeroize();
+        Ok((server_share, out))
+    }
+}
+
+/// Decrypted `VeyNote v2` post-quantum note opening and user memo.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct PqNoteMemoPlaintext {
+    pub value_motes: u64,
+    pub blinding: [u64; 4],
+    pub memo_text: String,
+}
+
+impl fmt::Debug for PqNoteMemoPlaintext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqNoteMemoPlaintext")
+            .field("value_motes", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("memo_text_len", &self.memo_text.len())
+            .finish()
+    }
+}
+
+fn pq_note_memo_keys(
+    shared_secret: &[u8; HYBRID_KEM_SHARED_SECRET_LEN],
+    note_commitment: &[u64; 4],
+    kem_ct: &HybridKemCiphertext,
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let mut commit_bytes = [0u8; 32];
+    for (i, &limb) in note_commitment.iter().enumerate() {
+        commit_bytes[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    let ct_bytes = kem_ct.to_byte_array();
+    let enc_key = Zeroizing::new(crate::hash32(
+        b"veylith.pq_note.memo.enc.v2",
+        &[shared_secret.as_slice(), &commit_bytes, &ct_bytes],
+    ));
+    let mac_key = Zeroizing::new(crate::hash32(
+        b"veylith.pq_note.memo.mac.v2",
+        &[shared_secret.as_slice(), &commit_bytes, &ct_bytes],
+    ));
+    (enc_key, mac_key)
+}
+
+fn pq_note_memo_tag(
+    mac_key: &[u8; 32],
+    note_commitment: &[u64; 4],
+    kem_ct: &HybridKemCiphertext,
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut mac = blake3::Hasher::new_keyed(mac_key);
+    mac.update(b"veylith.pq_note.memo.aad.v2");
+    for &limb in note_commitment {
+        mac.update(&limb.to_le_bytes());
+    }
+    mac.update(&kem_ct.to_byte_array());
+    mac.update(ciphertext);
+    *mac.finalize().as_bytes()
+}
+
+/// Encrypts a `VeyNote v2` `(value_motes, blinding, memo_text)` opening under a fresh
+/// `HybridKemPublicKey` encapsulation bound to `note_commitment`.
+pub fn encrypt_pq_note_memo(
+    rng: &mut impl CryptoRngCore,
+    recipient_kem_pk: &HybridKemPublicKey,
+    note_commitment: &[u64; 4],
+    value_motes: u64,
+    blinding: [u64; 4],
+    memo_text: &str,
+) -> Result<(HybridKemCiphertext, crate::EncryptedMemo), PqKemError> {
+    let (shared_secret, kem_ct) = recipient_kem_pk.encapsulate(rng)?;
+    let (enc_key, mac_key) = pq_note_memo_keys(&shared_secret, note_commitment, &kem_ct);
+
+    let mut end = memo_text.len().min(crate::MAX_MEMO_TEXT_LEN);
+    while !memo_text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text_bytes = &memo_text.as_bytes()[..end];
+
+    let mut plain = Zeroizing::new([0u8; crate::MEMO_PLAINTEXT_LEN]);
+    // Bytes 0..32 reserved zero for native VYLT (matches MEMO_PLAINTEXT_LEN layout).
+    plain[32..40].copy_from_slice(&value_motes.to_le_bytes());
+    for (i, &limb) in blinding.iter().enumerate() {
+        plain[40 + i * 8..48 + i * 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    plain[72] = text_bytes.len() as u8;
+    plain[73..73 + text_bytes.len()].copy_from_slice(text_bytes);
+
+    let mut stream_hasher = blake3::Hasher::new_keyed(&enc_key);
+    stream_hasher.update(b"veylith.pq_note.memo.stream.v2");
+    let mut keystream = Zeroizing::new([0u8; crate::MEMO_PLAINTEXT_LEN]);
+    stream_hasher.finalize_xof().fill(&mut *keystream);
+
+    let mut ciphertext = vec![0u8; crate::MEMO_PLAINTEXT_LEN];
+    for i in 0..crate::MEMO_PLAINTEXT_LEN {
+        ciphertext[i] = plain[i] ^ keystream[i];
+    }
+    let tag = pq_note_memo_tag(&mac_key, note_commitment, &kem_ct, &ciphertext);
+    Ok((kem_ct, crate::EncryptedMemo { ciphertext, tag }))
+}
+
+/// Attempts to decrypt and authenticate a `VeyNote v2` note memo using `recipient_kem`.
+///
+/// Verifies the BLAKE3 keyed MAC bound to `(note_commitment, kem_ct)` in constant time,
+/// canonical Goldilocks blinding limbs, zero padding bytes, and UTF-8 memo text.
+pub fn decrypt_pq_note_memo(
+    recipient_kem: &HybridKemKeypair,
+    note_commitment: &[u64; 4],
+    kem_ct: &HybridKemCiphertext,
+    memo: &crate::EncryptedMemo,
+) -> Option<PqNoteMemoPlaintext> {
+    if memo.ciphertext.len() != crate::MEMO_PLAINTEXT_LEN {
+        return None;
+    }
+    let shared_secret = recipient_kem.decapsulate(kem_ct).ok()?;
+    let (enc_key, mac_key) = pq_note_memo_keys(&shared_secret, note_commitment, kem_ct);
+    let expected_tag = pq_note_memo_tag(&mac_key, note_commitment, kem_ct, &memo.ciphertext);
+    if !crate::ct_eq_bytes(&memo.tag, &expected_tag) {
+        return None;
+    }
+
+    let mut stream_hasher = blake3::Hasher::new_keyed(&enc_key);
+    stream_hasher.update(b"veylith.pq_note.memo.stream.v2");
+    let mut keystream = Zeroizing::new([0u8; crate::MEMO_PLAINTEXT_LEN]);
+    stream_hasher.finalize_xof().fill(&mut *keystream);
+
+    let mut plain = Zeroizing::new([0u8; crate::MEMO_PLAINTEXT_LEN]);
+    for i in 0..crate::MEMO_PLAINTEXT_LEN {
+        plain[i] = memo.ciphertext[i] ^ keystream[i];
+    }
+    if plain[..32] != [0u8; 32] {
+        return None;
+    }
+    let mut val_bytes = [0u8; 8];
+    val_bytes.copy_from_slice(&plain[32..40]);
+    let value_motes = u64::from_le_bytes(val_bytes);
+
+    let mut blinding = [0u64; 4];
+    for (i, limb) in blinding.iter_mut().enumerate() {
+        let mut lb = [0u8; 8];
+        lb.copy_from_slice(&plain[40 + i * 8..48 + i * 8]);
+        let v = u64::from_le_bytes(lb);
+        if v >= crate::poseidon2::GOLDILOCKS_MODULUS {
+            return None;
+        }
+        *limb = v;
+    }
+    let text_len = plain[72] as usize;
+    if text_len > crate::MAX_MEMO_TEXT_LEN {
+        return None;
+    }
+    if plain[73 + text_len..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let memo_text = std::str::from_utf8(&plain[73..73 + text_len])
+        .ok()?
+        .to_string();
+    Some(PqNoteMemoPlaintext {
+        value_motes,
+        blinding,
+        memo_text,
+    })
+}
+
 #[cfg(test)]
 mod pass7_tests {
     use super::*;
     use crate::DeterministicRng;
+
+    #[test]
+    fn pq_note_memo_roundtrips_and_rejects_commitment_or_ciphertext_tamper() {
+        let mut rng = DeterministicRng::from_seed(7799);
+        let kp = HybridKemKeypair::generate(&mut rng).expect("generate hybrid kem");
+        let other = HybridKemKeypair::generate(&mut rng).expect("generate other kem");
+        let commit = [11u64, 22, 33, 44];
+        let blinding = [101u64, 202, 303, 404];
+        let (kem_ct, memo) = encrypt_pq_note_memo(
+            &mut rng,
+            &kp.public_key(),
+            &commit,
+            42_000,
+            blinding,
+            "pq-note",
+        )
+        .expect("encrypt pq memo");
+
+        let opened = decrypt_pq_note_memo(&kp, &commit, &kem_ct, &memo).expect("decrypt pq memo");
+        assert_eq!(opened.value_motes, 42_000);
+        assert_eq!(opened.blinding, blinding);
+        assert_eq!(opened.memo_text, "pq-note");
+
+        // Wrong recipient must fail.
+        assert!(decrypt_pq_note_memo(&other, &commit, &kem_ct, &memo).is_none());
+        // Tampered commitment AAD must fail.
+        let mut bad_commit = commit;
+        bad_commit[0] ^= 1;
+        assert!(decrypt_pq_note_memo(&kp, &bad_commit, &kem_ct, &memo).is_none());
+        // Tampered ciphertext must fail.
+        let mut bad_memo = memo.clone();
+        bad_memo.ciphertext[0] ^= 0x80;
+        assert!(decrypt_pq_note_memo(&kp, &commit, &kem_ct, &bad_memo).is_none());
+    }
+
+    #[test]
+    fn tls_x25519_mlkem768_rejects_low_order_client_share_immediately() {
+        let mut rng = DeterministicRng::from_seed(7798);
+        let cli = TlsX25519MlKem768Keypair::generate(&mut rng).expect("generate tls kx");
+        let mut low_order_share = cli.client_share().to_vec();
+        // Overwrite the 32-byte X25519 client share with order-4 point u = 1 ([1, 0, ..., 0]).
+        low_order_share[MLKEM768_PUBLIC_KEY_LEN..].fill(0);
+        low_order_share[MLKEM768_PUBLIC_KEY_LEN] = 1;
+        assert_eq!(
+            TlsX25519MlKem768Keypair::encapsulate_for_tls(&mut rng, &low_order_share),
+            Err(PqKemError::LowOrderSharedSecret)
+        );
+    }
 
     #[test]
     fn rejects_non_canonical_x25519_u_coordinates_in_pubkey_and_ciphertext() {

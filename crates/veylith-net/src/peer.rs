@@ -5,7 +5,11 @@ use curve25519_dalek::{
     ristretto::{CompressedRistretto, RistrettoPoint},
     scalar::Scalar,
 };
-use veylith_consensus::{DagHeader, DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_HEADER_PARENTS};
+use veylith_consensus::{
+    is_supported_dag_header_suite as consensus_supported_dag_header_suite, DagHeader,
+    DAG_HEADER_SUITE_V1_TRAPDOOR, DAG_HEADER_SUITE_V2_MLDSA, MAX_HEADER_PARENTS,
+};
+use veylith_crypto::pq_sig::{is_pq_id, MLDSA65_CHECKPOINT_DOMAIN};
 use veylith_crypto::{
     hash32, hash_to_scalar, is_valid_non_identity_point, slope_commitment_leaf,
     verify_checkpoint_sig, MerkleAccumulator, RoundTrapdoorSig,
@@ -26,7 +30,7 @@ pub const PENALTY_OVERSIZED_FRAME: i32 = -50;
 
 /// Returns `true` when `suite` is a supported `DagHeader` cryptographic suite.
 pub fn is_supported_dag_header_suite(suite: u8) -> bool {
-    suite == DAG_HEADER_SUITE_V1_TRAPDOOR
+    consensus_supported_dag_header_suite(suite)
 }
 
 /// Bounded peer reputation score table enforcing DoS penalties and auto-banning (per-IP on external addresses).
@@ -174,7 +178,12 @@ impl PreVerifyGate {
             | VeyTx::RingShielded { .. }
             | VeyTx::Transparent { .. }
             | VeyTx::Unshield { .. }
-            | VeyTx::Shield { .. } => {
+            | VeyTx::Shield { .. }
+            | VeyTx::PqTransparent { .. }
+            | VeyTx::PqShield { .. }
+            | VeyTx::PqShielded { .. }
+            | VeyTx::PqUnshield { .. }
+            | VeyTx::PqSlash { .. } => {
                 VerifiedCryptoTx::verify(tx.clone())
                     .map_err(|e| NetError::InvalidTransaction(e.to_string()))?;
                 Ok(digest)
@@ -218,17 +227,12 @@ impl PreVerifyGate {
         }
     }
 
-    /// Performs stateless structural, bounds, Merkle path, and Schnorr trapdoor verification on an incoming `DagHeader`.
+    /// Performs stateless structural, bounds, and signature verification on an incoming `DagHeader`.
     pub fn preverify_header(header: &DagHeader) -> Result<[u8; 32], NetError> {
         if !is_supported_dag_header_suite(header.crypto_suite) {
             return Err(NetError::InvalidHeader(format!(
                 "unsupported DAG header crypto suite: 0x{:02x}",
                 header.crypto_suite
-            )));
-        }
-        if header.round_sig.epoch != header.epoch || header.round_sig.round != header.round {
-            return Err(NetError::InvalidHeader(String::from(
-                "round_sig epoch/round mismatch",
             )));
         }
         if header.round == 0 && !header.parents.is_empty() {
@@ -242,12 +246,37 @@ impl PreVerifyGate {
             )));
         }
         let header_digest = header.digest();
-        verify_stateless_trapdoor_sig(
-            &header.author_burn_commitment,
-            &header_digest,
-            &header.round_sig,
-            NetError::InvalidHeader,
-        )?;
+        match header.crypto_suite {
+            DAG_HEADER_SUITE_V1_TRAPDOOR => {
+                if header.pq_sig.is_some() {
+                    return Err(NetError::InvalidHeader(String::from(
+                        "unexpected pq_sig on v1 trapdoor header",
+                    )));
+                }
+                if header.round_sig.epoch != header.epoch || header.round_sig.round != header.round
+                {
+                    return Err(NetError::InvalidHeader(String::from(
+                        "round_sig epoch/round mismatch",
+                    )));
+                }
+                verify_stateless_trapdoor_sig(
+                    &header.author_burn_commitment,
+                    &header_digest,
+                    &header.round_sig,
+                    NetError::InvalidHeader,
+                )?;
+            }
+            DAG_HEADER_SUITE_V2_MLDSA => {
+                header
+                    .verify_pq_signature(None)
+                    .map_err(|e| NetError::InvalidHeader(e.to_string()))?;
+            }
+            other => {
+                return Err(NetError::InvalidHeader(format!(
+                    "unsupported DAG header crypto suite: 0x{other:02x}"
+                )));
+            }
+        }
         Ok(header_digest)
     }
 
@@ -261,10 +290,28 @@ impl PreVerifyGate {
         )
     }
 
-    /// Performs stateless Schnorr verification on an incoming `P2pCheckpointAttestation`.
+    /// Performs stateless classical Schnorr or post-quantum `ML-DSA-65` verification on an incoming
+    /// `P2pCheckpointAttestation`.
     pub fn preverify_checkpoint_attestation(
         att: &P2pCheckpointAttestation,
     ) -> Result<[u8; 32], NetError> {
+        if let Some((pk, sig)) = att.pq_sig.as_ref() {
+            if !is_pq_id(&att.validator_burn_commitment)
+                || pk.validator_id() != att.validator_burn_commitment
+                || att.sig_r != [0u8; 32]
+                || att.sig_s != [0u8; 32]
+            {
+                return Err(NetError::InvalidHeader(String::from(
+                    "PQ checkpoint attestation has invalid validator key or classical sig fields",
+                )));
+            }
+            if !pk.verify(MLDSA65_CHECKPOINT_DOMAIN, &att.bundle_digest, sig) {
+                return Err(NetError::InvalidHeader(String::from(
+                    "PQ checkpoint attestation ML-DSA-65 signature verification failed",
+                )));
+            }
+            return Ok(Self::checkpoint_attestation_key(att));
+        }
         if !is_valid_non_identity_point(&att.validator_burn_commitment) {
             return Err(NetError::InvalidHeader(String::from(
                 "checkpoint attestation has invalid validator key",

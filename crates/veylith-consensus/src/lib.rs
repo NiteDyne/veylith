@@ -4,16 +4,29 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use veylith_crypto::pq_sig::{
+    is_pq_id, is_valid_account_or_validator_id, MlDsa65PublicKey, MlDsa65Signature,
+    MLDSA65_DAG_HEADER_DOMAIN, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
+};
 use veylith_crypto::vrf::{verify_vrf, EpochBeacon, VrfOutput, VrfProof};
-use veylith_crypto::{hash32, is_valid_non_identity_point, verify_round_sig, RoundTrapdoorSig};
+use veylith_crypto::{
+    hash32, is_valid_non_identity_point, verify_round_sig, MerkleProof, RoundTrapdoorSig,
+};
 use veylith_ledger::codec::{read_round_sig, write_round_sig, BinReader, BinWriter};
 use veylith_ledger::{
-    ValidatorBondRecord, VeyTx, MAX_DELEGATION_MULTIPLE, MIN_VALIDATOR_SELF_BOND_VYLT,
-    MOTES_PER_VYLT,
+    dag_header_mldsa_sign_payload, ValidatorBondRecord, VeyTx, MAX_DELEGATION_MULTIPLE,
+    MIN_VALIDATOR_SELF_BOND_VYLT, MOTES_PER_VYLT,
 };
 
 /// Canonical DAG header cryptographic suite v1 (VeilStake Ristretto255 round trapdoor).
 pub const DAG_HEADER_SUITE_V1_TRAPDOOR: u8 = 0x01;
+/// Canonical DAG header cryptographic suite v2 (FIPS 204 `ML-DSA-65` post-quantum signature).
+pub const DAG_HEADER_SUITE_V2_MLDSA: u8 = 0x02;
+
+/// Returns `true` when `suite` is an active supported `DagHeader` cryptographic suite.
+pub fn is_supported_dag_header_suite(suite: u8) -> bool {
+    suite == DAG_HEADER_SUITE_V1_TRAPDOOR || suite == DAG_HEADER_SUITE_V2_MLDSA
+}
 /// Minimum validator self-bond required for committee sortition eligibility (`10,000 VYLT` in motes).
 pub const MIN_COMMITTEE_SELF_BOND_MOTES: u64 = MIN_VALIDATOR_SELF_BOND_VYLT * MOTES_PER_VYLT;
 /// Maximum prior-round parent references allowed per DAG header.
@@ -63,6 +76,7 @@ pub enum ConsensusError {
     TooManyParents { max: usize, got: usize },
     InsufficientParents { required: usize, got: usize },
     UnsupportedCryptoSuite(u8),
+    ClassicalSuiteSunset,
 }
 
 impl fmt::Display for ConsensusError {
@@ -105,6 +119,9 @@ impl fmt::Display for ConsensusError {
             Self::UnsupportedCryptoSuite(suite) => {
                 write!(f, "unsupported DAG header crypto suite: 0x{suite:02x}")
             }
+            Self::ClassicalSuiteSunset => {
+                f.write_str("classical v1 DAG headers are disabled under pq_only_mode")
+            }
         }
     }
 }
@@ -137,6 +154,22 @@ pub struct DagHeader {
     pub parents: Vec<[u8; 32]>,
     pub tx_batch_root: [u8; 32],
     pub round_sig: RoundTrapdoorSig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig: Option<(Box<MlDsa65PublicKey>, Box<MlDsa65Signature>)>,
+}
+
+fn zero_round_sig_sentinel(epoch: u64, round: u64) -> RoundTrapdoorSig {
+    RoundTrapdoorSig {
+        epoch,
+        round,
+        slope_commitment: [0u8; 32],
+        slope_proof: MerkleProof {
+            leaf_index: 0,
+            siblings: Vec::new(),
+        },
+        challenge: [0u8; 32],
+        response: [0u8; 32],
+    }
 }
 
 impl DagHeader {
@@ -157,7 +190,60 @@ impl DagHeader {
             parents,
             tx_batch_root,
             round_sig,
+            pq_sig: None,
         }
+    }
+
+    /// Constructs a post-quantum `DAG_HEADER_SUITE_V2_MLDSA` header signed under `ML-DSA-65`.
+    pub fn new_pq(
+        epoch: u64,
+        round: u64,
+        author_validator_id: [u8; 32],
+        parents: Vec<[u8; 32]>,
+        tx_batch_root: [u8; 32],
+        pq_pubkey: MlDsa65PublicKey,
+        pq_signature: MlDsa65Signature,
+    ) -> Self {
+        Self {
+            crypto_suite: DAG_HEADER_SUITE_V2_MLDSA,
+            epoch,
+            round,
+            author_burn_commitment: author_validator_id,
+            parents,
+            tx_batch_root,
+            round_sig: zero_round_sig_sentinel(epoch, round),
+            pq_sig: Some((Box::new(pq_pubkey), Box::new(pq_signature))),
+        }
+    }
+
+    /// Verifies a `DAG_HEADER_SUITE_V2_MLDSA` header's `ML-DSA-65` public key binding and signature.
+    pub fn verify_pq_signature(
+        &self,
+        expected_pk_commitment: Option<[u8; 32]>,
+    ) -> Result<(), ConsensusError> {
+        if self.crypto_suite != DAG_HEADER_SUITE_V2_MLDSA {
+            return Err(ConsensusError::UnsupportedCryptoSuite(self.crypto_suite));
+        }
+        if !is_pq_id(&self.author_burn_commitment) {
+            return Err(ConsensusError::InvalidValidatorKey);
+        }
+        let Some((pk, sig)) = self.pq_sig.as_ref() else {
+            return Err(ConsensusError::InvalidTrapdoorSignature);
+        };
+        if pk.validator_id() != self.author_burn_commitment {
+            return Err(ConsensusError::InvalidValidatorKey);
+        }
+        if let Some(expected_commit) = expected_pk_commitment {
+            if pk.pk_commitment() != expected_commit {
+                return Err(ConsensusError::InvalidTrapdoorSignature);
+            }
+        }
+        let digest = self.digest();
+        let payload = dag_header_mldsa_sign_payload(self.epoch, self.round, &digest);
+        if !pk.verify(MLDSA65_DAG_HEADER_DOMAIN, &payload, sig) {
+            return Err(ConsensusError::InvalidTrapdoorSignature);
+        }
+        Ok(())
     }
 
     /// Computes the deterministic header digest signed by the validator's trapdoor key.
@@ -211,7 +297,17 @@ impl DagHeader {
             w.write_bytes32(p);
         }
         w.write_bytes32(&self.tx_batch_root);
-        write_round_sig(&mut w, &self.round_sig);
+        if self.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA {
+            if let Some((pk, sig)) = self.pq_sig.as_ref() {
+                w.write_bytes(pk.as_bytes());
+                w.write_bytes(sig.as_bytes());
+            } else {
+                w.write_bytes(&[]);
+                w.write_bytes(&[]);
+            }
+        } else {
+            write_round_sig(&mut w, &self.round_sig);
+        }
         w.into_vec()
     }
 
@@ -228,7 +324,7 @@ impl DagHeader {
                 let suite = r
                     .read_u8()
                     .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
-                if suite != DAG_HEADER_SUITE_V1_TRAPDOOR {
+                if !is_supported_dag_header_suite(suite) {
                     return Err(ConsensusError::UnsupportedCryptoSuite(suite));
                 }
                 suite
@@ -263,8 +359,26 @@ impl DagHeader {
         let tx_batch_root = r
             .read_bytes32()
             .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
-        let round_sig =
-            read_round_sig(&mut r).map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
+        let (round_sig, pq_sig) = if crypto_suite == DAG_HEADER_SUITE_V2_MLDSA {
+            let pk_bytes = r
+                .read_bytes(MLDSA65_PUBLIC_KEY_LEN)
+                .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
+            let sig_bytes = r
+                .read_bytes(MLDSA65_SIGNATURE_LEN)
+                .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
+            let pk = MlDsa65PublicKey::from_bytes(&pk_bytes)
+                .map_err(|_| ConsensusError::InvalidValidatorKey)?;
+            let sig = MlDsa65Signature::from_bytes(&sig_bytes)
+                .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
+            (
+                zero_round_sig_sentinel(epoch, round),
+                Some((Box::new(pk), Box::new(sig))),
+            )
+        } else {
+            let rs =
+                read_round_sig(&mut r).map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
+            (rs, None)
+        };
         r.finish()
             .map_err(|_| ConsensusError::InvalidTrapdoorSignature)?;
         Ok(Self {
@@ -275,6 +389,7 @@ impl DagHeader {
             parents,
             tx_batch_root,
             round_sig,
+            pq_sig,
         })
     }
 }
@@ -495,6 +610,29 @@ pub fn select_epoch_committee_with_vrf_proofs(
     select_epoch_committee_with_vrf_proofs_for_epoch(0, candidates, epoch_beacon, max_committee)
 }
 
+/// Pure post-quantum hash-based stake-weighted epoch committee sortition (zero ECVRF / elliptic curves).
+///
+/// Filters eligible non-slashed, non-unbonding candidates with valid classical or PQ `ML-DSA-65`
+/// validator IDs and `self_bond_motes >= MIN_COMMITTEE_SELF_BOND_MOTES`, domain-separates
+/// `(epoch, epoch_beacon)` via BLAKE3, and applies exact 256-bit integer stake-weighted selection.
+pub fn select_epoch_committee_pq_hash(
+    epoch: u64,
+    candidates: &[StakeCandidate],
+    epoch_beacon: [u8; 32],
+    max_committee: usize,
+) -> Vec<[u8; 32]> {
+    let eligible: Vec<StakeCandidate> = candidates
+        .iter()
+        .copied()
+        .filter(|c| is_valid_account_or_validator_id(&c.validator_id))
+        .collect();
+    let pq_beacon = hash32(
+        b"veylith.consensus.pq_sortition.v2",
+        &[&epoch.to_le_bytes(), &epoch_beacon],
+    );
+    select_epoch_committee_stake_weighted(&eligible, pq_beacon, max_committee)
+}
+
 /// Equivocation slashing proof automatically produced by VeyDAG nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashEvidence {
@@ -518,6 +656,7 @@ pub struct VeyDag {
     max_admitted_round: u64,
     pub committed_anchors: Vec<CommittedAnchor>,
     pub committed_rounds: Vec<u64>,
+    pub pq_only_mode: bool,
 }
 
 impl VeyDag {
@@ -545,7 +684,7 @@ impl VeyDag {
         }
         let mut committee = BTreeMap::new();
         for member in committee_members {
-            if !is_valid_non_identity_point(&member.burn_commitment) {
+            if !is_valid_account_or_validator_id(&member.burn_commitment) {
                 return Err(ConsensusError::InvalidValidatorKey);
             }
             if committee
@@ -569,7 +708,13 @@ impl VeyDag {
             max_admitted_round: 0,
             committed_anchors: Vec::new(),
             committed_rounds: Vec::new(),
+            pq_only_mode: false,
         })
+    }
+
+    /// Enables irreversible `pq_only_mode` rejecting classical v1 (`DAG_HEADER_SUITE_V1_TRAPDOOR`) headers.
+    pub fn enable_pq_only_mode(&mut self) {
+        self.pq_only_mode = true;
     }
 
     /// Byzantine quorum threshold `floor((n + f) / 2) + 1` for `f = floor((n - 1) / 3)`.
@@ -676,8 +821,11 @@ impl VeyDag {
         &mut self,
         header: DagHeader,
     ) -> Result<Option<SlashEvidence>, ConsensusError> {
-        if header.crypto_suite != DAG_HEADER_SUITE_V1_TRAPDOOR {
+        if !is_supported_dag_header_suite(header.crypto_suite) {
             return Err(ConsensusError::UnsupportedCryptoSuite(header.crypto_suite));
+        }
+        if self.pq_only_mode && header.crypto_suite < DAG_HEADER_SUITE_V2_MLDSA {
+            return Err(ConsensusError::ClassicalSuiteSunset);
         }
         if header.epoch != self.epoch {
             return Err(ConsensusError::WrongEpoch {
@@ -691,9 +839,6 @@ impl VeyDag {
                 epoch_rounds: self.epoch_rounds,
             });
         }
-        if header.round_sig.epoch != header.epoch || header.round_sig.round != header.round {
-            return Err(ConsensusError::SignatureMetadataMismatch);
-        }
 
         let epoch_slope_root = *self
             .committee
@@ -701,15 +846,32 @@ impl VeyDag {
             .ok_or(ConsensusError::UnknownValidator)?;
 
         let digest = header.digest();
-        if !verify_round_sig(
-            header.author_burn_commitment,
-            epoch_slope_root,
-            self.epoch,
-            self.epoch_rounds,
-            digest,
-            &header.round_sig,
-        ) {
-            return Err(ConsensusError::InvalidTrapdoorSignature);
+        match header.crypto_suite {
+            DAG_HEADER_SUITE_V1_TRAPDOOR => {
+                if header.pq_sig.is_some()
+                    || !is_valid_non_identity_point(&header.author_burn_commitment)
+                {
+                    return Err(ConsensusError::InvalidTrapdoorSignature);
+                }
+                if header.round_sig.epoch != header.epoch || header.round_sig.round != header.round
+                {
+                    return Err(ConsensusError::SignatureMetadataMismatch);
+                }
+                if !verify_round_sig(
+                    header.author_burn_commitment,
+                    epoch_slope_root,
+                    self.epoch,
+                    self.epoch_rounds,
+                    digest,
+                    &header.round_sig,
+                ) {
+                    return Err(ConsensusError::InvalidTrapdoorSignature);
+                }
+            }
+            DAG_HEADER_SUITE_V2_MLDSA => {
+                header.verify_pq_signature(Some(epoch_slope_root))?;
+            }
+            other => return Err(ConsensusError::UnsupportedCryptoSuite(other)),
         }
 
         if header.round == 0 {
@@ -835,6 +997,31 @@ impl VeyDag {
                         .or_insert_with(|| vec![existing_digest])
                         .push(digest);
                     self.try_commit_anchors();
+                }
+                if header.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA
+                    && existing.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA
+                {
+                    if let (Some((pk_e, sig_e)), Some((_, sig_h))) =
+                        (existing.pq_sig, header.pq_sig)
+                    {
+                        let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
+                            (existing_digest, sig_e, digest, sig_h)
+                        } else {
+                            (digest, sig_h, existing_digest, sig_e)
+                        };
+                        return Ok(Some(SlashEvidence {
+                            slash_tx: VeyTx::PqSlash {
+                                validator_id: header.author_burn_commitment,
+                                pq_pubkey: pk_e,
+                                epoch: header.epoch,
+                                round: header.round,
+                                digest_a,
+                                sig_a,
+                                digest_b,
+                                sig_b,
+                            },
+                        }));
+                    }
                 }
                 let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
                     (
@@ -2669,5 +2856,120 @@ mod tests {
         );
         assert!(dag2.insert_header(h_real).unwrap().is_some());
         assert!(dag2.insert_header(p_hon).unwrap().is_none());
+    }
+
+    #[test]
+    fn mldsa65_pq_dag_commit_pq_slash_sortition_and_pq_only_sunset() {
+        use veylith_crypto::{DeterministicRng, MlDsa65Keypair};
+        use veylith_ledger::LedgerState;
+
+        let mut rng = DeterministicRng::from_seed(9191);
+        let pq_vals: Vec<MlDsa65Keypair> =
+            (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+        let committee: Vec<EpochValidator> = pq_vals
+            .iter()
+            .map(|kp| EpochValidator {
+                burn_commitment: kp.validator_id(),
+                epoch_slope_root: kp.public_key().pk_commitment(),
+            })
+            .collect();
+
+        // Pure PQ hash sortition selects deterministically without ECVRF keys.
+        let cands: Vec<StakeCandidate> = pq_vals
+            .iter()
+            .enumerate()
+            .map(|(i, kp)| StakeCandidate {
+                validator_id: kp.validator_id(),
+                vrf_pubkey: [0u8; 32],
+                self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES + (i as u64) * MOTES_PER_VYLT,
+                delegated_motes: 0,
+                slashed: false,
+                unbonding: false,
+            })
+            .collect();
+        let selected_a = select_epoch_committee_pq_hash(1, &cands, [0x77u8; 32], 4);
+        let mut cands_rev = cands.clone();
+        cands_rev.reverse();
+        let selected_b = select_epoch_committee_pq_hash(1, &cands_rev, [0x77u8; 32], 4);
+        assert_eq!(selected_a.len(), 4);
+        assert_eq!(selected_a, selected_b);
+
+        let mut dag = VeyDag::new_with_beacon(1, 32, committee, [0x55u8; 32]).unwrap();
+        dag.enable_pq_only_mode();
+
+        let sign_pq_hdr = |rng: &mut DeterministicRng,
+                           kp: &MlDsa65Keypair,
+                           round: u64,
+                           parents: Vec<[u8; 32]>,
+                           batch_root: [u8; 32]| {
+            let vid = kp.validator_id();
+            let digest = DagHeader::compute_digest(
+                DAG_HEADER_SUITE_V2_MLDSA,
+                1,
+                round,
+                &vid,
+                &parents,
+                &batch_root,
+            );
+            let payload = dag_header_mldsa_sign_payload(1, round, &digest);
+            let sig = kp
+                .sign(rng, MLDSA65_DAG_HEADER_DOMAIN, &payload)
+                .expect("sign pq header");
+            DagHeader::new_pq(1, round, vid, parents, batch_root, kp.public_key(), sig)
+        };
+
+        // 3 rounds of ML-DSA-65 DAG headers commit round-0 wave anchor.
+        let mut prev_digests: Vec<[u8; 32]> = Vec::new();
+        for r in 0..3u64 {
+            let mut next_digests = Vec::new();
+            for (i, kp) in pq_vals.iter().enumerate() {
+                let hdr = sign_pq_hdr(
+                    &mut rng,
+                    kp,
+                    r,
+                    prev_digests.clone(),
+                    empty_batch_root(1, r + (i as u64) * 10),
+                );
+                let bin = hdr.encode_binary();
+                assert_eq!(DagHeader::decode_binary(&bin).unwrap(), hdr);
+                assert!(dag.insert_header(hdr.clone()).unwrap().is_none());
+                next_digests.push(hdr.digest());
+            }
+            prev_digests = next_digests;
+        }
+        assert_eq!(dag.committed_anchors.len(), 1);
+        assert_eq!(dag.committed_anchors[0].round, 0);
+
+        // Equivocation by PQ validator 0 at round 0 produces a valid VeyTx::PqSlash accepted by LedgerState.
+        let dup_hdr = sign_pq_hdr(&mut rng, &pq_vals[0], 0, vec![], [0xFEu8; 32]);
+        let evidence = dag
+            .insert_header(dup_hdr)
+            .unwrap()
+            .expect("pq equivocation must yield SlashEvidence");
+        assert!(matches!(evidence.slash_tx, VeyTx::PqSlash { .. }));
+
+        let mut ledger = LedgerState::bootstrap(100_000_000, [0x33u8; 32]).unwrap();
+        ledger
+            .register_stake(
+                1,
+                32,
+                pq_vals[0].validator_id(),
+                pq_vals[0].public_key().pk_commitment(),
+                10_000_000,
+            )
+            .unwrap();
+        ledger
+            .apply_tx(&evidence.slash_tx)
+            .expect("ledger applies VeyTx::PqSlash");
+        assert_eq!(ledger.total_slashed_motes, 10_000_000);
+
+        // Classical v1 header is rejected under pq_only_mode.
+        let cl_val = TrapdoorValidatorKey::generate(&mut rng);
+        let cl_sched = cl_val.prepare_epoch(1, 16).unwrap();
+        let cl_hdr = make_header(&cl_val, &cl_sched, 0, vec![], [0x11u8; 32]);
+        assert_eq!(
+            dag.insert_header(cl_hdr),
+            Err(ConsensusError::ClassicalSuiteSunset)
+        );
     }
 }

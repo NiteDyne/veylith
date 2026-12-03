@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "bsc-forensics"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -895,6 +895,17 @@ dependencies = [
  "rand_core 0.6.4",
  "sha3",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "fips204"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a823e139c2d539b1b735d31cdce8b0b356671585eac3d54dec79d1d15052093b"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
  "zeroize",
 ]
 
@@ -3447,7 +3458,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veylith-consensus"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rand_core 0.6.4",
  "serde",
@@ -3457,11 +3468,12 @@ dependencies = [
 
 [[package]]
 name = "veylith-crypto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "curve25519-dalek",
  "fips203",
+ "fips204",
  "rand_core 0.6.4",
  "serde",
  "zeroize",
@@ -3469,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-desktop"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "rand_core 0.6.4",
@@ -3484,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-explorer"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3495,17 +3507,18 @@ dependencies = [
 
 [[package]]
 name = "veylith-ledger"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
  "serde",
  "veylith-crypto",
+ "veylith-prover",
 ]
 
 [[package]]
 name = "veylith-net"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -3525,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-node"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
@@ -3546,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-prover"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "p3-air",
@@ -3569,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-sim"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
@@ -3586,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-storage"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "redb",
  "serde",
@@ -3597,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-wallet"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -3612,6 +3625,7 @@ dependencies = [
  "veylith-ledger",
  "veylith-net",
  "veylith-node",
+ "veylith-prover",
  "webpki-roots",
  "zeroize",
 ]

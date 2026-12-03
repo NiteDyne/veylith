@@ -20,7 +20,8 @@ use veylith_node::http::ws;
 use veylith_node::{
     BatchSubmitResponse, BridgeAnnounceResponse, BridgesResponse, CheckpointSyncBundle,
     FaucetRequest, FinalizedTxRecord, HealthResponse, NodeStateResponse, NotesResponse,
-    OnionSubmitResponse, SubmitTxResponse, TransparentAccountResponse, DEFAULT_NOTES_PAGE_LIMIT,
+    OnionSubmitResponse, PqNotesResponse, SubmitTxResponse, TransparentAccountResponse,
+    DEFAULT_NOTES_PAGE_LIMIT,
 };
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -224,7 +225,7 @@ fn build_tls_client_config(
                 .map_err(|e| format!("rejected custom CA certificate: {e}"))?;
         }
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = veylith_node::pq_tls_crypto_provider();
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS client version config failed: {e}"))?
@@ -1165,6 +1166,74 @@ impl RpcClient {
             total_outputs,
             has_more: false,
         })
+    }
+
+    /// Fetches all committed `VeyNote v2` post-quantum shielded outputs using bounded pagination
+    /// (`GET /api/pq_notes?from_leaf=...&limit=...`).
+    pub fn fetch_pq_notes(&self) -> Result<PqNotesResponse, String> {
+        const MAX_SYNC_PAGES: usize = 1_024;
+        let mut outputs = Vec::new();
+        let mut fcmp_root;
+        let mut spent_pq_nullifiers;
+
+        for _ in 0..MAX_SYNC_PAGES {
+            let from_leaf = outputs.len();
+            let page: PqNotesResponse = self.get_json(&format!(
+                "/api/pq_notes?from_leaf={from_leaf}&limit={DEFAULT_NOTES_PAGE_LIMIT}"
+            ))?;
+            if page.total_outputs < from_leaf {
+                return Err(format!(
+                    "node /api/pq_notes reported regressed total_outputs {} < {from_leaf}",
+                    page.total_outputs
+                ));
+            }
+            if page.outputs.is_empty() {
+                fcmp_root = page.fcmp_root;
+                spent_pq_nullifiers = page.spent_pq_nullifiers;
+                if page.total_outputs > outputs.len() {
+                    return Err(format!(
+                        "node /api/pq_notes returned empty page at leaf {from_leaf} while total_outputs={}",
+                        page.total_outputs
+                    ));
+                }
+                let total_outputs = outputs.len();
+                return Ok(PqNotesResponse {
+                    fcmp_root,
+                    spent_pq_nullifiers,
+                    outputs,
+                    from_leaf: 0,
+                    total_outputs,
+                    has_more: false,
+                });
+            }
+            for item in page.outputs {
+                if item.leaf_index != outputs.len() {
+                    return Err(format!(
+                        "node /api/pq_notes returned non-contiguous leaf_index {} (expected {})",
+                        item.leaf_index,
+                        outputs.len()
+                    ));
+                }
+                outputs.push(item);
+            }
+            fcmp_root = page.fcmp_root;
+            spent_pq_nullifiers = page.spent_pq_nullifiers;
+            let total_outputs = page.total_outputs;
+            if !page.has_more && outputs.len() >= total_outputs {
+                let total_outputs = outputs.len();
+                return Ok(PqNotesResponse {
+                    fcmp_root,
+                    spent_pq_nullifiers,
+                    outputs,
+                    from_leaf: 0,
+                    total_outputs,
+                    has_more: false,
+                });
+            }
+        }
+        Err(format!(
+            "node /api/pq_notes pagination exceeded safety cap of {MAX_SYNC_PAGES} pages"
+        ))
     }
 
     /// Fetches public network/epoch summary from the node.

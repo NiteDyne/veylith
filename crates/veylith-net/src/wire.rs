@@ -15,6 +15,9 @@ use veylith_crypto::pq_kem::{
     HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey, HYBRID_KEM_CIPHERTEXT_LEN,
     HYBRID_KEM_PUBLIC_KEY_LEN,
 };
+use veylith_crypto::pq_sig::{
+    MlDsa65PublicKey, MlDsa65Signature, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
+};
 use veylith_ledger::codec::{BinReader, BinWriter};
 use veylith_ledger::VeyTx;
 use zeroize::{Zeroize, Zeroizing};
@@ -38,8 +41,9 @@ pub(crate) const TCP_HANDSHAKE_MSG2_LEN: usize = 32 + 32 + HYBRID_KEM_CIPHERTEXT
 /// Wire length of TCP P2P handshake message 3 (`cli_sig[64]`).
 pub(crate) const TCP_HANDSHAKE_MSG3_LEN: usize = 64;
 
-/// Validator Schnorr attestation gossipped over P2P to assemble `2f+1` quorum checkpoint bundles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Validator attestation (classical Schnorr or post-quantum `ML-DSA-65`) gossipped over P2P
+/// to assemble `2f+1` quorum checkpoint bundles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct P2pCheckpointAttestation {
     pub epoch: u64,
     pub next_round: u64,
@@ -47,6 +51,30 @@ pub struct P2pCheckpointAttestation {
     pub validator_burn_commitment: [u8; 32],
     pub sig_r: [u8; 32],
     pub sig_s: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig: Option<(Box<MlDsa65PublicKey>, Box<MlDsa65Signature>)>,
+}
+
+impl P2pCheckpointAttestation {
+    /// Constructs a post-quantum `ML-DSA-65` checkpoint attestation (`sig_r`/`sig_s` zeroed).
+    pub fn new_pq(
+        epoch: u64,
+        next_round: u64,
+        bundle_digest: [u8; 32],
+        validator_id: [u8; 32],
+        pq_pubkey: MlDsa65PublicKey,
+        pq_signature: MlDsa65Signature,
+    ) -> Self {
+        Self {
+            epoch,
+            next_round,
+            bundle_digest,
+            validator_burn_commitment: validator_id,
+            sig_r: [0u8; 32],
+            sig_s: [0u8; 32],
+            pq_sig: Some((Box::new(pq_pubkey), Box::new(pq_signature))),
+        }
+    }
 }
 
 /// Canonical encrypted-binary P2P protocol messages.
@@ -159,15 +187,29 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, NetError> {
             Ok(w.into_vec())
         }
         WireMessage::CheckpointAttest(att) => {
-            let mut w = BinWriter::with_capacity(1 + 8 + 8 + 32 * 4);
-            w.write_u8(6);
-            w.write_u64(att.epoch);
-            w.write_u64(att.next_round);
-            w.write_bytes32(&att.bundle_digest);
-            w.write_bytes32(&att.validator_burn_commitment);
-            w.write_bytes32(&att.sig_r);
-            w.write_bytes32(&att.sig_s);
-            Ok(w.into_vec())
+            if let Some((pk, sig)) = att.pq_sig.as_ref() {
+                let mut w = BinWriter::with_capacity(
+                    1 + 8 + 8 + 64 + 8 + MLDSA65_PUBLIC_KEY_LEN + MLDSA65_SIGNATURE_LEN,
+                );
+                w.write_u8(7);
+                w.write_u64(att.epoch);
+                w.write_u64(att.next_round);
+                w.write_bytes32(&att.bundle_digest);
+                w.write_bytes32(&att.validator_burn_commitment);
+                w.write_bytes(pk.as_bytes());
+                w.write_bytes(sig.as_bytes());
+                Ok(w.into_vec())
+            } else {
+                let mut w = BinWriter::with_capacity(1 + 8 + 8 + 32 * 4);
+                w.write_u8(6);
+                w.write_u64(att.epoch);
+                w.write_u64(att.next_round);
+                w.write_bytes32(&att.bundle_digest);
+                w.write_bytes32(&att.validator_burn_commitment);
+                w.write_bytes32(&att.sig_r);
+                w.write_bytes32(&att.sig_s);
+                Ok(w.into_vec())
+            }
         }
     }
 }
@@ -298,7 +340,45 @@ pub fn decode_wire_message(bytes: &[u8]) -> Result<WireMessage, NetError> {
                 validator_burn_commitment,
                 sig_r,
                 sig_s,
+                pq_sig: None,
             }))
+        }
+        7 => {
+            let mut r = BinReader::new(body);
+            let epoch = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let next_round = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let bundle_digest = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let validator_burn_commitment = r
+                .read_bytes32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let pk_bytes = r
+                .read_bytes(MLDSA65_PUBLIC_KEY_LEN)
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let sig_bytes = r
+                .read_bytes(MLDSA65_SIGNATURE_LEN)
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let pk = MlDsa65PublicKey::from_bytes(&pk_bytes)
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let sig = MlDsa65Signature::from_bytes(&sig_bytes)
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            Ok(WireMessage::CheckpointAttest(
+                P2pCheckpointAttestation::new_pq(
+                    epoch,
+                    next_round,
+                    bundle_digest,
+                    validator_burn_commitment,
+                    pk,
+                    sig,
+                ),
+            ))
         }
         _ => Err(NetError::Serialization(format!(
             "unknown binary WireMessage tag {tag}"

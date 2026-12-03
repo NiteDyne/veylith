@@ -16,6 +16,7 @@ pub mod bulletproof;
 pub mod onion;
 pub mod poseidon2;
 pub mod pq_kem;
+pub mod pq_sig;
 pub mod triptych;
 pub mod vrf;
 
@@ -32,6 +33,7 @@ pub use bulletproof::RangeProof64;
 pub use commitment::*;
 pub use merkle::*;
 pub use pq_kem::*;
+pub use pq_sig::*;
 pub use stealth::*;
 pub use transparent::*;
 pub use trapdoor::*;

@@ -1693,3 +1693,163 @@ fn pq_phase1_hybrid_mlkem_stealth_output_roundtrip_spend_and_pq_sphinx_onion_e2e
     assert_eq!(charlie_notes[0].value_motes, 15 * MOTES_PER_VYLT);
     assert_eq!(charlie_notes[0].memo_text, "pq-ring-spend");
 }
+
+#[test]
+fn pq_only_wallet_end_to_end_mldsa_veynote_v2_and_classical_sunset() {
+    let mut rng = DeterministicRng::from_seed(9393);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "alice").unwrap();
+    store.create_wallet(&mut rng, "bob").unwrap();
+    let alice = store.get_entry("alice").unwrap().clone();
+    let bob = store.get_entry("bob").unwrap().clone();
+
+    let alice_pq = alice.pq_signing_keypair().expect("alice mldsa");
+    let bob_pq = bob.pq_signing_keypair().expect("bob mldsa");
+    let alice_id = alice_pq.account_id();
+    let bob_id = bob_pq.account_id();
+    let alice_addr = alice.pq_public_address().expect("alice VYLTP");
+    let bob_addr = bob.pq_public_address().expect("bob VYLTP");
+    assert_eq!(
+        veylith_crypto::parse_transparent_address(&alice_addr).unwrap(),
+        alice_id
+    );
+
+    // Boot a PQ-only testnet node from genesis round 0 with Alice's PQ account funded from OpsGasFloat.
+    let validators: Vec<veylith_crypto::TrapdoorValidatorKey> = (0..4)
+        .map(|_| veylith_crypto::TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_validators: Vec<veylith_crypto::MlDsa65Keypair> = (0..4)
+        .map(|_| veylith_crypto::MlDsa65Keypair::generate(&mut rng))
+        .collect();
+    let node_engine = NodeEngine::new_with_store_and_faucet_pq(
+        veylith_node::NodeConfig {
+            seed: 9394,
+            mode: veylith_node::NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: Some(64),
+        },
+        None,
+        validators,
+        pq_validators,
+        None,
+        Some(alice_id),
+        true,
+    )
+    .expect("boot PQ-only node");
+
+    let engine = Arc::new(RwLock::new(node_engine));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    let state = client.fetch_state().expect("fetch state");
+    assert!(state.pq_only_mode);
+    assert_eq!(state.pq_shielded_pool_motes, 0);
+
+    // 1. PqTransparent (Alice -> Bob VYLTP suite v2).
+    let fee = DEFAULT_FEE_MOTES;
+    let tx_pub = build_pq_transparent_tx(
+        &mut rng,
+        &client,
+        &alice_pq,
+        bob_id,
+        10 * MOTES_PER_VYLT,
+        fee,
+        Some(4242),
+    )
+    .expect("build PqTransparent");
+    client.submit_tx(&tx_pub).expect("submit PqTransparent");
+    let bob_acct = client
+        .fetch_transparent_account(&bob_addr)
+        .expect("bob acct");
+    assert_eq!(bob_acct.balance_motes, 10 * MOTES_PER_VYLT);
+
+    // 2. PqShield (Bob t -> Alice VeyNote v2 STARK shielded note).
+    let alice_kem_pk = alice
+        .to_keypair()
+        .unwrap()
+        .hybrid_kem_public_key()
+        .expect("alice kem pk");
+    let bob_kem_pk = bob
+        .to_keypair()
+        .unwrap()
+        .hybrid_kem_public_key()
+        .expect("bob kem pk");
+    let tx_shield = build_pq_shield_tx(
+        &mut rng,
+        &client,
+        &bob_pq,
+        alice.pq_note_owner_pk().unwrap(),
+        &alice_kem_pk,
+        6 * MOTES_PER_VYLT,
+        fee,
+        "pq-shield-e2e",
+    )
+    .expect("build PqShield");
+    client.submit_tx(&tx_shield).expect("submit PqShield");
+
+    let pq_notes = client.fetch_pq_notes().expect("fetch /api/pq_notes");
+    let alice_notes = scan_pq_notes(&alice, &pq_notes).expect("scan alice pq notes");
+    assert_eq!(alice_notes.len(), 1);
+    assert_eq!(alice_notes[0].value_motes, 6 * MOTES_PER_VYLT);
+    assert!(!alice_notes[0].spent);
+
+    // 3. PqShielded private transfer with change (Alice -> Bob z_pq).
+    let tx_priv = build_pq_shielded_tx(
+        &mut rng,
+        &client,
+        &alice,
+        bob.pq_note_owner_pk().unwrap(),
+        &bob_kem_pk,
+        2 * MOTES_PER_VYLT,
+        fee,
+        "pq-private-e2e",
+    )
+    .expect("build PqShielded");
+    client.submit_tx(&tx_priv).expect("submit PqShielded");
+
+    let pq_notes2 = client.fetch_pq_notes().expect("fetch pq_notes 2");
+    let bob_notes = scan_pq_notes(&bob, &pq_notes2).expect("scan bob pq notes");
+    assert_eq!(bob_notes.len(), 1);
+    assert_eq!(bob_notes[0].value_motes, 2 * MOTES_PER_VYLT);
+    assert_eq!(bob_notes[0].memo_text, "pq-private-e2e");
+
+    // 4. PqUnshield (Bob z_pq -> Alice public VYLTP account).
+    let tx_unshield = build_pq_unshield_tx(
+        &mut rng,
+        &client,
+        &bob,
+        alice_id,
+        MOTES_PER_VYLT,
+        fee,
+        Some(8888),
+    )
+    .expect("build PqUnshield");
+    client.submit_tx(&tx_unshield).expect("submit PqUnshield");
+
+    // 5. Classical v1 tx is rejected under pq_only_mode.
+    let cl_kp = alice.transparent_keypair().unwrap();
+    let cl_outs = vec![veylith_ledger::TransparentOutput {
+        to_pubkey: bob_id,
+        amount_motes: 1_000,
+        memo_tag: None,
+    }];
+    let cl_bind =
+        veylith_ledger::compute_transparent_tx_binding(&cl_kp.public_key(), 0, &cl_outs, fee);
+    let (cl_r, cl_s) = cl_kp.sign(
+        &mut rng,
+        veylith_ledger::TRANSPARENT_TX_SIG_DOMAIN,
+        &cl_bind,
+    );
+    let cl_tx = VeyTx::Transparent {
+        from_pubkey: cl_kp.public_key(),
+        nonce: 0,
+        outputs: cl_outs,
+        fee_motes: fee,
+        sig_r: cl_r,
+        sig_s: cl_s,
+    };
+    assert!(client.submit_tx(&cl_tx).is_err());
+}

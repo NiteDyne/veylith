@@ -17,7 +17,18 @@
 use std::fmt;
 
 pub mod fcmp;
+pub mod note_v2;
 mod poseidon2_air;
+
+pub use fcmp::{
+    compute_note_commitment, compute_nullifier, derive_owner_pk, FcmpDigest, FcmpMerklePath,
+    FcmpSpendWitness, FcmpTree, FCMP_TREE_DEPTH,
+};
+pub use note_v2::{
+    absorb_note_v2_output, bytes32_to_fcmp_digest, prove_note_v2_transfer, verify_note_v2_transfer,
+    NoteV2OutputWitness, NoteV2PublicInputs, NoteV2TransferProof, MAX_NOTE_V2_OUTPUTS,
+    MAX_NOTE_V2_SPENDS, MAX_NOTE_V2_VALUE,
+};
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_challenger::DuplexChallenger;

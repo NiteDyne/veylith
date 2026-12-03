@@ -655,7 +655,7 @@ impl TlsServerConfig {
             .map_err(|e| format!("invalid TLS private key PEM: {e}"))?
             .ok_or_else(|| String::from("TLS private key PEM contains no private key"))?;
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = veylith_net::pq_tls_crypto_provider();
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS protocol configuration failed: {e}"))?

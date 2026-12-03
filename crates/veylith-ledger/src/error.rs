@@ -64,6 +64,8 @@ pub enum LedgerError {
     },
     DelegationCapExceeded,
     ExceedsEcosystemInfraVault,
+    ClassicalSuiteSunset,
+    InvalidPqProof(&'static str),
     CorruptSnapshot(&'static str),
 }
 
@@ -91,6 +93,7 @@ impl fmt::Display for LedgerError {
                 f,
                 "validator unbonding locked until epoch {unlock_epoch} (current epoch {current_epoch})"
             ),
+            Self::InvalidPqProof(reason) => write!(f, "invalid post-quantum proof: {reason}"),
             Self::CorruptSnapshot(reason) => f.write_str(reason),
             _ => {
                 let msg = match self {
@@ -180,10 +183,14 @@ impl fmt::Display for LedgerError {
                     Self::ExceedsEcosystemInfraVault => {
                         "grant exceeds remaining ecosystem_infra_remaining_motes"
                     }
+                    Self::ClassicalSuiteSunset => {
+                        "classical v1 cryptographic suite is disabled under pq_only_mode"
+                    }
                     Self::FeeBelowBaseFee { .. }
                     | Self::InvalidTransparentNonce { .. }
                     | Self::UnsupportedCryptoSuite(_)
                     | Self::UnbondingPeriodNotElapsed { .. }
+                    | Self::InvalidPqProof(_)
                     | Self::CorruptSnapshot(_) => "",
                 };
                 f.write_str(msg)

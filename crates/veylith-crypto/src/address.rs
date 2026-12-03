@@ -6,6 +6,8 @@ use crate::{ct_eq_bytes, decode_hex32, hash32, is_valid_non_identity_point, Stea
 
 /// Cryptographic address suite byte for v1 Ristretto255 keys (`VYLTP` / `VYLTZ`).
 pub const ADDR_SUITE_V1_RISTRETTO: u8 = 0x01;
+/// Cryptographic address suite byte for v2 post-quantum `ML-DSA-65` public account IDs (`VYLTP` / `VYTTP`).
+pub const ADDR_SUITE_V2_MLDSA65: u8 = 0x02;
 /// Native public / exchange address prefix on mainnet (`VYLTP...`, 66 chars total).
 pub const PUBLIC_ADDR_PREFIX_MAINNET: &str = "VYLTP";
 /// Native public / exchange address prefix on testnet (`VYTTP...`, 66 chars total).
@@ -182,11 +184,11 @@ fn encode_native_address(prefix: &str, suite: u8, payload: &[u8]) -> String {
     format!("{prefix}{}", encode_crockford_base32(&raw))
 }
 
-fn decode_native_address(
+fn decode_native_address_with_suite(
     body: &str,
     canonical_prefix: &str,
     expected_payload_len: usize,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<(u8, Vec<u8>), &'static str> {
     let expected_total = match expected_payload_len {
         32 => PUBLIC_BINARY_LEN,
         64 => SHIELDED_BINARY_LEN,
@@ -194,7 +196,12 @@ fn decode_native_address(
     };
     let decoded = decode_crockford_base32(body, expected_total)?;
     let suite = decoded[0];
-    if suite != ADDR_SUITE_V1_RISTRETTO {
+    let allowed = match expected_payload_len {
+        32 => suite == ADDR_SUITE_V1_RISTRETTO || suite == ADDR_SUITE_V2_MLDSA65,
+        64 => suite == ADDR_SUITE_V1_RISTRETTO,
+        _ => false,
+    };
+    if !allowed {
         return Err("unsupported address suite version");
     }
     let payload_end = 1 + expected_payload_len;
@@ -204,18 +211,34 @@ fn decode_native_address(
     if !ct_eq_bytes(got_checksum, &expected_checksum) {
         return Err("invalid address checksum");
     }
-    Ok(payload.to_vec())
+    Ok((suite, payload.to_vec()))
 }
 
-/// Formats a 32-byte compressed Ristretto255 public key as `VYLTP...` (Mainnet) or `VYTTP...` (Testnet).
+fn decode_native_address(
+    body: &str,
+    canonical_prefix: &str,
+    expected_payload_len: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let (_, payload) =
+        decode_native_address_with_suite(body, canonical_prefix, expected_payload_len)?;
+    Ok(payload)
+}
+
+/// Formats a 32-byte public account key (classical Ristretto255 or PQ `ML-DSA-65` account ID)
+/// as `VYLTP...` (Mainnet) or `VYTTP...` (Testnet).
 pub fn format_transparent_address_for_network(
     pubkey: &[u8; 32],
     network: AddressNetwork,
 ) -> String {
-    encode_native_address(network.public_prefix(), ADDR_SUITE_V1_RISTRETTO, pubkey)
+    let suite = if crate::is_pq_id(pubkey) {
+        ADDR_SUITE_V2_MLDSA65
+    } else {
+        ADDR_SUITE_V1_RISTRETTO
+    };
+    encode_native_address(network.public_prefix(), suite, pubkey)
 }
 
-/// Formats a 32-byte compressed Ristretto255 public key into the canonical `VYLTP...` address.
+/// Formats a 32-byte public account key into the canonical `VYLTP...` address.
 pub fn format_transparent_address(pubkey: &[u8; 32]) -> String {
     format_transparent_address_for_network(pubkey, AddressNetwork::Mainnet)
 }
@@ -229,11 +252,16 @@ pub fn parse_transparent_address_with_network(
     for network in [AddressNetwork::Mainnet, AddressNetwork::Testnet] {
         let prefix = network.public_prefix();
         if let Some(body) = strip_ascii_prefix_ignore_case(trimmed, prefix) {
-            let payload = decode_native_address(body, prefix, 32)?;
+            let (suite, payload) = decode_native_address_with_suite(body, prefix, 32)?;
             let mut pk = [0u8; 32];
             pk.copy_from_slice(&payload);
-            if !is_valid_non_identity_point(&pk) {
-                return Err("transparent address encodes an invalid or identity curve point");
+            let valid = match suite {
+                ADDR_SUITE_V1_RISTRETTO => is_valid_non_identity_point(&pk),
+                ADDR_SUITE_V2_MLDSA65 => crate::is_pq_id(&pk),
+                _ => false,
+            };
+            if !valid {
+                return Err("transparent address encodes an invalid or identity account key");
             }
             return Ok((Some(network), pk));
         }
@@ -422,11 +450,16 @@ fn parse_strict_native_target(addr_str: &str) -> Result<ParsedAddress, &'static 
     for network in [AddressNetwork::Mainnet, AddressNetwork::Testnet] {
         let pub_prefix = network.public_prefix();
         if let Some(body) = strip_ascii_prefix_ignore_case(addr_str, pub_prefix) {
-            let payload = decode_native_address(body, pub_prefix, 32)?;
+            let (suite, payload) = decode_native_address_with_suite(body, pub_prefix, 32)?;
             let mut pubkey = [0u8; 32];
             pubkey.copy_from_slice(&payload);
-            if !is_valid_non_identity_point(&pubkey) {
-                return Err("public address encodes an invalid or identity curve point");
+            let valid = match suite {
+                ADDR_SUITE_V1_RISTRETTO => is_valid_non_identity_point(&pubkey),
+                ADDR_SUITE_V2_MLDSA65 => crate::is_pq_id(&pubkey),
+                _ => false,
+            };
+            if !valid {
+                return Err("public address encodes an invalid or identity account key");
             }
             return Ok(ParsedAddress::Public { network, pubkey });
         }
@@ -534,5 +567,67 @@ impl PaymentUri {
             amount_motes,
             memo_tag,
         })
+    }
+}
+
+#[cfg(test)]
+mod pq_address_tests {
+    use super::*;
+    use crate::{DeterministicRng, MlDsa65Keypair};
+
+    #[test]
+    fn mldsa65_public_address_roundtrips_and_rejects_cross_suite_forgery() {
+        let mut rng = DeterministicRng::from_seed(9001);
+        let pq_kp = MlDsa65Keypair::generate(&mut rng);
+        let pq_id = pq_kp.account_id();
+        assert!(crate::is_pq_id(&pq_id));
+        assert!(!is_valid_non_identity_point(&pq_id));
+
+        let mainnet = format_transparent_address(&pq_id);
+        assert!(mainnet.starts_with(PUBLIC_ADDR_PREFIX_MAINNET));
+        assert_eq!(mainnet.len(), 66);
+        assert_eq!(
+            parse_transparent_address_with_network(&mainnet).expect("parse pq mainnet"),
+            (Some(AddressNetwork::Mainnet), pq_id)
+        );
+
+        let testnet = format_transparent_address_for_network(&pq_id, AddressNetwork::Testnet);
+        assert!(testnet.starts_with(PUBLIC_ADDR_PREFIX_TESTNET));
+        assert_eq!(
+            parse_transparent_address_for_network(&testnet, AddressNetwork::Testnet)
+                .expect("parse pq testnet"),
+            pq_id
+        );
+
+        // Cross-suite encoding: encoding a PQ ID with v1 suite byte must fail parsing.
+        let forged_v1 =
+            encode_native_address(PUBLIC_ADDR_PREFIX_MAINNET, ADDR_SUITE_V1_RISTRETTO, &pq_id);
+        assert!(parse_transparent_address(&forged_v1).is_err());
+
+        // Cross-suite encoding: encoding a classical Ristretto key with v2 suite byte must fail parsing.
+        let classical_pk = crate::TransparentKeypair::generate(&mut rng).public_key();
+        let forged_v2 = encode_native_address(
+            PUBLIC_ADDR_PREFIX_MAINNET,
+            ADDR_SUITE_V2_MLDSA65,
+            &classical_pk,
+        );
+        assert!(parse_transparent_address(&forged_v2).is_err());
+
+        // PaymentUri must roundtrip PQ addresses and reject cross-suite v2-over-classical forgeries.
+        let pq_uri = PaymentUri {
+            target: ParsedAddress::Public {
+                network: AddressNetwork::Mainnet,
+                pubkey: pq_id,
+            },
+            amount_motes: Some(1_500_000_000),
+            memo_tag: Some(42),
+        };
+        let encoded_uri = pq_uri.encode();
+        assert_eq!(
+            PaymentUri::parse(&encoded_uri).expect("parse pq uri"),
+            pq_uri
+        );
+        assert!(PaymentUri::parse(&format!("VYLT:{forged_v2}/1.5")).is_err());
+        assert!(PaymentUri::parse(&format!("VYLT:{forged_v1}/1.5")).is_err());
     }
 }

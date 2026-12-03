@@ -1709,6 +1709,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         received_manifests: VecDeque::new(),
         received_attestation_base: 0,
         received_attestations: VecDeque::new(),
+        pq_only_mode: false,
     }));
     let shutdown = Arc::new(AtomicBool::new(false));
     let srv_inner = Arc::clone(&inner);
@@ -2004,14 +2005,15 @@ fn p2p_checkpoint_attestation_preverifies_relays_and_penalizes_forged_sig() {
         validator_burn_commitment: val.burn_commitment,
         sig_r,
         sig_s,
+        pq_sig: None,
     };
 
     // Verify canonical binary wire round-trip (tag 6).
-    let encoded = encode_wire_message(&WireMessage::CheckpointAttest(att)).unwrap();
+    let encoded = encode_wire_message(&WireMessage::CheckpointAttest(att.clone())).unwrap();
     assert_eq!(encoded[0], 6);
     assert_eq!(
         decode_wire_message(&encoded).unwrap(),
-        WireMessage::CheckpointAttest(att)
+        WireMessage::CheckpointAttest(att.clone())
     );
 
     let mut node_a = P2pNode::spawn(
@@ -2042,7 +2044,9 @@ fn p2p_checkpoint_attestation_preverifies_relays_and_penalizes_forged_sig() {
     node_b.set_peers(vec![node_a.local_addr(), node_c.local_addr()]);
     node_c.set_peers(vec![node_b.local_addr()]);
 
-    node_a.broadcast_checkpoint_attestation(att).unwrap();
+    node_a
+        .broadcast_checkpoint_attestation(att.clone())
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut received = Vec::new();
     while Instant::now() < deadline {
@@ -2053,10 +2057,10 @@ fn p2p_checkpoint_attestation_preverifies_relays_and_penalizes_forged_sig() {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert_eq!(received, vec![att]);
+    assert_eq!(received, vec![att.clone()]);
 
     // Forged Schnorr signature must be rejected and penalize the sender without reaching node_c.
-    let mut forged = att;
+    let mut forged = att.clone();
     forged.sig_s[0] ^= 0x01;
     assert!(PreVerifyGate::preverify_checkpoint_attestation(&forged).is_err());
     let mut raw_cli = EncryptedPeerStream::connect(&node_b.local_addr()).unwrap();
@@ -2085,11 +2089,12 @@ fn checkpoint_attestation_dedup_ignores_unbound_meta_and_pex_failures_evict_only
         validator_burn_commitment: val.burn_commitment,
         sig_r,
         sig_s,
+        pq_sig: None,
     };
     let att_b = P2pCheckpointAttestation {
         epoch: 999,
         next_round: 777_777,
-        ..att_a
+        ..att_a.clone()
     };
     assert_eq!(
         PreVerifyGate::checkpoint_attestation_key(&att_a),
@@ -2192,10 +2197,11 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         validator_burn_commitment: rogue_val.burn_commitment,
         sig_r,
         sig_s,
+        pq_sig: None,
     };
     for _ in 0..4 {
         dispatch_inbound_wire_message(
-            WireMessage::CheckpointAttest(rogue_att),
+            WireMessage::CheckpointAttest(rogue_att.clone()),
             rogue_peer,
             &node.inner,
             &node.sender,
@@ -2231,12 +2237,13 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         validator_burn_commitment: honest_val.burn_commitment,
         sig_r: [0x11; 32],
         sig_s: [0x22; 32],
+        pq_sig: None,
     };
     for ip_idx in 1..=50u8 {
         let atk_peer: SocketAddr = format!("203.0.113.{ip_idx}:9001").parse().unwrap();
         for _ in 0..3 {
             assert!(!dispatch_inbound_wire_message(
-                WireMessage::CheckpointAttest(forged_att),
+                WireMessage::CheckpointAttest(forged_att.clone()),
                 atk_peer,
                 &node.inner,
                 &node.sender,
@@ -2251,6 +2258,7 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         validator_burn_commitment: honest_val.burn_commitment,
         sig_r: hon_r,
         sig_s: hon_s,
+        pq_sig: None,
     };
     let honest_peer: SocketAddr = "198.51.100.77:9001".parse().unwrap();
     assert!(
@@ -2262,6 +2270,60 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         ),
         "honest validator attestation must still pass after forged flood from attacker IPs"
     );
+
+    // 8. PQ ML-DSA-65 checkpoint attestation wire roundtrip (tag 7) & pq_only_mode rejection.
+    let pq_val = veylith_crypto::MlDsa65Keypair::generate(&mut rng);
+    let pq_digest = [0x99u8; 32];
+    let pq_sig = pq_val
+        .sign(
+            &mut rng,
+            veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
+            &pq_digest,
+        )
+        .expect("sign pq checkpoint");
+    let pq_att = P2pCheckpointAttestation::new_pq(
+        1,
+        4,
+        pq_digest,
+        pq_val.validator_id(),
+        pq_val.public_key(),
+        pq_sig,
+    );
+    let pq_enc = encode_wire_message(&WireMessage::CheckpointAttest(pq_att.clone())).unwrap();
+    assert_eq!(pq_enc[0], 7);
+    assert_eq!(
+        decode_wire_message(&pq_enc).unwrap(),
+        WireMessage::CheckpointAttest(pq_att.clone())
+    );
+    assert!(PreVerifyGate::preverify_checkpoint_attestation(&pq_att).is_ok());
+
+    node.set_committee_keys(HashSet::from([
+        honest_val.burn_commitment,
+        pq_val.validator_id(),
+    ]));
+    node.set_pq_only_mode(true);
+    let (hon_r2, hon_s2) = honest_val.sign_checkpoint(&mut rng, &[0xAA; 32]);
+    let cl_att = P2pCheckpointAttestation {
+        epoch: 1,
+        next_round: 4,
+        bundle_digest: [0xAA; 32],
+        validator_burn_commitment: honest_val.burn_commitment,
+        sig_r: hon_r2,
+        sig_s: hon_s2,
+        pq_sig: None,
+    };
+    assert!(!dispatch_inbound_wire_message(
+        WireMessage::CheckpointAttest(cl_att),
+        honest_peer,
+        &node.inner,
+        &node.sender,
+    ));
+    assert!(dispatch_inbound_wire_message(
+        WireMessage::CheckpointAttest(pq_att),
+        honest_peer,
+        &node.inner,
+        &node.sender,
+    ));
 
     // 8. Discovery SSRF filter rejects NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), and Teredo (2001:0::/32).
     for blocked in [

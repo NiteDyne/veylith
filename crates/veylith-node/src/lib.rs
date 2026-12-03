@@ -12,6 +12,7 @@ mod tests;
 pub use engine::*;
 pub use rpc::*;
 pub use types::*;
+pub use veylith_net::pq_tls_crypto_provider;
 
 /// Default transaction fee in motes (0.00001 VYLT) for local devnet wallet transfers.
 pub const DEFAULT_FEE_MOTES: u64 = 10_000;

@@ -4,22 +4,36 @@ use std::collections::HashSet;
 
 use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
-use veylith_crypto::pq_kem::{derive_hybrid_stealth_secret, HybridKemPublicKey};
+use veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
+use veylith_crypto::pq_kem::{
+    decrypt_pq_note_memo, derive_hybrid_stealth_secret, encrypt_pq_note_memo, HybridKemPublicKey,
+};
+use veylith_crypto::pq_sig::{
+    MlDsa65Keypair, MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
+};
 use veylith_crypto::{
     decode_hex32, derive_key_image, derive_stealth_output, encrypt_note_memo,
-    prove_asset_payment_disclosure_as_recipient, prove_blinding_excess, prove_spend_auth,
-    random_nonzero_scalar, random_scalar, AssetId, MerkleAccumulator, MerkleProof,
-    PaymentDisclosureProof, RangeProof64, RingMember, RingSpendProof, StealthAddress,
+    format_transparent_address, prove_asset_payment_disclosure_as_recipient, prove_blinding_excess,
+    prove_spend_auth, random_nonzero_scalar, random_scalar, AssetId, MerkleAccumulator,
+    MerkleProof, PaymentDisclosureProof, RangeProof64, RingMember, RingSpendProof, StealthAddress,
     StealthKeypair, TransparentKeypair, ValueCommitment,
 };
 use veylith_ledger::{
-    compute_ring_inputs_binding, compute_shield_tx_binding, compute_transparent_tx_binding,
-    compute_tx_binding, compute_unshield_inputs_binding, RingSpend, ShieldedOutput, ShieldedSpend,
+    compute_pq_shield_tx_binding, compute_pq_shielded_tx_binding,
+    compute_pq_transparent_tx_binding, compute_pq_unshield_tx_binding, compute_ring_inputs_binding,
+    compute_shield_tx_binding, compute_transparent_tx_binding, compute_tx_binding,
+    compute_unshield_inputs_binding, PqShieldedOutput, RingSpend, ShieldedOutput, ShieldedSpend,
     TransparentOutput, VeyTx, MAX_RING_SIZE, MIN_RING_SIZE, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
     TRANSPARENT_TX_SIG_DOMAIN,
 };
 use veylith_node::{
-    NotesResponse, SubmitTxResponse, VerifyDisclosureRequest, VerifyDisclosureResponse,
+    NotesResponse, PqNotesResponse, SubmitTxResponse, VerifyDisclosureRequest,
+    VerifyDisclosureResponse,
+};
+use veylith_prover::{
+    bytes32_to_fcmp_digest, compute_note_commitment, compute_nullifier, prove_note_v2_transfer,
+    FcmpDigest, FcmpSpendWitness, FcmpTree, NoteV2OutputWitness, MAX_NOTE_V2_SPENDS,
+    MAX_NOTE_V2_VALUE,
 };
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -1061,4 +1075,417 @@ pub fn shield_to_address(
         .checked_mul(MOTES_PER_VYLT)
         .ok_or_else(|| String::from("amount overflow"))?;
     shield_to_address_motes(rng, client, recipient, amount_motes, memo)
+}
+
+/// Owned `VeyNote v2` post-quantum shielded note recovered from `/api/pq_notes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedPqNote {
+    pub leaf_index: usize,
+    pub note_commitment: FcmpDigest,
+    pub value_motes: u64,
+    pub rho: u64,
+    pub rcm: u64,
+    pub memo_text: String,
+    pub spent: bool,
+}
+
+fn random_goldilocks_u64(rng: &mut impl CryptoRngCore) -> u64 {
+    loop {
+        let v = rng.next_u64();
+        if v < GOLDILOCKS_MODULUS {
+            return v;
+        }
+    }
+}
+
+/// Reconstructs the local `FcmpTree` from `PqNotesResponse` and verifies its root matches the node.
+pub fn build_local_fcmp_tree(notes: &PqNotesResponse) -> Result<FcmpTree, String> {
+    let mut tree = FcmpTree::default();
+    for (expected_idx, item) in notes.outputs.iter().enumerate() {
+        if item.leaf_index != expected_idx {
+            return Err(format!(
+                "non-contiguous PQ leaf index {} (expected {expected_idx})",
+                item.leaf_index
+            ));
+        }
+        tree.append(item.output.note_commitment)
+            .map_err(|e| format!("FCMP tree append failed: {e}"))?;
+    }
+    if tree.root() != notes.fcmp_root {
+        return Err(String::from(
+            "rebuilt local FCMP tree root mismatches node fcmp_root",
+        ));
+    }
+    Ok(tree)
+}
+
+/// Scans `PqNotesResponse` for `VeyNote v2` notes owned by `owner`, verifying commitment preimages
+/// and marking spent nullifiers.
+pub fn scan_pq_notes(
+    owner: &crate::WalletEntry,
+    notes: &PqNotesResponse,
+) -> Result<Vec<ScannedPqNote>, String> {
+    let kp = owner.to_keypair()?;
+    let kem = kp
+        .hybrid_kem_keypair()
+        .ok_or_else(|| String::from("wallet entry has no PQ hybrid KEM key"))?;
+    let spend_sk = owner.pq_note_spend_sk()?;
+    let owner_pk = owner.pq_note_owner_pk()?;
+    let spent_set: HashSet<FcmpDigest> = notes.spent_pq_nullifiers.iter().copied().collect();
+
+    let mut owned = Vec::new();
+    for item in &notes.outputs {
+        let Some(plain) = decrypt_pq_note_memo(
+            kem,
+            &item.output.note_commitment,
+            &item.output.kem_ct,
+            &item.output.memo,
+        ) else {
+            continue;
+        };
+        let rho = plain.blinding[0];
+        let rcm = plain.blinding[1];
+        if plain.value_motes == 0 || plain.value_motes > MAX_NOTE_V2_VALUE {
+            continue;
+        }
+        let expected_cm = compute_note_commitment(owner_pk, plain.value_motes, 0, rho, rcm);
+        if expected_cm != item.output.note_commitment {
+            continue;
+        }
+        let nf = compute_nullifier(*spend_sk, item.output.note_commitment, rho);
+        owned.push(ScannedPqNote {
+            leaf_index: item.leaf_index,
+            note_commitment: item.output.note_commitment,
+            value_motes: plain.value_motes,
+            rho,
+            rcm,
+            memo_text: plain.memo_text.clone(),
+            spent: spent_set.contains(&nf),
+        });
+    }
+    Ok(owned)
+}
+
+fn build_pq_output(
+    rng: &mut impl CryptoRngCore,
+    recipient_owner_pk: FcmpDigest,
+    recipient_kem_pk: &HybridKemPublicKey,
+    value_motes: u64,
+    memo_text: &str,
+) -> Result<(PqShieldedOutput, NoteV2OutputWitness), String> {
+    if value_motes == 0 || value_motes > MAX_NOTE_V2_VALUE {
+        return Err(String::from("PQ output value out of 59-bit range"));
+    }
+    let rho = random_goldilocks_u64(rng);
+    let rcm = random_goldilocks_u64(rng);
+    let cm = compute_note_commitment(recipient_owner_pk, value_motes, 0, rho, rcm);
+    let (kem_ct, memo) = encrypt_pq_note_memo(
+        rng,
+        recipient_kem_pk,
+        &cm,
+        value_motes,
+        [rho, rcm, 0, 0],
+        memo_text,
+    )
+    .map_err(|e| format!("PQ note memo encryption failed: {e}"))?;
+    Ok((
+        PqShieldedOutput {
+            note_commitment: cm,
+            kem_ct,
+            memo,
+        },
+        NoteV2OutputWitness {
+            owner_pk: recipient_owner_pk,
+            value: value_motes,
+            rho,
+            rcm,
+        },
+    ))
+}
+
+/// Builds a signed post-quantum `VeyTx::PqTransparent` transfer (`ML-DSA-65`, suite v2).
+pub fn build_pq_transparent_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &MlDsa65Keypair,
+    to_pubkey: [u8; 32],
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_tag: Option<u64>,
+) -> Result<VeyTx, String> {
+    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    let sender_id = sender.account_id();
+    let sender_addr = format_transparent_address(&sender_id);
+    let acct = client.fetch_transparent_account(&sender_addr)?;
+    if acct.balance_motes < needed {
+        return Err(format!(
+            "insufficient PQ public balance: have {}, need {}",
+            format_vylt(acct.balance_motes),
+            format_vylt(needed)
+        ));
+    }
+    let outputs = vec![TransparentOutput {
+        to_pubkey,
+        amount_motes,
+        memo_tag,
+    }];
+    let binding = compute_pq_transparent_tx_binding(&sender_id, acct.nonce, &outputs, fee_motes);
+    let sig = sender
+        .sign(rng, MLDSA65_TRANSPARENT_TX_DOMAIN, &binding)
+        .map_err(|e| format!("ML-DSA-65 signing failed: {e}"))?;
+    Ok(VeyTx::PqTransparent {
+        from_pubkey: Box::new(sender.public_key()),
+        nonce: acct.nonce,
+        outputs,
+        fee_motes,
+        signature: Box::new(sig),
+    })
+}
+
+/// Builds a signed `VeyTx::PqShield` moving funds from an `ML-DSA-65` public account into `VeyNote v2`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_shield_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &MlDsa65Keypair,
+    recipient_owner_pk: FcmpDigest,
+    recipient_kem_pk: &HybridKemPublicKey,
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_text: &str,
+) -> Result<VeyTx, String> {
+    let transparent_in_motes = validate_amount_and_needed(amount_motes, fee_motes)?;
+    if transparent_in_motes > MAX_NOTE_V2_VALUE {
+        return Err(String::from("PQ shield input exceeds 59-bit range"));
+    }
+    let sender_id = sender.account_id();
+    let acct = client.fetch_transparent_account(&format_transparent_address(&sender_id))?;
+    if acct.balance_motes < transparent_in_motes {
+        return Err(format!(
+            "insufficient PQ public balance: have {}, need {}",
+            format_vylt(acct.balance_motes),
+            format_vylt(transparent_in_motes)
+        ));
+    }
+    let pq_notes = client.fetch_pq_notes()?;
+    let _tree = build_local_fcmp_tree(&pq_notes)?;
+    let anchor_root = pq_notes.fcmp_root;
+    let (out, witness) = build_pq_output(
+        rng,
+        recipient_owner_pk,
+        recipient_kem_pk,
+        amount_motes,
+        memo_text,
+    )?;
+    let outputs = vec![out];
+    let binding = compute_pq_shield_tx_binding(
+        &anchor_root,
+        &sender_id,
+        acct.nonce,
+        transparent_in_motes,
+        &outputs,
+        fee_motes,
+    );
+    let proof = prove_note_v2_transfer(
+        &[],
+        &[witness],
+        anchor_root,
+        transparent_in_motes,
+        0,
+        fee_motes,
+        bytes32_to_fcmp_digest(&binding),
+    )
+    .map_err(|e| format!("VeyNote v2 PqShield proof failed: {e}"))?;
+    let sig = sender
+        .sign(rng, MLDSA65_SHIELD_TX_DOMAIN, &binding)
+        .map_err(|e| format!("ML-DSA-65 signing failed: {e}"))?;
+    Ok(VeyTx::PqShield {
+        anchor_root,
+        from_pubkey: Box::new(sender.public_key()),
+        nonce: acct.nonce,
+        transparent_in_motes,
+        outputs,
+        fee_motes,
+        proof: Box::new(proof),
+        signature: Box::new(sig),
+    })
+}
+
+fn select_pq_spends(
+    owner: &crate::WalletEntry,
+    pq_notes: &PqNotesResponse,
+    needed_motes: u64,
+) -> Result<(FcmpTree, Vec<FcmpSpendWitness>, u64), String> {
+    let tree = build_local_fcmp_tree(pq_notes)?;
+    let mut unspent: Vec<ScannedPqNote> = scan_pq_notes(owner, pq_notes)?
+        .into_iter()
+        .filter(|n| !n.spent)
+        .collect();
+    unspent.sort_by(|a, b| {
+        b.value_motes
+            .cmp(&a.value_motes)
+            .then_with(|| a.leaf_index.cmp(&b.leaf_index))
+    });
+    let spend_sk = owner.pq_note_spend_sk()?;
+    let mut spends = Vec::new();
+    let mut total_in = 0u64;
+    for note in unspent {
+        if spends.len() >= MAX_NOTE_V2_SPENDS {
+            break;
+        }
+        let path = tree
+            .prove(note.leaf_index as u32)
+            .ok_or_else(|| String::from("FCMP Merkle path missing for owned leaf"))?;
+        spends.push(FcmpSpendWitness {
+            spend_sk: *spend_sk,
+            value: note.value_motes,
+            asset_tag: 0,
+            rho: note.rho,
+            rcm: note.rcm,
+            path,
+        });
+        total_in = total_in
+            .checked_add(note.value_motes)
+            .ok_or_else(|| String::from("PQ spend total overflow"))?;
+        if total_in >= needed_motes {
+            break;
+        }
+    }
+    if total_in < needed_motes {
+        return Err(format!(
+            "insufficient unspent VeyNote v2 balance: have {}, need {}",
+            format_vylt(total_in),
+            format_vylt(needed_motes)
+        ));
+    }
+    Ok((tree, spends, total_in))
+}
+
+/// Builds a pure post-quantum `VeyTx::PqShielded` private transfer (`z_pq -> z_pq`, FRI-STARK only).
+#[allow(clippy::too_many_arguments)]
+pub fn build_pq_shielded_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &crate::WalletEntry,
+    recipient_owner_pk: FcmpDigest,
+    recipient_kem_pk: &HybridKemPublicKey,
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_text: &str,
+) -> Result<VeyTx, String> {
+    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    let pq_notes = client.fetch_pq_notes()?;
+    let (tree, spends, total_in) = select_pq_spends(sender, &pq_notes, needed)?;
+    let anchor_root = tree.root();
+
+    let mut outputs = Vec::new();
+    let mut witnesses = Vec::new();
+    let (pay_out, pay_w) = build_pq_output(
+        rng,
+        recipient_owner_pk,
+        recipient_kem_pk,
+        amount_motes,
+        memo_text,
+    )?;
+    outputs.push(pay_out);
+    witnesses.push(pay_w);
+
+    let change_motes = total_in - needed;
+    if change_motes > 0 {
+        let sender_kp = sender.to_keypair()?;
+        let sender_kem_pk = sender_kp
+            .hybrid_kem_public_key()
+            .ok_or_else(|| String::from("sender wallet lacks PQ KEM key for change"))?;
+        let sender_owner_pk = sender.pq_note_owner_pk()?;
+        let (chg_out, chg_w) =
+            build_pq_output(rng, sender_owner_pk, &sender_kem_pk, change_motes, "change")?;
+        outputs.push(chg_out);
+        witnesses.push(chg_w);
+        // Randomly permute payment and change slots so positional heuristics cannot identify change.
+        if (rng.next_u32() & 1) == 1 {
+            outputs.swap(0, 1);
+            witnesses.swap(0, 1);
+        }
+    }
+
+    let binding = compute_pq_shielded_tx_binding(&anchor_root, &outputs, fee_motes);
+    let proof = prove_note_v2_transfer(
+        &spends,
+        &witnesses,
+        anchor_root,
+        0,
+        0,
+        fee_motes,
+        bytes32_to_fcmp_digest(&binding),
+    )
+    .map_err(|e| format!("VeyNote v2 PqShielded proof failed: {e}"))?;
+    Ok(VeyTx::PqShielded {
+        anchor_root,
+        outputs,
+        fee_motes,
+        proof: Box::new(proof),
+    })
+}
+
+/// Builds a pure post-quantum `VeyTx::PqUnshield` withdrawal (`z_pq -> t`, FRI-STARK only).
+pub fn build_pq_unshield_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &crate::WalletEntry,
+    to_pubkey: [u8; 32],
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_tag: Option<u64>,
+) -> Result<VeyTx, String> {
+    let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    if amount_motes > MAX_NOTE_V2_VALUE {
+        return Err(String::from("PQ unshield amount exceeds 59-bit range"));
+    }
+    let pq_notes = client.fetch_pq_notes()?;
+    let (tree, spends, total_in) = select_pq_spends(sender, &pq_notes, needed)?;
+    let anchor_root = tree.root();
+
+    let mut shielded_change = Vec::new();
+    let mut change_witnesses = Vec::new();
+    let change_motes = total_in - needed;
+    if change_motes > 0 {
+        let sender_kp = sender.to_keypair()?;
+        let sender_kem_pk = sender_kp
+            .hybrid_kem_public_key()
+            .ok_or_else(|| String::from("sender wallet lacks PQ KEM key for change"))?;
+        let sender_owner_pk = sender.pq_note_owner_pk()?;
+        let (chg_out, chg_w) =
+            build_pq_output(rng, sender_owner_pk, &sender_kem_pk, change_motes, "change")?;
+        shielded_change.push(chg_out);
+        change_witnesses.push(chg_w);
+    }
+
+    let transparent_outputs = vec![TransparentOutput {
+        to_pubkey,
+        amount_motes,
+        memo_tag,
+    }];
+    let binding = compute_pq_unshield_tx_binding(
+        &anchor_root,
+        &shielded_change,
+        &transparent_outputs,
+        fee_motes,
+    );
+    let proof = prove_note_v2_transfer(
+        &spends,
+        &change_witnesses,
+        anchor_root,
+        0,
+        amount_motes,
+        fee_motes,
+        bytes32_to_fcmp_digest(&binding),
+    )
+    .map_err(|e| format!("VeyNote v2 PqUnshield proof failed: {e}"))?;
+    Ok(VeyTx::PqUnshield {
+        anchor_root,
+        shielded_change,
+        transparent_outputs,
+        fee_motes,
+        proof: Box::new(proof),
+    })
 }

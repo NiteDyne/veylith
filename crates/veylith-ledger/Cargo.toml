@@ -9,6 +9,7 @@ curve25519-dalek.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 veylith-crypto.workspace = true
+veylith-prover.workspace = true
 
 [lints]
 workspace = true

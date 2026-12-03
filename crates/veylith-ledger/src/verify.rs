@@ -1,15 +1,23 @@
 use std::collections::HashSet;
 
+use veylith_crypto::pq_sig::{
+    is_pq_id, is_valid_account_or_validator_id, MLDSA65_DAG_HEADER_DOMAIN,
+    MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
+};
 use veylith_crypto::{
     extract_burn_secret, is_valid_non_identity_point, slope_commitment_leaf,
     verify_mixed_pedersen_balance, verify_spend_auth, verify_transparent_sig, AssetId,
     ExcessSchnorrProof, MerkleAccumulator, RangeProof64, ValueCommitment,
 };
+use veylith_prover::{
+    bytes32_to_fcmp_digest, verify_note_v2_transfer, FcmpDigest, NoteV2TransferProof,
+    MAX_NOTE_V2_OUTPUTS, MAX_NOTE_V2_SPENDS, MAX_NOTE_V2_VALUE,
+};
 
 use crate::{
-    LedgerError, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput, VeyTx,
-    MAX_BASE_FEE_MOTES, MAX_RING_SIZE, MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE,
-    SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
+    dag_header_mldsa_sign_payload, LedgerError, PqShieldedOutput, RingSpend, ShieldedOutput,
+    ShieldedSpend, TransparentOutput, VeyTx, MAX_BASE_FEE_MOTES, MAX_RING_SIZE, MAX_TX_INPUTS,
+    MAX_TX_OUTPUTS, MIN_RING_SIZE, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
 };
 
 /// Statelessly verified transaction proof token ready for fast stateful commit under lock.
@@ -118,7 +126,7 @@ pub(crate) fn sum_transparent_outputs(outputs: &[TransparentOutput]) -> Result<u
         if out.amount_motes == 0 {
             return Err(LedgerError::ZeroAmount);
         }
-        if !is_valid_non_identity_point(&out.to_pubkey) {
+        if !is_valid_account_or_validator_id(&out.to_pubkey) {
             return Err(LedgerError::InvalidTransparentAddress);
         }
         total = total
@@ -204,7 +212,13 @@ fn tx_range_proofs(tx: &VeyTx) -> &[ShieldedOutput] {
             ..
         }
         | VeyTx::Shield { outputs, .. } => outputs,
-        VeyTx::Slash { .. } | VeyTx::Transparent { .. } => &[],
+        VeyTx::Slash { .. }
+        | VeyTx::Transparent { .. }
+        | VeyTx::PqTransparent { .. }
+        | VeyTx::PqShield { .. }
+        | VeyTx::PqShielded { .. }
+        | VeyTx::PqUnshield { .. }
+        | VeyTx::PqSlash { .. } => &[],
     }
 }
 
@@ -307,6 +321,10 @@ fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledg
         | VeyTx::Transparent { fee_motes, .. }
         | VeyTx::Unshield { fee_motes, .. }
         | VeyTx::Shield { fee_motes, .. }
+        | VeyTx::PqTransparent { fee_motes, .. }
+        | VeyTx::PqShield { fee_motes, .. }
+        | VeyTx::PqShielded { fee_motes, .. }
+        | VeyTx::PqUnshield { fee_motes, .. }
             if *fee_motes > MAX_BASE_FEE_MOTES =>
         {
             return Err(LedgerError::ArithmeticOverflow);
@@ -321,6 +339,11 @@ fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledg
         VeyTx::Transparent { .. } => verify_transparent_stateless(tx),
         VeyTx::Unshield { .. } => verify_unshield_stateless(tx, verify_ranges),
         VeyTx::Shield { .. } => verify_shield_stateless(tx, verify_ranges),
+        VeyTx::PqTransparent { .. } => verify_pq_transparent_stateless(tx),
+        VeyTx::PqShield { .. } => verify_pq_shield_stateless(tx),
+        VeyTx::PqShielded { .. } => verify_pq_shielded_stateless(tx),
+        VeyTx::PqUnshield { .. } => verify_pq_unshield_stateless(tx),
+        VeyTx::PqSlash { .. } => verify_pq_slash_stateless(tx),
     }
 }
 
@@ -644,4 +667,237 @@ fn verify_shield_stateless(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledger
         },
         verify_ranges,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_pq_note_v2_statement(
+    anchor_root: &FcmpDigest,
+    outputs: &[PqShieldedOutput],
+    transparent_in_motes: u64,
+    transparent_out_motes: u64,
+    fee_motes: u64,
+    binding: &[u8; 32],
+    proof: &NoteV2TransferProof,
+    require_spends: bool,
+) -> Result<(), LedgerError> {
+    if outputs.len() > MAX_NOTE_V2_OUTPUTS || proof.nullifiers.len() > MAX_NOTE_V2_SPENDS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    if require_spends && proof.nullifiers.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if !require_spends && !proof.nullifiers.is_empty() {
+        return Err(LedgerError::InvalidPqProof(
+            "PqShield must not carry shielded spends",
+        ));
+    }
+    if transparent_in_motes > MAX_NOTE_V2_VALUE
+        || transparent_out_motes > MAX_NOTE_V2_VALUE
+        || fee_motes > MAX_BASE_FEE_MOTES
+    {
+        return Err(LedgerError::ArithmeticOverflow);
+    }
+    let mut seen_nf = HashSet::with_capacity(proof.nullifiers.len());
+    for &nf in &proof.nullifiers {
+        if !seen_nf.insert(nf) {
+            return Err(LedgerError::DuplicateNullifier);
+        }
+    }
+    let mut seen_cm = HashSet::with_capacity(outputs.len());
+    for out in outputs {
+        out.verify_integrity()?;
+        if !seen_cm.insert(out.note_commitment) {
+            return Err(LedgerError::DuplicateNoteOutput);
+        }
+    }
+    let pi = &proof.public_inputs;
+    if pi.fcmp_root != *anchor_root
+        || pi.transparent_in_motes != transparent_in_motes
+        || pi.transparent_out_motes != transparent_out_motes
+        || pi.fee_motes != fee_motes
+        || pi.spend_count != proof.nullifiers.len() as u64
+        || pi.output_count != outputs.len() as u64
+        || proof.output_commitments.len() != outputs.len()
+        || pi.tx_binding_digest != bytes32_to_fcmp_digest(binding)
+    {
+        return Err(LedgerError::InvalidPqProof(
+            "VeyNote v2 public inputs do not match transaction fields",
+        ));
+    }
+    for (out, &cm) in outputs.iter().zip(proof.output_commitments.iter()) {
+        if out.note_commitment != cm {
+            return Err(LedgerError::InvalidNoteCommitment);
+        }
+    }
+    verify_note_v2_transfer(proof)
+        .map_err(|_| LedgerError::InvalidPqProof("VeyNote v2 STARK verification failed"))?;
+    Ok(())
+}
+
+fn verify_pq_transparent_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::PqTransparent {
+        from_pubkey,
+        outputs,
+        fee_motes,
+        signature,
+        ..
+    } = tx
+    else {
+        return Err(LedgerError::InvalidTransparentSignature);
+    };
+    if outputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if outputs.len() > MAX_TX_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    let from_id = from_pubkey.account_id();
+    if !is_pq_id(&from_id) {
+        return Err(LedgerError::InvalidTransparentAddress);
+    }
+    let total_out = sum_transparent_outputs(outputs)?;
+    let _ = total_out
+        .checked_add(*fee_motes)
+        .ok_or(LedgerError::ArithmeticOverflow)?;
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidTransparentSignature)?;
+    if !from_pubkey.verify(MLDSA65_TRANSPARENT_TX_DOMAIN, &binding, signature) {
+        return Err(LedgerError::InvalidTransparentSignature);
+    }
+    Ok(())
+}
+
+fn verify_pq_shield_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::PqShield {
+        anchor_root,
+        from_pubkey,
+        transparent_in_motes,
+        outputs,
+        fee_motes,
+        proof,
+        signature,
+        ..
+    } = tx
+    else {
+        return Err(LedgerError::InvalidTransparentSignature);
+    };
+    if outputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if outputs.len() > MAX_NOTE_V2_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    let from_id = from_pubkey.account_id();
+    if !is_pq_id(&from_id) {
+        return Err(LedgerError::InvalidTransparentAddress);
+    }
+    if *transparent_in_motes <= *fee_motes {
+        return Err(LedgerError::ZeroAmount);
+    }
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidTransparentSignature)?;
+    if !from_pubkey.verify(MLDSA65_SHIELD_TX_DOMAIN, &binding, signature) {
+        return Err(LedgerError::InvalidTransparentSignature);
+    }
+    verify_pq_note_v2_statement(
+        anchor_root,
+        outputs,
+        *transparent_in_motes,
+        0,
+        *fee_motes,
+        &binding,
+        proof,
+        false,
+    )
+}
+
+fn verify_pq_shielded_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::PqShielded {
+        anchor_root,
+        outputs,
+        fee_motes,
+        proof,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidPqProof("expected PqShielded"));
+    };
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidPqProof("missing PqShielded binding"))?;
+    verify_pq_note_v2_statement(
+        anchor_root,
+        outputs,
+        0,
+        0,
+        *fee_motes,
+        &binding,
+        proof,
+        true,
+    )
+}
+
+fn verify_pq_unshield_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::PqUnshield {
+        anchor_root,
+        shielded_change,
+        transparent_outputs,
+        fee_motes,
+        proof,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidPqProof("expected PqUnshield"));
+    };
+    if transparent_outputs.is_empty() {
+        return Err(LedgerError::EmptyInputs);
+    }
+    if transparent_outputs.len() > MAX_TX_OUTPUTS || shielded_change.len() > MAX_NOTE_V2_OUTPUTS {
+        return Err(LedgerError::TxBatchTooLarge);
+    }
+    let total_t_out = sum_transparent_outputs(transparent_outputs)?;
+    let _ = total_t_out
+        .checked_add(*fee_motes)
+        .ok_or(LedgerError::ArithmeticOverflow)?;
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidPqProof("missing PqUnshield binding"))?;
+    verify_pq_note_v2_statement(
+        anchor_root,
+        shielded_change,
+        0,
+        total_t_out,
+        *fee_motes,
+        &binding,
+        proof,
+        true,
+    )
+}
+
+fn verify_pq_slash_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::PqSlash {
+        validator_id,
+        pq_pubkey,
+        epoch,
+        round,
+        digest_a,
+        sig_a,
+        digest_b,
+        sig_b,
+    } = tx
+    else {
+        return Err(LedgerError::InvalidSlashProof);
+    };
+    if !is_pq_id(validator_id) || pq_pubkey.validator_id() != *validator_id || digest_a >= digest_b
+    {
+        return Err(LedgerError::InvalidSlashProof);
+    }
+    let payload_a = dag_header_mldsa_sign_payload(*epoch, *round, digest_a);
+    let payload_b = dag_header_mldsa_sign_payload(*epoch, *round, digest_b);
+    if !pq_pubkey.verify(MLDSA65_DAG_HEADER_DOMAIN, &payload_a, sig_a)
+        || !pq_pubkey.verify(MLDSA65_DAG_HEADER_DOMAIN, &payload_b, sig_b)
+    {
+        return Err(LedgerError::InvalidSlashProof);
+    }
+    Ok(())
 }

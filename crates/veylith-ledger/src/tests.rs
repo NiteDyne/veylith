@@ -3200,9 +3200,10 @@ fn tx_crypto_suite_validation_and_versioned_codec() {
     assert_eq!(priv_tx.tx_suite_version(), TX_CRYPTO_SUITE_V1);
     assert!(priv_tx.validate_suite().is_ok());
     assert!(validate_tx_suite(TX_CRYPTO_SUITE_V1).is_ok());
+    assert!(validate_tx_suite(TX_CRYPTO_SUITE_V2_PQ).is_ok());
     assert_eq!(
-        validate_tx_suite(0x02),
-        Err(LedgerError::UnsupportedCryptoSuite(0x02))
+        validate_tx_suite(0x03),
+        Err(LedgerError::UnsupportedCryptoSuite(0x03))
     );
 
     let versioned = priv_tx.encode_versioned_binary();
@@ -4543,4 +4544,365 @@ fn pq_hybrid_output_recovery_registration_and_legacy_binary_compat_decode() {
             .expect("v2 hybrid compat decode"),
         out
     );
+}
+
+#[test]
+fn pq_phase2_3_4_full_lifecycle_slash_sunset_and_snapshot_roundtrip() {
+    use veylith_crypto::{
+        decrypt_pq_note_memo, encrypt_pq_note_memo, HybridKemKeypair, MlDsa65Keypair,
+        TransparentKeypair,
+    };
+    use veylith_prover::{
+        bytes32_to_fcmp_digest, compute_note_commitment, derive_owner_pk, prove_note_v2_transfer,
+        FcmpSpendWitness, NoteV2OutputWitness,
+    };
+
+    let mut rng = DeterministicRng::from_seed(9090);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [0x44u8; 32]).expect("bootstrap");
+
+    let alice_pq = MlDsa65Keypair::generate(&mut rng);
+    let bob_pq = MlDsa65Keypair::generate(&mut rng);
+    let alice_id = alice_pq.account_id();
+    let bob_id = bob_pq.account_id();
+    let alice_kem = HybridKemKeypair::generate(&mut rng).expect("alice kem");
+    let bob_kem = HybridKemKeypair::generate(&mut rng).expect("bob kem");
+
+    // 1. Fund Alice PQ account directly from genesis OpsGasFloat.
+    ledger
+        .assign_ops_gas_float_to_account(alice_id)
+        .expect("assign ops gas float to pq account");
+    let start_bal = ledger.transparent_accounts[&alice_id].balance_motes;
+
+    // Cross-suite theft check: classical v1 Transparent tx cannot spend from a PQ bit-255 account.
+    let classical_fake = VeyTx::Transparent {
+        from_pubkey: alice_id,
+        nonce: 0,
+        outputs: vec![TransparentOutput {
+            to_pubkey: bob_id,
+            amount_motes: 1_000,
+            memo_tag: None,
+        }],
+        fee_motes: 10_000,
+        sig_r: [1u8; 32],
+        sig_s: [2u8; 32],
+    };
+    assert_eq!(
+        VerifiedCryptoTx::verify(classical_fake.clone()).unwrap_err(),
+        LedgerError::InvalidTransparentAddress
+    );
+    assert_eq!(
+        ledger.apply_tx(&classical_fake),
+        Err(LedgerError::InvalidTransparentAddress)
+    );
+
+    // 2. PqTransparent transfer (Alice -> Bob).
+    let pq_outs = vec![TransparentOutput {
+        to_pubkey: bob_id,
+        amount_motes: 5_000_000,
+        memo_tag: Some(777),
+    }];
+    let fee = DEFAULT_MIN_BASE_FEE_MOTES;
+    let t_bind = compute_pq_transparent_tx_binding(&alice_id, 0, &pq_outs, fee);
+    let pq_t_tx = VeyTx::PqTransparent {
+        from_pubkey: Box::new(alice_pq.public_key()),
+        nonce: 0,
+        outputs: pq_outs,
+        fee_motes: fee,
+        signature: Box::new(
+            alice_pq
+                .sign(&mut rng, MLDSA65_TRANSPARENT_TX_DOMAIN, &t_bind)
+                .expect("sign PqTransparent"),
+        ),
+    };
+    let pq_t_bin = pq_t_tx.encode_versioned_binary();
+    assert_eq!(
+        VeyTx::decode_versioned_binary(&pq_t_bin).expect("decode PqTransparent"),
+        pq_t_tx
+    );
+    let v_pq_t = VerifiedCryptoTx::verify(pq_t_tx).expect("verify PqTransparent");
+    ledger
+        .check_verified_tx_admissible(&v_pq_t)
+        .expect("admissible PqTransparent");
+    ledger
+        .apply_verified_tx(&v_pq_t)
+        .expect("apply PqTransparent");
+    assert_eq!(
+        ledger.transparent_accounts[&bob_id].balance_motes,
+        5_000_000
+    );
+    assert_eq!(
+        ledger.transparent_accounts[&alice_id].balance_motes,
+        start_bal - 5_000_000 - fee
+    );
+
+    // 3. PqShield (Bob t -> Alice VeyNote v2 shielded note).
+    let alice_spend_sk = [111u64, 222, 333, 444];
+    let alice_owner_pk = derive_owner_pk(alice_spend_sk);
+    let note1_val = 2_000_000u64;
+    let note1_rho = 9001u64;
+    let note1_rcm = 9002u64;
+    let note1_cm = compute_note_commitment(alice_owner_pk, note1_val, 0, note1_rho, note1_rcm);
+    let (kem_ct1, memo1) = encrypt_pq_note_memo(
+        &mut rng,
+        &alice_kem.public_key(),
+        &note1_cm,
+        note1_val,
+        [note1_rho, note1_rcm, 0, 0],
+        "pq-shield",
+    )
+    .expect("encrypt pq memo1");
+    let shield_out = PqShieldedOutput {
+        note_commitment: note1_cm,
+        kem_ct: kem_ct1,
+        memo: memo1,
+    };
+    let anchor0 = ledger.pq_note_tree.root();
+    let shield_in = note1_val + fee;
+    let shield_bind = compute_pq_shield_tx_binding(
+        &anchor0,
+        &bob_id,
+        0,
+        shield_in,
+        std::slice::from_ref(&shield_out),
+        fee,
+    );
+    let shield_proof = prove_note_v2_transfer(
+        &[],
+        &[NoteV2OutputWitness {
+            owner_pk: alice_owner_pk,
+            value: note1_val,
+            rho: note1_rho,
+            rcm: note1_rcm,
+        }],
+        anchor0,
+        shield_in,
+        0,
+        fee,
+        bytes32_to_fcmp_digest(&shield_bind),
+    )
+    .expect("prove PqShield");
+    let pq_shield_tx = VeyTx::PqShield {
+        anchor_root: anchor0,
+        from_pubkey: Box::new(bob_pq.public_key()),
+        nonce: 0,
+        transparent_in_motes: shield_in,
+        outputs: vec![shield_out.clone()],
+        fee_motes: fee,
+        proof: Box::new(shield_proof),
+        signature: Box::new(
+            bob_pq
+                .sign(&mut rng, MLDSA65_SHIELD_TX_DOMAIN, &shield_bind)
+                .expect("sign PqShield"),
+        ),
+    };
+    assert_eq!(
+        VeyTx::decode_binary(&pq_shield_tx.encode_binary()).expect("decode PqShield"),
+        pq_shield_tx
+    );
+    let v_shield = VerifiedCryptoTx::verify(pq_shield_tx).expect("verify PqShield");
+    ledger.apply_verified_tx(&v_shield).expect("apply PqShield");
+    assert_eq!(ledger.pq_shielded_pool_motes, note1_val);
+    assert_eq!(ledger.shielded_pool_motes, 0);
+
+    // Recipient decrypts PQ note memo and verifies commitment preimage.
+    let opened1 = decrypt_pq_note_memo(
+        &alice_kem,
+        &shield_out.note_commitment,
+        &shield_out.kem_ct,
+        &shield_out.memo,
+    )
+    .expect("decrypt pq memo1");
+    assert_eq!(opened1.value_motes, note1_val);
+    assert_eq!(opened1.blinding[0], note1_rho);
+    assert_eq!(opened1.blinding[1], note1_rcm);
+
+    // 4. PqShielded private transfer (Alice -> Bob shielded note).
+    let bob_spend_sk = [555u64, 666, 777, 888];
+    let bob_owner_pk = derive_owner_pk(bob_spend_sk);
+    let note2_val = note1_val - fee;
+    let note2_rho = 9003u64;
+    let note2_rcm = 9004u64;
+    let note2_cm = compute_note_commitment(bob_owner_pk, note2_val, 0, note2_rho, note2_rcm);
+    let (kem_ct2, memo2) = encrypt_pq_note_memo(
+        &mut rng,
+        &bob_kem.public_key(),
+        &note2_cm,
+        note2_val,
+        [note2_rho, note2_rcm, 0, 0],
+        "pq-private",
+    )
+    .expect("encrypt pq memo2");
+    let shielded_out2 = PqShieldedOutput {
+        note_commitment: note2_cm,
+        kem_ct: kem_ct2,
+        memo: memo2,
+    };
+    let anchor1 = ledger.pq_note_tree.root();
+    let path1 = ledger.pq_note_tree.prove(0).expect("prove leaf 0");
+    let spend1 = FcmpSpendWitness {
+        spend_sk: alice_spend_sk,
+        value: note1_val,
+        asset_tag: 0,
+        rho: note1_rho,
+        rcm: note1_rcm,
+        path: path1,
+    };
+    let priv_bind =
+        compute_pq_shielded_tx_binding(&anchor1, std::slice::from_ref(&shielded_out2), fee);
+    let priv_proof = prove_note_v2_transfer(
+        &[spend1],
+        &[NoteV2OutputWitness {
+            owner_pk: bob_owner_pk,
+            value: note2_val,
+            rho: note2_rho,
+            rcm: note2_rcm,
+        }],
+        anchor1,
+        0,
+        0,
+        fee,
+        bytes32_to_fcmp_digest(&priv_bind),
+    )
+    .expect("prove PqShielded");
+    let pq_priv_tx = VeyTx::PqShielded {
+        anchor_root: anchor1,
+        outputs: vec![shielded_out2],
+        fee_motes: fee,
+        proof: Box::new(priv_proof),
+    };
+    let v_priv = VerifiedCryptoTx::verify(pq_priv_tx.clone()).expect("verify PqShielded");
+    ledger.apply_verified_tx(&v_priv).expect("apply PqShielded");
+    assert_eq!(ledger.pq_shielded_pool_motes, note2_val);
+    // Double-spend replay must fail.
+    assert_eq!(
+        ledger.apply_verified_tx(&v_priv),
+        Err(LedgerError::DuplicateNullifier)
+    );
+
+    // 5. PqUnshield (Bob z_pq -> Alice public VYLTP account).
+    let unshield_amt = note2_val - fee;
+    let anchor2 = ledger.pq_note_tree.root();
+    let path2 = ledger.pq_note_tree.prove(1).expect("prove leaf 1");
+    let spend2 = FcmpSpendWitness {
+        spend_sk: bob_spend_sk,
+        value: note2_val,
+        asset_tag: 0,
+        rho: note2_rho,
+        rcm: note2_rcm,
+        path: path2,
+    };
+    let unshield_t_outs = vec![TransparentOutput {
+        to_pubkey: alice_id,
+        amount_motes: unshield_amt,
+        memo_tag: Some(999),
+    }];
+    let unshield_bind = compute_pq_unshield_tx_binding(&anchor2, &[], &unshield_t_outs, fee);
+    let unshield_proof = prove_note_v2_transfer(
+        &[spend2],
+        &[],
+        anchor2,
+        0,
+        unshield_amt,
+        fee,
+        bytes32_to_fcmp_digest(&unshield_bind),
+    )
+    .expect("prove PqUnshield");
+    let pq_unshield_tx = VeyTx::PqUnshield {
+        anchor_root: anchor2,
+        shielded_change: vec![],
+        transparent_outputs: unshield_t_outs,
+        fee_motes: fee,
+        proof: Box::new(unshield_proof),
+    };
+    assert_eq!(
+        VeyTx::decode_binary(&pq_unshield_tx.encode_binary()).expect("decode PqUnshield"),
+        pq_unshield_tx
+    );
+    let v_unshield = VerifiedCryptoTx::verify(pq_unshield_tx).expect("verify PqUnshield");
+    ledger
+        .apply_verified_tx(&v_unshield)
+        .expect("apply PqUnshield");
+    assert_eq!(ledger.pq_shielded_pool_motes, 0);
+
+    // 6. PqSlash direct ML-DSA-65 equivocation proof.
+    let val_pq = MlDsa65Keypair::generate(&mut rng);
+    let val_id = val_pq.validator_id();
+    let val_pk = val_pq.public_key();
+    ledger
+        .register_stake(1, 16, val_id, val_pk.pk_commitment(), 50_000_000)
+        .expect("register pq validator stake");
+    let digest_a = [0x11u8; 32];
+    let digest_b = [0x22u8; 32];
+    let sig_a = val_pq
+        .sign(
+            &mut rng,
+            MLDSA65_DAG_HEADER_DOMAIN,
+            &dag_header_mldsa_sign_payload(1, 3, &digest_a),
+        )
+        .expect("sign header a");
+    let sig_b = val_pq
+        .sign(
+            &mut rng,
+            MLDSA65_DAG_HEADER_DOMAIN,
+            &dag_header_mldsa_sign_payload(1, 3, &digest_b),
+        )
+        .expect("sign header b");
+    let pq_slash_tx = VeyTx::PqSlash {
+        validator_id: val_id,
+        pq_pubkey: Box::new(val_pk),
+        epoch: 1,
+        round: 3,
+        digest_a,
+        sig_a: Box::new(sig_a),
+        digest_b,
+        sig_b: Box::new(sig_b),
+    };
+    assert_eq!(
+        VeyTx::decode_binary(&pq_slash_tx.encode_binary()).expect("decode PqSlash"),
+        pq_slash_tx
+    );
+    let v_slash = VerifiedCryptoTx::verify(pq_slash_tx).expect("verify PqSlash");
+    ledger.apply_verified_tx(&v_slash).expect("apply PqSlash");
+    assert_eq!(ledger.total_slashed_motes, 50_000_000);
+    assert!(ledger
+        .stakes
+        .iter()
+        .any(|s| s.burn_commitment == val_id && s.slashed));
+
+    // 7. pq_only_mode sunset rejects classical v1 txs.
+    ledger.enable_pq_only_mode();
+    let cl_kp = TransparentKeypair::generate(&mut rng);
+    let cl_outs = vec![TransparentOutput {
+        to_pubkey: alice_id,
+        amount_motes: 1_000,
+        memo_tag: None,
+    }];
+    let cl_bind = compute_transparent_tx_binding(&cl_kp.public_key(), 0, &cl_outs, fee);
+    let (cl_r, cl_s) = cl_kp.sign(&mut rng, TRANSPARENT_TX_SIG_DOMAIN, &cl_bind);
+    let cl_tx = VeyTx::Transparent {
+        from_pubkey: cl_kp.public_key(),
+        nonce: 0,
+        outputs: cl_outs,
+        fee_motes: fee,
+        sig_r: cl_r,
+        sig_s: cl_s,
+    };
+    let v_cl = VerifiedCryptoTx::verify(cl_tx).expect("classical tx statelessly valid");
+    assert_eq!(
+        ledger.check_verified_tx_admissible(&v_cl),
+        Err(LedgerError::ClassicalSuiteSunset)
+    );
+    assert_eq!(
+        ledger.apply_verified_tx(&v_cl),
+        Err(LedgerError::ClassicalSuiteSunset)
+    );
+
+    // 8. Snapshot roundtrip preserves all PQ-Phase 2/3/4 state.
+    let snap = ledger.to_snapshot();
+    let restored = LedgerState::from_snapshot(snap).expect("restore PQ snapshot");
+    assert_eq!(restored.pq_note_tree.root(), ledger.pq_note_tree.root());
+    assert_eq!(restored.pq_committed_outputs.len(), 2);
+    assert_eq!(restored.spent_pq_nullifiers.len(), 2);
+    assert_eq!(restored.pq_shielded_pool_motes, 0);
+    assert!(restored.pq_only_mode);
 }

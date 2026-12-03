@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{hash32, AssetId, DomainHasher};
+use veylith_ledger::codec::{read_pq_output, write_pq_output, BinReader, BinWriter};
 use veylith_ledger::{
-    ConfidentialStake, FeeMarketState, GenesisAllocation, IndexedOutput, LedgerSnapshot,
-    LedgerState, PoolFreezeState, RestitutionVault, ShieldedOutput, TransparentAccount,
-    ValidatorBondRecord, VeyTx, BPS_DENOMINATOR, MAX_VALID_ROOTS, SLASH_BOUNTY_BPS,
+    ConfidentialStake, FeeMarketState, GenesisAllocation, IndexedOutput, IndexedPqOutput,
+    LedgerSnapshot, LedgerState, PoolFreezeState, RestitutionVault, ShieldedOutput,
+    TransparentAccount, ValidatorBondRecord, VeyTx, BPS_DENOMINATOR, MAX_VALID_ROOTS,
+    SLASH_BOUNTY_BPS,
 };
 
 use crate::{ct_eq_32, LedgerStore, StorageError};
@@ -17,6 +19,7 @@ use crate::{ct_eq_32, LedgerStore, StorageError};
 const REDB_FILE_NAME: &str = "ledger.redb";
 pub(crate) const REDB_HEADER_KEY: &str = "header";
 pub(crate) const REDB_VALID_ROOTS_ORDER_KEY: &str = "valid_roots_order";
+pub(crate) const REDB_VALID_FCMP_ROOTS_ORDER_KEY: &str = "valid_fcmp_roots_order";
 const REDB_CONSENSUS_STATE_KEY: &str = "state";
 const REDB_CONSENSUS_MAC_KEY: &str = "state_mac";
 pub(crate) const REDB_ANTI_EQUIVOCATION_MAC_KEY: &str = "anti_equivocation_mac";
@@ -27,10 +30,81 @@ pub(crate) const REDB_META: TableDefinition<&str, &[u8]> = TableDefinition::new(
 pub(crate) const REDB_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("outputs");
 pub(crate) const REDB_NULLIFIERS: TableDefinition<&[u8], u8> = TableDefinition::new("nullifiers");
 pub(crate) const REDB_VALID_ROOTS: TableDefinition<&[u8], u8> = TableDefinition::new("valid_roots");
+pub(crate) const REDB_PQ_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("pq_outputs");
+pub(crate) const REDB_PQ_NULLIFIERS: TableDefinition<&[u8], u8> =
+    TableDefinition::new("pq_nullifiers");
 pub(crate) const REDB_ANTI_EQUIVOCATION: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("anti_equivocation");
 pub(crate) const REDB_CONSENSUS_META: TableDefinition<&str, &[u8]> =
     TableDefinition::new("consensus_meta");
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RedbPqStateMeta {
+    pub(crate) fcmp_root: [u64; 4],
+    pub(crate) pq_output_count: u64,
+    pub(crate) pq_nullifier_count: u64,
+    pub(crate) fcmp_root_count: u64,
+    pub(crate) pq_nullifiers_hash: [u8; 32],
+    pub(crate) valid_fcmp_roots_order_hash: [u8; 32],
+}
+
+fn encode_fcmp_digest_bytes(d: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, &limb) in d.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
+fn decode_fcmp_digest_bytes(raw: &[u8]) -> Result<[u64; 4], StorageError> {
+    if raw.len() != 32 {
+        return Err(StorageError::InvalidSnapshot(String::from(
+            "invalid 32-byte FCMP digest length in redb",
+        )));
+    }
+    let mut out = [0u64; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&raw[i * 8..(i + 1) * 8]);
+        let v = u64::from_le_bytes(arr);
+        if v >= veylith_crypto::poseidon2::GOLDILOCKS_MODULUS {
+            return Err(StorageError::InvalidSnapshot(String::from(
+                "non-canonical Goldilocks limb in redb FCMP digest",
+            )));
+        }
+        *slot = v;
+    }
+    Ok(out)
+}
+
+fn encode_fcmp_roots_order(roots: &[[u64; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(roots.len() * 32);
+    for r in roots {
+        out.extend_from_slice(&encode_fcmp_digest_bytes(r));
+    }
+    out
+}
+
+fn hash_fcmp_roots_order(encoded: &[u8]) -> [u8; 32] {
+    hash32(
+        b"veylith.storage.redb.valid_fcmp_roots_order.v1",
+        &[encoded],
+    )
+}
+
+fn hash_sorted_pq_nullifiers(items: &HashSet<[u64; 4]>) -> [u8; 32] {
+    let encoded: HashSet<[u8; 32]> = items.iter().map(encode_fcmp_digest_bytes).collect();
+    hash_sorted_hashes(b"veylith.storage.redb.pq_nullifiers.v1", &encoded)
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct GenesisAllocationV2 {
@@ -182,6 +256,12 @@ pub(crate) struct RedbHeaderBody {
     valid_roots_hash: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) valid_roots_order_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pq_shielded_pool_motes: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pq_only_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_state_meta: Option<RedbPqStateMeta>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -233,7 +313,9 @@ fn hash_valid_roots_order(encoded: &[u8]) -> [u8; 32] {
     hash32(b"veylith.storage.redb.valid_roots_order.v1", &[encoded])
 }
 
-fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
+type SignedRedbHeaderParts = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+fn build_signed_redb_header(ledger: &LedgerState) -> Result<SignedRedbHeaderParts, StorageError> {
     let asset_pools: Vec<(AssetId, u64)> = ledger
         .shielded_asset_pools
         .iter()
@@ -254,6 +336,25 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), 
         ledger.validator_bonds.values().cloned().collect();
     let ordered_roots = ledger.valid_roots_ordered();
     let valid_roots_order_bytes = encode_valid_roots_order(&ordered_roots);
+    let has_pq_state = !ledger.pq_committed_outputs.is_empty()
+        || !ledger.spent_pq_nullifiers.is_empty()
+        || ledger.pq_shielded_pool_motes > 0
+        || ledger.pq_only_mode;
+    let (pq_state_meta, fcmp_order_bytes) = if has_pq_state {
+        let ordered_fcmp = ledger.valid_fcmp_roots_ordered();
+        let encoded_fcmp = encode_fcmp_roots_order(&ordered_fcmp);
+        let meta = RedbPqStateMeta {
+            fcmp_root: ledger.pq_note_tree.root(),
+            pq_output_count: ledger.pq_committed_outputs.len() as u64,
+            pq_nullifier_count: ledger.spent_pq_nullifiers.len() as u64,
+            fcmp_root_count: ordered_fcmp.len() as u64,
+            pq_nullifiers_hash: hash_sorted_pq_nullifiers(&ledger.spent_pq_nullifiers),
+            valid_fcmp_roots_order_hash: hash_fcmp_roots_order(&encoded_fcmp),
+        };
+        (Some(meta), Some(encoded_fcmp))
+    } else {
+        (None, None)
+    };
     let body = RedbHeaderBody {
         version: REDB_HEADER_VERSION,
         genesis: ledger.genesis.clone(),
@@ -292,12 +393,15 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<(Vec<u8>, Vec<u8>), 
             &ledger.valid_roots,
         ),
         valid_roots_order_hash: Some(hash_valid_roots_order(&valid_roots_order_bytes)),
+        pq_shielded_pool_motes: ledger.pq_shielded_pool_motes,
+        pq_only_mode: ledger.pq_only_mode,
+        pq_state_meta,
     };
     let mac = compute_redb_header_mac(&body)?;
     let signed = RedbSignedHeader { body, mac };
     let header_bytes =
         serde_json::to_vec(&signed).map_err(|e| StorageError::Serialization(e.to_string()))?;
-    Ok((header_bytes, valid_roots_order_bytes))
+    Ok((header_bytes, valid_roots_order_bytes, fcmp_order_bytes))
 }
 
 fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError> {
@@ -361,6 +465,9 @@ fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError>
             nullifiers_hash: v2.body.nullifiers_hash,
             valid_roots_hash: v2.body.valid_roots_hash,
             valid_roots_order_hash: None,
+            pq_shielded_pool_motes: 0,
+            pq_only_mode: false,
+            pq_state_meta: None,
         });
     }
     Err(StorageError::InvalidSnapshot(format!(
@@ -392,6 +499,12 @@ impl RedbLedgerStore {
                     .map_err(map_redb_err)?;
                 let _ = write_txn
                     .open_table(REDB_VALID_ROOTS)
+                    .map_err(map_redb_err)?;
+                let _ = write_txn
+                    .open_table(REDB_PQ_OUTPUTS)
+                    .map_err(map_redb_err)?;
+                let _ = write_txn
+                    .open_table(REDB_PQ_NULLIFIERS)
                     .map_err(map_redb_err)?;
                 let anti_tbl = write_txn
                     .open_table(REDB_ANTI_EQUIVOCATION)
@@ -427,7 +540,7 @@ impl RedbLedgerStore {
     }
 
     fn write_full_state(&self, ledger: &LedgerState) -> Result<(), StorageError> {
-        let (header_bytes, order_bytes) = build_signed_redb_header(ledger)?;
+        let (header_bytes, order_bytes, fcmp_order_bytes) = build_signed_redb_header(ledger)?;
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         {
             let mut outputs_tbl = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
@@ -457,6 +570,30 @@ impl RedbLedgerStore {
                     .map_err(map_redb_err)?;
             }
 
+            let mut pq_outputs_tbl = write_txn
+                .open_table(REDB_PQ_OUTPUTS)
+                .map_err(map_redb_err)?;
+            pq_outputs_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+            for item in &ledger.pq_committed_outputs {
+                let mut w = BinWriter::with_capacity(1_350);
+                write_pq_output(&mut w, &item.output);
+                let encoded = w.into_vec();
+                pq_outputs_tbl
+                    .insert(item.leaf_index as u64, encoded.as_slice())
+                    .map_err(map_redb_err)?;
+            }
+
+            let mut pq_nf_tbl = write_txn
+                .open_table(REDB_PQ_NULLIFIERS)
+                .map_err(map_redb_err)?;
+            pq_nf_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+            for nf in &ledger.spent_pq_nullifiers {
+                let encoded = encode_fcmp_digest_bytes(nf);
+                pq_nf_tbl
+                    .insert(encoded.as_slice(), 1u8)
+                    .map_err(map_redb_err)?;
+            }
+
             let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
             meta_tbl
                 .insert(REDB_HEADER_KEY, header_bytes.as_slice())
@@ -464,6 +601,15 @@ impl RedbLedgerStore {
             meta_tbl
                 .insert(REDB_VALID_ROOTS_ORDER_KEY, order_bytes.as_slice())
                 .map_err(map_redb_err)?;
+            if let Some(ref fcmp_bytes) = fcmp_order_bytes {
+                meta_tbl
+                    .insert(REDB_VALID_FCMP_ROOTS_ORDER_KEY, fcmp_bytes.as_slice())
+                    .map_err(map_redb_err)?;
+            } else {
+                let _ = meta_tbl
+                    .remove(REDB_VALID_FCMP_ROOTS_ORDER_KEY)
+                    .map_err(map_redb_err)?;
+            }
         }
         write_txn.commit().map_err(map_redb_err)?;
         Ok(())
@@ -489,7 +635,7 @@ impl LedgerStore for RedbLedgerStore {
             drop(write_txn);
             return self.write_full_state(ledger);
         };
-        let (header_bytes, order_bytes) = build_signed_redb_header(ledger)?;
+        let (header_bytes, order_bytes, fcmp_order_bytes) = build_signed_redb_header(ledger)?;
 
         let prev_header = verify_signed_redb_header(&prev_raw)?;
         let prev_out_count = usize::try_from(prev_header.output_count)
@@ -497,6 +643,18 @@ impl LedgerStore for RedbLedgerStore {
         if ledger.committed_outputs.len() < prev_out_count {
             return Err(StorageError::InvalidSnapshot(String::from(
                 "ledger output count regressed relative to persisted redb state",
+            )));
+        }
+        let prev_pq_out_count = prev_header
+            .pq_state_meta
+            .as_ref()
+            .map(|m| usize::try_from(m.pq_output_count))
+            .transpose()
+            .map_err(|_| StorageError::InvalidSnapshot(String::from("pq output count overflow")))?
+            .unwrap_or(0);
+        if ledger.pq_committed_outputs.len() < prev_pq_out_count {
+            return Err(StorageError::InvalidSnapshot(String::from(
+                "ledger PQ output count regressed relative to persisted redb state",
             )));
         }
 
@@ -537,7 +695,14 @@ impl LedgerStore for RedbLedgerStore {
                                 .map_err(map_redb_err)?;
                         }
                     }
-                    VeyTx::Transparent { .. } | VeyTx::Shield { .. } | VeyTx::Slash { .. } => {}
+                    VeyTx::Transparent { .. }
+                    | VeyTx::Shield { .. }
+                    | VeyTx::Slash { .. }
+                    | VeyTx::PqTransparent { .. }
+                    | VeyTx::PqShield { .. }
+                    | VeyTx::PqShielded { .. }
+                    | VeyTx::PqUnshield { .. }
+                    | VeyTx::PqSlash { .. } => {}
                 }
             }
             if nf_tbl.len().map_err(map_redb_err)? != ledger.spent_nullifiers.len() as u64 {
@@ -574,6 +739,41 @@ impl LedgerStore for RedbLedgerStore {
                 }
             }
 
+            let mut pq_outputs_tbl = write_txn
+                .open_table(REDB_PQ_OUTPUTS)
+                .map_err(map_redb_err)?;
+            for item in &ledger.pq_committed_outputs[prev_pq_out_count..] {
+                let mut w = BinWriter::with_capacity(1_350);
+                write_pq_output(&mut w, &item.output);
+                let encoded = w.into_vec();
+                pq_outputs_tbl
+                    .insert(item.leaf_index as u64, encoded.as_slice())
+                    .map_err(map_redb_err)?;
+            }
+
+            let mut pq_nf_tbl = write_txn
+                .open_table(REDB_PQ_NULLIFIERS)
+                .map_err(map_redb_err)?;
+            for tx in txs {
+                if let VeyTx::PqShielded { proof, .. } | VeyTx::PqUnshield { proof, .. } = tx {
+                    for nf in &proof.nullifiers {
+                        let encoded = encode_fcmp_digest_bytes(nf);
+                        pq_nf_tbl
+                            .insert(encoded.as_slice(), 1u8)
+                            .map_err(map_redb_err)?;
+                    }
+                }
+            }
+            if pq_nf_tbl.len().map_err(map_redb_err)? != ledger.spent_pq_nullifiers.len() as u64 {
+                pq_nf_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+                for nf in &ledger.spent_pq_nullifiers {
+                    let encoded = encode_fcmp_digest_bytes(nf);
+                    pq_nf_tbl
+                        .insert(encoded.as_slice(), 1u8)
+                        .map_err(map_redb_err)?;
+                }
+            }
+
             let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
             meta_tbl
                 .insert(REDB_HEADER_KEY, header_bytes.as_slice())
@@ -581,6 +781,11 @@ impl LedgerStore for RedbLedgerStore {
             meta_tbl
                 .insert(REDB_VALID_ROOTS_ORDER_KEY, order_bytes.as_slice())
                 .map_err(map_redb_err)?;
+            if let Some(ref fcmp_bytes) = fcmp_order_bytes {
+                meta_tbl
+                    .insert(REDB_VALID_FCMP_ROOTS_ORDER_KEY, fcmp_bytes.as_slice())
+                    .map_err(map_redb_err)?;
+            }
         }
         write_txn.commit().map_err(map_redb_err)?;
         Ok(())
@@ -737,6 +942,92 @@ impl LedgerStore for RedbLedgerStore {
             }
         };
 
+        let (pq_committed_outputs, valid_fcmp_roots, spent_pq_nullifiers, expected_fcmp_root) =
+            if let Some(meta) = header.pq_state_meta.as_ref() {
+                let pq_out_count = usize::try_from(meta.pq_output_count).map_err(|_| {
+                    StorageError::InvalidSnapshot(String::from("pq output count overflow"))
+                })?;
+                let pq_nf_count = usize::try_from(meta.pq_nullifier_count).map_err(|_| {
+                    StorageError::InvalidSnapshot(String::from("pq nullifier count overflow"))
+                })?;
+                let fcmp_root_count = usize::try_from(meta.fcmp_root_count).map_err(|_| {
+                    StorageError::InvalidSnapshot(String::from("fcmp root count overflow"))
+                })?;
+                let pq_outputs_tbl = read_txn.open_table(REDB_PQ_OUTPUTS).map_err(map_redb_err)?;
+                if pq_outputs_tbl.len().map_err(map_redb_err)? != meta.pq_output_count {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let mut pq_outs = Vec::with_capacity(pq_out_count);
+                for item_res in pq_outputs_tbl.iter().map_err(map_redb_err)? {
+                    let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
+                    let idx = usize::try_from(k_guard.value()).map_err(|_| {
+                        StorageError::InvalidSnapshot(String::from("pq leaf index overflow"))
+                    })?;
+                    if idx != pq_outs.len() {
+                        return Err(StorageError::InvalidSnapshot(String::from(
+                            "non-contiguous leaf_index in redb pq_outputs table",
+                        )));
+                    }
+                    let mut r = BinReader::new(v_guard.value());
+                    let output = read_pq_output(&mut r)
+                        .and_then(|o| r.finish().map(|()| o))
+                        .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
+                    pq_outs.push(IndexedPqOutput {
+                        leaf_index: idx,
+                        output,
+                    });
+                }
+                if pq_outs.len() != pq_out_count {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+
+                let pq_nf_tbl = read_txn
+                    .open_table(REDB_PQ_NULLIFIERS)
+                    .map_err(map_redb_err)?;
+                if pq_nf_tbl.len().map_err(map_redb_err)? != meta.pq_nullifier_count {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let mut pq_nf_set: HashSet<[u64; 4]> = HashSet::with_capacity(pq_nf_count);
+                for item_res in pq_nf_tbl.iter().map_err(map_redb_err)? {
+                    let (k_guard, _) = item_res.map_err(map_redb_err)?;
+                    let nf = decode_fcmp_digest_bytes(k_guard.value())?;
+                    pq_nf_set.insert(nf);
+                }
+                let actual_pq_nf_hash = hash_sorted_pq_nullifiers(&pq_nf_set);
+                if !ct_eq_32(&actual_pq_nf_hash, &meta.pq_nullifiers_hash) {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let mut pq_nfs: Vec<[u64; 4]> = pq_nf_set.into_iter().collect();
+                pq_nfs.sort();
+
+                let Some(fcmp_guard) = meta_tbl
+                    .get(REDB_VALID_FCMP_ROOTS_ORDER_KEY)
+                    .map_err(map_redb_err)?
+                else {
+                    return Err(StorageError::ChecksumMismatch);
+                };
+                let fcmp_bytes = fcmp_guard.value();
+                let expected_len = fcmp_root_count.checked_mul(32).ok_or_else(|| {
+                    StorageError::InvalidSnapshot(String::from("fcmp order byte length overflow"))
+                })?;
+                if fcmp_bytes.len() != expected_len {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                if !ct_eq_32(
+                    &hash_fcmp_roots_order(fcmp_bytes),
+                    &meta.valid_fcmp_roots_order_hash,
+                ) {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                let mut fcmp_roots = Vec::with_capacity(fcmp_root_count);
+                for chunk in fcmp_bytes.chunks_exact(32) {
+                    fcmp_roots.push(decode_fcmp_digest_bytes(chunk)?);
+                }
+                (pq_outs, fcmp_roots, pq_nfs, Some(meta.fcmp_root))
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), None)
+            };
+
         let snap = LedgerSnapshot {
             genesis: header.genesis,
             restitution: header.restitution,
@@ -763,11 +1054,17 @@ impl LedgerStore for RedbLedgerStore {
             ecosystem_infra_vested_released_motes: header.ecosystem_infra_vested_released_motes,
             pool_freeze: header.pool_freeze,
             retired_burn_commitments: header.retired_burn_commitments.into_iter().collect(),
+            pq_committed_outputs,
+            valid_fcmp_roots,
+            spent_pq_nullifiers,
+            pq_shielded_pool_motes: header.pq_shielded_pool_motes,
+            pq_only_mode: header.pq_only_mode,
         };
         let ledger = LedgerState::from_snapshot(snap)
             .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
         if ledger.accumulator.root() != header.accumulator_root
             || ledger.poseidon2_accumulator.root() != header.poseidon2_root
+            || expected_fcmp_root.is_some_and(|exp| ledger.pq_note_tree.root() != exp)
         {
             return Err(StorageError::InvalidSnapshot(String::from(
                 "redb rebuilt accumulator root mismatch",

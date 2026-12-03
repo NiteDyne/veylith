@@ -2412,13 +2412,10 @@ fn http_enforces_per_route_body_limits_and_concurrent_rwlock_reads() {
         "expected HTTP 413 for oversized faucet payload"
     );
 
-    // /api/tx enforces its tightened 512 KiB limit and /api/onion enforces 64 KiB.
-    let over_tx = vec![b'x'; 600 * 1024];
+    // /api/tx enforces its 2 MiB limit (sized for VeyNote v2 STARK proofs) and /api/onion enforces 64 KiB.
+    let over_tx = vec![b'x'; 2 * 1024 * 1024 + 1024];
     let (tx_413, _) = http_post_bytes(addr, "/api/tx", "application/octet-stream", &over_tx);
-    assert_eq!(
-        tx_413, 413,
-        "expected HTTP 413 for >512 KiB /api/tx payload"
-    );
+    assert_eq!(tx_413, 413, "expected HTTP 413 for >2 MiB /api/tx payload");
 
     let over_onion = vec![b'y'; 80 * 1024];
     let (onion_413, _) =
@@ -3458,6 +3455,7 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
         validator_burn_commitment: rogue_val.burn_commitment,
         sig_r: rr,
         sig_s: rs,
+        pq_sig: None,
     };
     assert!(target
         .import_verified_checkpoint(rogue_signer)
@@ -4373,6 +4371,7 @@ fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_a
                 validator_burn_commitment: v.burn_commitment,
                 sig_r: r,
                 sig_s: s,
+                pq_sig: None,
             }
         })
         .collect();
@@ -4403,6 +4402,7 @@ fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_a
             validator_burn_commitment: byz.burn_commitment,
             sig_r: r,
             sig_s: s,
+            pq_sig: None,
         });
     }
     let accepted = producer.ingest_remote_checkpoint_attestations(spam);
@@ -4501,6 +4501,7 @@ fn checkpoint_blocks_single_validator_quorum_bypass_frontier_skip_and_ws_non_bin
         validator_burn_commitment: byz.burn_commitment,
         sig_r: r,
         sig_s: s,
+        pq_sig: None,
     }];
     let err = consumer
         .import_verified_checkpoint(forged)
@@ -5027,4 +5028,155 @@ fn pass8_epoch_sealing_prevents_final_wave_fork_and_blocks_checkpoint_rollback_a
         "z_b": z32,
     });
     assert!(serde_json::from_value::<veylith_crypto::RingSpendProof>(over_ring).is_err());
+}
+
+#[test]
+fn pq_only_mode_warmup_redb_restart_rollover_equivocation_and_checkpoint_sync() {
+    use veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA;
+    use veylith_crypto::{is_pq_id, DeterministicRng, MlDsa65Keypair, TrapdoorValidatorKey};
+    use veylith_storage::RedbLedgerStore;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "veylith_pq_node_lifecycle_{}_{}",
+        std::process::id(),
+        veylith_net::current_unix_secs()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    let cfg = NodeConfig {
+        seed: 77_001,
+        mode: NodeMode::Demo,
+        epoch_rounds: Some(8),
+        ..NodeConfig::default()
+    };
+    let mut rng = DeterministicRng::from_seed(cfg.seed);
+    let classical: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<MlDsa65Keypair> =
+        load_or_generate_pq_validator_keys(Some(&tmp_dir)).expect("generate CSPRNG PQ keys");
+    let pq_vals_reloaded =
+        load_or_generate_pq_validator_keys(Some(&tmp_dir)).expect("reload persisted PQ keys");
+    assert_eq!(pq_vals.len(), 4);
+    for (a, b) in pq_vals.iter().zip(pq_vals_reloaded.iter()) {
+        assert_eq!(a.validator_id(), b.validator_id());
+    }
+
+    // 1. Fresh PQ-only genesis warms up strictly with ML-DSA-65 suite-2 headers.
+    let store: Arc<dyn veylith_storage::LedgerStore> =
+        Arc::new(RedbLedgerStore::open(&tmp_dir).expect("open redb"));
+    let producer = NodeEngine::new_with_store_and_faucet_pq(
+        cfg.clone(),
+        Some(Arc::clone(&store)),
+        classical.clone(),
+        pq_vals.clone(),
+        None,
+        None,
+        true,
+    )
+    .expect("boot PQ producer");
+    assert!(producer.ledger.pq_only_mode);
+    assert!(producer.dag.pq_only_mode);
+    assert!(producer.dag.committee.keys().all(is_pq_id));
+    assert!(!producer.dag.headers.is_empty());
+    assert!(producer
+        .dag
+        .all_headers()
+        .all(|h| h.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA && h.pq_sig.is_some()));
+
+    // 2. Crash/restart reload from Redb preserves PQ committee, headers, and pq_only_mode even with flag=false.
+    drop(producer);
+    let mut restarted = NodeEngine::new_with_store_and_faucet_pq(
+        cfg.clone(),
+        Some(Arc::clone(&store)),
+        classical.clone(),
+        pq_vals_reloaded.clone(),
+        None,
+        None,
+        false,
+    )
+    .expect("reload PQ producer from redb");
+    assert!(restarted.ledger.pq_only_mode);
+    assert!(restarted.dag.pq_only_mode);
+    assert!(restarted.dag.committee.keys().all(is_pq_id));
+
+    // 3. Boot consumer at round 3, advance producer to round 6, test PQ checkpoint sync + downgrade rejection.
+    let mut consumer = NodeEngine::new_with_store_and_faucet_pq(
+        cfg.clone(),
+        None,
+        classical.clone(),
+        pq_vals.clone(),
+        None,
+        None,
+        true,
+    )
+    .expect("boot PQ consumer");
+    for _ in 0..3 {
+        restarted.advance_round(&[]).expect("advance PQ round");
+    }
+    let bundle = restarted
+        .export_checkpoint_bundle()
+        .expect("export PQ checkpoint bundle");
+    assert_eq!(bundle.attestations.len(), 4);
+    assert!(bundle.attestations.iter().all(|a| a.pq_sig.is_some()));
+
+    // Attempted downgrade of pq_only_mode in checkpoint must be rejected.
+    let mut downgrade = bundle.clone();
+    downgrade.snapshot.pq_only_mode = false;
+    downgrade.bundle_digest = NodeEngine::compute_checkpoint_bundle_digest(
+        downgrade.version,
+        &downgrade.summary,
+        &downgrade.snapshot,
+        &downgrade.dag_headers,
+    )
+    .expect("digest");
+    let err = consumer
+        .import_verified_checkpoint(downgrade)
+        .expect_err("pq_only_mode downgrade via checkpoint must fail");
+    assert!(
+        err.contains("cannot downgrade active pq_only_mode"),
+        "unexpected error: {err}"
+    );
+
+    // Stripping pq_sig must be rejected.
+    let mut stripped = bundle.clone();
+    stripped.attestations[0].pq_sig = None;
+    let err = consumer
+        .import_verified_checkpoint(stripped)
+        .expect_err("classical attestation under pq_only_mode must fail");
+    assert!(
+        err.contains("classical checkpoint attestation rejected"),
+        "unexpected error: {err}"
+    );
+
+    // Valid PQ checkpoint import succeeds and preserves pq_only_mode.
+    consumer
+        .import_verified_checkpoint(bundle)
+        .expect("import verified PQ checkpoint");
+    assert!(consumer.ledger.pq_only_mode);
+    assert!(consumer.dag.pq_only_mode);
+    assert_eq!(consumer.next_round, restarted.next_round);
+
+    // 4. Epoch 1 -> 2 rollover preserves PQ committee, PQ headers, and pq_only_mode.
+    while restarted.epoch == 1 {
+        restarted.advance_round(&[]).expect("advance to PQ epoch 2");
+    }
+    assert_eq!(restarted.epoch, 2);
+    assert!(restarted.ledger.pq_only_mode);
+    assert!(restarted.dag.pq_only_mode);
+    assert!(restarted.dag.committee.keys().all(is_pq_id));
+    assert!(restarted
+        .dag
+        .all_headers()
+        .all(|h| h.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA));
+
+    // 5. PQ equivocation slashing burns ML-DSA-65 validator stake.
+    let eq = restarted
+        .trigger_equivocation()
+        .expect("trigger PQ equivocation");
+    assert!(eq.burned_motes > 0);
+    assert_eq!(restarted.active_validator_indices().len(), 3);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

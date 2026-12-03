@@ -6,13 +6,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use veylith_crypto::poseidon2::Poseidon2Accumulator;
+use veylith_crypto::poseidon2::{Poseidon2Accumulator, GOLDILOCKS_MODULUS};
+use veylith_crypto::pq_sig::{
+    is_pq_id, is_valid_account_or_validator_id, MLDSA65_DAG_HEADER_DOMAIN,
+    MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
+};
 use veylith_crypto::{
     extract_burn_secret, hash32, is_valid_non_identity_point, prove_blinding_excess,
     prove_spend_auth, verify_asset_pedersen_opening, verify_mixed_pedersen_balance,
     verify_spend_auth, verify_transparent_sig, AssetId, ExcessSchnorrProof, MerkleAccumulator,
     MerkleProof, RangeProof64, RingBatchItem, RingMember, RingSpendProof, ValueCommitment,
 };
+use veylith_prover::{FcmpDigest, FcmpTree, MAX_NOTE_V2_OUTPUTS, MAX_NOTE_V2_SPENDS};
 
 pub mod codec;
 mod error;
@@ -191,6 +196,16 @@ pub struct LedgerSnapshot {
     pub ecosystem_infra_vested_released_motes: u64,
     #[serde(default)]
     pub pool_freeze: PoolFreezeState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pq_committed_outputs: Vec<IndexedPqOutput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub valid_fcmp_roots: Vec<FcmpDigest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spent_pq_nullifiers: Vec<FcmpDigest>,
+    #[serde(default)]
+    pub pq_shielded_pool_motes: u64,
+    #[serde(default)]
+    pub pq_only_mode: bool,
 }
 
 /// Stateful MASP ledger engine for simulation, devnet execution, and storage persistence.
@@ -207,6 +222,14 @@ pub struct LedgerState {
     pub spent_nullifiers: HashSet<[u8; 32]>,
     committed_commitments: HashSet<[u8; 32]>,
     committed_output_pubkeys: HashSet<[u8; 32]>,
+    pub pq_note_tree: FcmpTree,
+    pub pq_committed_outputs: Vec<IndexedPqOutput>,
+    pub valid_fcmp_roots: HashSet<FcmpDigest>,
+    valid_fcmp_roots_order: VecDeque<FcmpDigest>,
+    pub spent_pq_nullifiers: HashSet<FcmpDigest>,
+    pq_committed_commitments: HashSet<FcmpDigest>,
+    pub pq_shielded_pool_motes: u64,
+    pub pq_only_mode: bool,
     pub transparent_pool_motes: u64,
     pub transparent_accounts: BTreeMap<[u8; 32], TransparentAccount>,
     pub shielded_pool_motes: u64,
@@ -243,6 +266,12 @@ impl LedgerState {
         valid_roots_order.push_back(initial_root);
         let mut valid_root_output_counts = HashMap::new();
         valid_root_output_counts.insert(initial_root, 0);
+        let pq_note_tree = FcmpTree::default();
+        let initial_fcmp_root = pq_note_tree.root();
+        let mut valid_fcmp_roots = HashSet::new();
+        valid_fcmp_roots.insert(initial_fcmp_root);
+        let mut valid_fcmp_roots_order = VecDeque::new();
+        valid_fcmp_roots_order.push_back(initial_fcmp_root);
         let ecosystem_infra_remaining_motes = genesis.ecosystem_infra_motes;
         Ok(Self {
             transparent_pool_motes: genesis.ops_gas_float_motes,
@@ -261,6 +290,14 @@ impl LedgerState {
             spent_nullifiers: HashSet::new(),
             committed_commitments: HashSet::new(),
             committed_output_pubkeys: HashSet::new(),
+            pq_note_tree,
+            pq_committed_outputs: Vec::new(),
+            valid_fcmp_roots,
+            valid_fcmp_roots_order,
+            spent_pq_nullifiers: HashSet::new(),
+            pq_committed_commitments: HashSet::new(),
+            pq_shielded_pool_motes: 0,
+            pq_only_mode: false,
             stakes: Vec::new(),
             validator_bonds: BTreeMap::new(),
             retired_burn_commitments: BTreeSet::new(),
@@ -288,10 +325,11 @@ impl LedgerState {
 
     /// Assigns genesis `ops_gas_float_motes` into a named transparent account prior to any shielded state transitions.
     pub fn assign_ops_gas_float_to_account(&mut self, pubkey: [u8; 32]) -> Result<(), LedgerError> {
-        if !is_valid_non_identity_point(&pubkey) {
+        if !is_valid_account_or_validator_id(&pubkey) {
             return Err(LedgerError::InvalidTransparentAddress);
         }
         if !self.committed_outputs.is_empty()
+            || !self.pq_committed_outputs.is_empty()
             || !self.transparent_accounts.is_empty()
             || self.transparent_pool_motes != self.genesis.ops_gas_float_motes
         {
@@ -309,6 +347,27 @@ impl LedgerState {
             },
         );
         Ok(())
+    }
+
+    /// Enables irreversible `pq_only_mode` sunsetting all classical v1 (`TX_CRYPTO_SUITE_V1`) transactions.
+    pub fn enable_pq_only_mode(&mut self) {
+        self.pq_only_mode = true;
+    }
+
+    /// Returns `valid_fcmp_roots` in exact chronological FIFO insertion order.
+    pub fn valid_fcmp_roots_ordered(&self) -> Vec<FcmpDigest> {
+        self.valid_fcmp_roots_order.iter().copied().collect()
+    }
+
+    fn record_valid_fcmp_root(&mut self, root: FcmpDigest) {
+        if self.valid_fcmp_roots.insert(root) {
+            self.valid_fcmp_roots_order.push_back(root);
+            while self.valid_fcmp_roots_order.len() > MAX_VALID_ROOTS {
+                if let Some(evicted) = self.valid_fcmp_roots_order.pop_front() {
+                    self.valid_fcmp_roots.remove(&evicted);
+                }
+            }
+        }
     }
 
     /// Returns `valid_roots` in exact chronological FIFO insertion order.
@@ -353,6 +412,10 @@ impl LedgerState {
             .collect();
         let validator_bonds: Vec<ValidatorBondRecord> =
             self.validator_bonds.values().cloned().collect();
+        let valid_fcmp_roots = self.valid_fcmp_roots_ordered();
+        let mut spent_pq_nullifiers: Vec<FcmpDigest> =
+            self.spent_pq_nullifiers.iter().copied().collect();
+        spent_pq_nullifiers.sort();
 
         LedgerSnapshot {
             genesis: self.genesis.clone(),
@@ -380,6 +443,11 @@ impl LedgerState {
             ecosystem_infra_remaining_motes: self.ecosystem_infra_remaining_motes,
             ecosystem_infra_vested_released_motes: self.ecosystem_infra_vested_released_motes,
             pool_freeze: self.pool_freeze.clone(),
+            pq_committed_outputs: self.pq_committed_outputs.clone(),
+            valid_fcmp_roots,
+            spent_pq_nullifiers,
+            pq_shielded_pool_motes: self.pq_shielded_pool_motes,
+            pq_only_mode: self.pq_only_mode,
         }
     }
 
@@ -448,6 +516,17 @@ impl LedgerState {
             valid_roots_order,
             valid_root_output_counts,
         ) = rebuild_snapshot_accumulators(&snap.committed_outputs, snap.valid_roots)?;
+        let (
+            pq_note_tree,
+            pq_committed_commitments,
+            valid_fcmp_roots,
+            valid_fcmp_roots_order,
+            spent_pq_nullifiers,
+        ) = rebuild_snapshot_pq_accumulators(
+            &snap.pq_committed_outputs,
+            snap.valid_fcmp_roots,
+            snap.spent_pq_nullifiers,
+        )?;
 
         let shielded_asset_pools = validate_snapshot_asset_pools(snap.shielded_asset_pools)?;
         validate_snapshot_stakes(
@@ -478,6 +557,14 @@ impl LedgerState {
             spent_nullifiers,
             committed_commitments,
             committed_output_pubkeys,
+            pq_note_tree,
+            pq_committed_outputs: snap.pq_committed_outputs,
+            valid_fcmp_roots,
+            valid_fcmp_roots_order,
+            spent_pq_nullifiers,
+            pq_committed_commitments,
+            pq_shielded_pool_motes: snap.pq_shielded_pool_motes,
+            pq_only_mode: snap.pq_only_mode,
             transparent_pool_motes: snap.transparent_pool_motes,
             transparent_accounts,
             shielded_pool_motes: snap.shielded_pool_motes,
@@ -583,7 +670,7 @@ impl LedgerState {
         if staked_motes == 0 {
             return Err(LedgerError::ZeroAmount);
         }
-        if !is_valid_non_identity_point(&burn_commitment) {
+        if !is_valid_account_or_validator_id(&burn_commitment) {
             return Err(LedgerError::InvalidBurnCommitment);
         }
         if self.is_burn_commitment_slashed(&burn_commitment) {
@@ -628,10 +715,10 @@ impl LedgerState {
         burn_commitment: [u8; 32],
         self_bond_motes: u64,
     ) -> Result<(), LedgerError> {
-        if !is_valid_non_identity_point(&validator_id) {
+        if !is_valid_account_or_validator_id(&validator_id) {
             return Err(LedgerError::InvalidTransparentAddress);
         }
-        if !is_valid_non_identity_point(&burn_commitment) {
+        if !is_valid_account_or_validator_id(&burn_commitment) {
             return Err(LedgerError::InvalidBurnCommitment);
         }
         if self_bond_motes < MIN_VALIDATOR_SELF_BOND_MOTES {
@@ -685,10 +772,10 @@ impl LedgerState {
         burn_commitment: [u8; 32],
         grant_motes: u64,
     ) -> Result<(), LedgerError> {
-        if !is_valid_non_identity_point(&validator_id) {
+        if !is_valid_account_or_validator_id(&validator_id) {
             return Err(LedgerError::InvalidTransparentAddress);
         }
-        if !is_valid_non_identity_point(&burn_commitment) {
+        if !is_valid_account_or_validator_id(&burn_commitment) {
             return Err(LedgerError::InvalidBurnCommitment);
         }
         if grant_motes == 0 {
@@ -772,7 +859,7 @@ impl LedgerState {
         validator_id: [u8; 32],
         amount_motes: u64,
     ) -> Result<(), LedgerError> {
-        if !is_valid_non_identity_point(&delegator_id) {
+        if !is_valid_account_or_validator_id(&delegator_id) {
             return Err(LedgerError::InvalidTransparentAddress);
         }
         if amount_motes == 0 {
@@ -1163,7 +1250,7 @@ impl LedgerState {
         if amount_motes == 0 {
             return Err(LedgerError::ZeroAmount);
         }
-        if !is_valid_non_identity_point(&to_pubkey) {
+        if !is_valid_account_or_validator_id(&to_pubkey) {
             return Err(LedgerError::InvalidTransparentAddress);
         }
         let commitment = compute_pq_recovery_commitment(pq_seed, &to_pubkey, amount_motes);
@@ -1216,7 +1303,7 @@ impl LedgerState {
         Ok(())
     }
 
-    /// Enforces active EIP-1559 `fee_market.base_fee_motes` on value transfers (`Slash` is fee-exempt).
+    /// Enforces active EIP-1559 `fee_market.base_fee_motes` on value transfers (`Slash`/`PqSlash` are fee-exempt).
     pub fn validate_tx_fee(&self, tx: &VeyTx) -> Result<(), LedgerError> {
         let paid_motes = match tx {
             VeyTx::Shielded { fee_motes, .. }
@@ -1224,8 +1311,12 @@ impl LedgerState {
             | VeyTx::RingShielded { fee_motes, .. }
             | VeyTx::Transparent { fee_motes, .. }
             | VeyTx::Unshield { fee_motes, .. }
-            | VeyTx::Shield { fee_motes, .. } => *fee_motes,
-            VeyTx::Slash { .. } => return Ok(()),
+            | VeyTx::Shield { fee_motes, .. }
+            | VeyTx::PqTransparent { fee_motes, .. }
+            | VeyTx::PqShield { fee_motes, .. }
+            | VeyTx::PqShielded { fee_motes, .. }
+            | VeyTx::PqUnshield { fee_motes, .. } => *fee_motes,
+            VeyTx::Slash { .. } | VeyTx::PqSlash { .. } => return Ok(()),
         };
         if paid_motes > MAX_BASE_FEE_MOTES {
             return Err(LedgerError::ArithmeticOverflow);
@@ -1407,6 +1498,9 @@ impl LedgerState {
     pub fn check_verified_tx_admissible(&self, vtx: &VerifiedCryptoTx) -> Result<(), LedgerError> {
         let tx = vtx.tx();
         tx.validate_suite()?;
+        if self.pq_only_mode && tx.tx_suite_version() < TX_CRYPTO_SUITE_V2_PQ {
+            return Err(LedgerError::ClassicalSuiteSunset);
+        }
         self.validate_tx_fee(tx)?;
         match tx {
             VeyTx::Shielded {
@@ -1644,6 +1738,173 @@ impl LedgerState {
                 self.next_fee_totals(*fee_motes)?;
                 Ok(())
             }
+            VeyTx::PqTransparent {
+                from_pubkey,
+                nonce,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                if outputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if outputs.len() > MAX_TX_OUTPUTS {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                let from_id = from_pubkey.account_id();
+                if !is_pq_id(&from_id) {
+                    return Err(LedgerError::InvalidTransparentAddress);
+                }
+                if self.pq_only_mode && outputs.iter().any(|o| !is_pq_id(&o.to_pubkey)) {
+                    return Err(LedgerError::ClassicalSuiteSunset);
+                }
+                let total_out = sum_transparent_outputs(outputs)?;
+                let total_debit = total_out
+                    .checked_add(*fee_motes)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                let sender = self
+                    .transparent_accounts
+                    .get(&from_id)
+                    .copied()
+                    .unwrap_or_default();
+                if sender.nonce != *nonce {
+                    return Err(LedgerError::InvalidTransparentNonce {
+                        expected: sender.nonce,
+                        got: *nonce,
+                    });
+                }
+                let remaining_sender = sender
+                    .balance_motes
+                    .checked_sub(total_debit)
+                    .ok_or(LedgerError::InsufficientTransparentBalance)?;
+                let next_nonce = sender
+                    .nonce
+                    .checked_add(1)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                let mut deltas = BTreeMap::new();
+                deltas.insert(
+                    from_id,
+                    TransparentAccount {
+                        balance_motes: remaining_sender,
+                        nonce: next_nonce,
+                    },
+                );
+                self.credit_transparent_outputs(&mut deltas, outputs)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+            VeyTx::PqShield {
+                anchor_root,
+                from_pubkey,
+                nonce,
+                transparent_in_motes,
+                outputs,
+                fee_motes,
+                ..
+            } => {
+                if outputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if outputs.len() > MAX_NOTE_V2_OUTPUTS {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                let from_id = from_pubkey.account_id();
+                if !is_pq_id(&from_id) {
+                    return Err(LedgerError::InvalidTransparentAddress);
+                }
+                let net_shielded = transparent_in_motes
+                    .checked_sub(*fee_motes)
+                    .filter(|&v| v > 0)
+                    .ok_or(LedgerError::ZeroAmount)?;
+                if !self.valid_fcmp_roots.contains(anchor_root) {
+                    return Err(LedgerError::UnknownAnchorRoot);
+                }
+                self.check_pq_outputs_unique(outputs)?;
+                let sender = self
+                    .transparent_accounts
+                    .get(&from_id)
+                    .copied()
+                    .unwrap_or_default();
+                if sender.nonce != *nonce {
+                    return Err(LedgerError::InvalidTransparentNonce {
+                        expected: sender.nonce,
+                        got: *nonce,
+                    });
+                }
+                sender
+                    .balance_motes
+                    .checked_sub(*transparent_in_motes)
+                    .ok_or(LedgerError::InsufficientTransparentBalance)?;
+                sender
+                    .nonce
+                    .checked_add(1)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.pq_shielded_pool_motes
+                    .checked_add(net_shielded)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+            VeyTx::PqShielded {
+                anchor_root,
+                outputs,
+                fee_motes,
+                proof,
+            } => {
+                if proof.nullifiers.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if proof.nullifiers.len() > MAX_NOTE_V2_SPENDS
+                    || outputs.len() > MAX_NOTE_V2_OUTPUTS
+                {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                self.check_pq_spends_stateful(*anchor_root, &proof.nullifiers)?;
+                self.check_pq_outputs_unique(outputs)?;
+                self.pq_shielded_pool_motes
+                    .checked_sub(*fee_motes)
+                    .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+            VeyTx::PqUnshield {
+                anchor_root,
+                shielded_change,
+                transparent_outputs,
+                fee_motes,
+                proof,
+            } => {
+                if proof.nullifiers.is_empty() || transparent_outputs.is_empty() {
+                    return Err(LedgerError::EmptyInputs);
+                }
+                if proof.nullifiers.len() > MAX_NOTE_V2_SPENDS
+                    || shielded_change.len() > MAX_NOTE_V2_OUTPUTS
+                    || transparent_outputs.len() > MAX_TX_OUTPUTS
+                {
+                    return Err(LedgerError::TxBatchTooLarge);
+                }
+                self.check_pq_spends_stateful(*anchor_root, &proof.nullifiers)?;
+                self.check_pq_outputs_unique(shielded_change)?;
+                if self.pq_only_mode && transparent_outputs.iter().any(|o| !is_pq_id(&o.to_pubkey))
+                {
+                    return Err(LedgerError::ClassicalSuiteSunset);
+                }
+                let total_t_out = sum_transparent_outputs(transparent_outputs)?;
+                let total_exit = total_t_out
+                    .checked_add(*fee_motes)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.pq_shielded_pool_motes
+                    .checked_sub(total_exit)
+                    .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+                let mut deltas = BTreeMap::new();
+                self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
+            VeyTx::PqSlash { .. } => {
+                let _ = self.validate_pq_slash_stateful(tx, false)?;
+                Ok(())
+            }
         }
     }
 
@@ -1692,6 +1953,9 @@ impl LedgerState {
 
     fn apply_tx_inner(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
         tx.validate_suite()?;
+        if self.pq_only_mode && tx.tx_suite_version() < TX_CRYPTO_SUITE_V2_PQ {
+            return Err(LedgerError::ClassicalSuiteSunset);
+        }
         match tx {
             VeyTx::Shielded { fee_motes, .. }
             | VeyTx::Mixed { fee_motes, .. }
@@ -1699,6 +1963,10 @@ impl LedgerState {
             | VeyTx::Transparent { fee_motes, .. }
             | VeyTx::Unshield { fee_motes, .. }
             | VeyTx::Shield { fee_motes, .. }
+            | VeyTx::PqTransparent { fee_motes, .. }
+            | VeyTx::PqShield { fee_motes, .. }
+            | VeyTx::PqShielded { fee_motes, .. }
+            | VeyTx::PqUnshield { fee_motes, .. }
                 if *fee_motes > MAX_BASE_FEE_MOTES =>
             {
                 return Err(LedgerError::ArithmeticOverflow);
@@ -1713,6 +1981,11 @@ impl LedgerState {
             VeyTx::Transparent { .. } => self.apply_transparent(tx, verify_crypto),
             VeyTx::Unshield { .. } => self.apply_unshield(tx, verify_crypto),
             VeyTx::Shield { .. } => self.apply_shield(tx, verify_crypto),
+            VeyTx::PqTransparent { .. } => self.apply_pq_transparent(tx, verify_crypto),
+            VeyTx::PqShield { .. } => self.apply_pq_shield(tx, verify_crypto),
+            VeyTx::PqShielded { .. } => self.apply_pq_shielded(tx, verify_crypto),
+            VeyTx::PqUnshield { .. } => self.apply_pq_unshield(tx, verify_crypto),
+            VeyTx::PqSlash { .. } => self.apply_pq_slash(tx, verify_crypto),
         }
     }
 
@@ -2507,6 +2780,449 @@ impl LedgerState {
             self.record_valid_root(self.accumulator.root());
         }
     }
+
+    fn check_pq_outputs_unique(&self, outputs: &[PqShieldedOutput]) -> Result<(), LedgerError> {
+        if outputs.len() > MAX_NOTE_V2_OUTPUTS {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        if self
+            .pq_committed_outputs
+            .len()
+            .checked_add(outputs.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .is_none()
+        {
+            return Err(LedgerError::ArithmeticOverflow);
+        }
+        let mut seen = HashSet::with_capacity(outputs.len());
+        for out in outputs {
+            out.verify_integrity()?;
+            if self.pq_committed_commitments.contains(&out.note_commitment)
+                || !seen.insert(out.note_commitment)
+            {
+                return Err(LedgerError::DuplicateNoteOutput);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pq_spends_stateful(
+        &self,
+        anchor_root: FcmpDigest,
+        nullifiers: &[FcmpDigest],
+    ) -> Result<(), LedgerError> {
+        if !self.valid_fcmp_roots.contains(&anchor_root) {
+            return Err(LedgerError::UnknownAnchorRoot);
+        }
+        let mut seen = HashSet::with_capacity(nullifiers.len());
+        for &nf in nullifiers {
+            if self.spent_pq_nullifiers.contains(&nf) || !seen.insert(nf) {
+                return Err(LedgerError::DuplicateNullifier);
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_pq_outputs(&mut self, outputs: &[PqShieldedOutput]) {
+        for out in outputs {
+            if let Ok(leaf_idx) = self.pq_note_tree.append(out.note_commitment) {
+                self.pq_committed_commitments.insert(out.note_commitment);
+                self.pq_committed_outputs.push(IndexedPqOutput {
+                    leaf_index: leaf_idx as usize,
+                    output: out.clone(),
+                });
+            }
+        }
+        if !outputs.is_empty() {
+            self.record_valid_fcmp_root(self.pq_note_tree.root());
+        }
+    }
+
+    fn apply_pq_transparent(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        let VeyTx::PqTransparent {
+            from_pubkey,
+            nonce,
+            outputs,
+            fee_motes,
+            signature,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidTransparentSignature);
+        };
+        if outputs.is_empty() {
+            return Err(LedgerError::EmptyInputs);
+        }
+        if outputs.len() > MAX_TX_OUTPUTS {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        let from_id = from_pubkey.account_id();
+        if !is_pq_id(&from_id) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        if self.pq_only_mode && outputs.iter().any(|o| !is_pq_id(&o.to_pubkey)) {
+            return Err(LedgerError::ClassicalSuiteSunset);
+        }
+        let total_out = sum_transparent_outputs(outputs)?;
+        let total_debit = total_out
+            .checked_add(*fee_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        if verify_crypto {
+            let binding = tx
+                .binding_digest()
+                .ok_or(LedgerError::InvalidTransparentSignature)?;
+            if !from_pubkey.verify(MLDSA65_TRANSPARENT_TX_DOMAIN, &binding, signature) {
+                return Err(LedgerError::InvalidTransparentSignature);
+            }
+        }
+        let sender = self
+            .transparent_accounts
+            .get(&from_id)
+            .copied()
+            .unwrap_or_default();
+        if sender.nonce != *nonce {
+            return Err(LedgerError::InvalidTransparentNonce {
+                expected: sender.nonce,
+                got: *nonce,
+            });
+        }
+        let remaining_sender = sender
+            .balance_motes
+            .checked_sub(total_debit)
+            .ok_or(LedgerError::InsufficientTransparentBalance)?;
+        let next_nonce = sender
+            .nonce
+            .checked_add(1)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let mut deltas = BTreeMap::new();
+        deltas.insert(
+            from_id,
+            TransparentAccount {
+                balance_motes: remaining_sender,
+                nonce: next_nonce,
+            },
+        );
+        self.credit_transparent_outputs(&mut deltas, outputs)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
+
+        self.burned_fees_motes = new_burned_fees;
+        self.validator_tips_motes = new_tips;
+        for (pk, acct) in deltas {
+            self.transparent_accounts.insert(pk, acct);
+        }
+        Ok(())
+    }
+
+    fn apply_pq_shield(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        let VeyTx::PqShield {
+            anchor_root,
+            from_pubkey,
+            nonce,
+            transparent_in_motes,
+            outputs,
+            fee_motes,
+            proof,
+            signature,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidTransparentSignature);
+        };
+        if outputs.is_empty() {
+            return Err(LedgerError::EmptyInputs);
+        }
+        if outputs.len() > MAX_NOTE_V2_OUTPUTS {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        let from_id = from_pubkey.account_id();
+        if !is_pq_id(&from_id) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        let net_shielded = transparent_in_motes
+            .checked_sub(*fee_motes)
+            .filter(|&v| v > 0)
+            .ok_or(LedgerError::ZeroAmount)?;
+        if !self.valid_fcmp_roots.contains(anchor_root) {
+            return Err(LedgerError::UnknownAnchorRoot);
+        }
+        self.check_pq_outputs_unique(outputs)?;
+        if verify_crypto {
+            let binding = tx
+                .binding_digest()
+                .ok_or(LedgerError::InvalidTransparentSignature)?;
+            if !from_pubkey.verify(MLDSA65_SHIELD_TX_DOMAIN, &binding, signature) {
+                return Err(LedgerError::InvalidTransparentSignature);
+            }
+            verify_pq_note_v2_statement(
+                anchor_root,
+                outputs,
+                *transparent_in_motes,
+                0,
+                *fee_motes,
+                &binding,
+                proof,
+                false,
+            )?;
+        }
+        let sender = self
+            .transparent_accounts
+            .get(&from_id)
+            .copied()
+            .unwrap_or_default();
+        if sender.nonce != *nonce {
+            return Err(LedgerError::InvalidTransparentNonce {
+                expected: sender.nonce,
+                got: *nonce,
+            });
+        }
+        let remaining_sender = sender
+            .balance_motes
+            .checked_sub(*transparent_in_motes)
+            .ok_or(LedgerError::InsufficientTransparentBalance)?;
+        let next_nonce = sender
+            .nonce
+            .checked_add(1)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let new_pq_pool = self
+            .pq_shielded_pool_motes
+            .checked_add(net_shielded)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
+
+        self.transparent_accounts.insert(
+            from_id,
+            TransparentAccount {
+                balance_motes: remaining_sender,
+                nonce: next_nonce,
+            },
+        );
+        self.pq_shielded_pool_motes = new_pq_pool;
+        self.burned_fees_motes = new_burned_fees;
+        self.validator_tips_motes = new_tips;
+        self.commit_pq_outputs(outputs);
+        Ok(())
+    }
+
+    fn apply_pq_shielded(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        let VeyTx::PqShielded {
+            anchor_root,
+            outputs,
+            fee_motes,
+            proof,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidPqProof("expected PqShielded"));
+        };
+        if proof.nullifiers.is_empty() {
+            return Err(LedgerError::EmptyInputs);
+        }
+        if proof.nullifiers.len() > MAX_NOTE_V2_SPENDS || outputs.len() > MAX_NOTE_V2_OUTPUTS {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        self.check_pq_spends_stateful(*anchor_root, &proof.nullifiers)?;
+        self.check_pq_outputs_unique(outputs)?;
+        let new_pq_pool = self
+            .pq_shielded_pool_motes
+            .checked_sub(*fee_motes)
+            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
+        if verify_crypto {
+            let binding = tx
+                .binding_digest()
+                .ok_or(LedgerError::InvalidPqProof("missing PqShielded binding"))?;
+            verify_pq_note_v2_statement(
+                anchor_root,
+                outputs,
+                0,
+                0,
+                *fee_motes,
+                &binding,
+                proof,
+                true,
+            )?;
+        }
+
+        self.pq_shielded_pool_motes = new_pq_pool;
+        self.burned_fees_motes = new_burned_fees;
+        self.validator_tips_motes = new_tips;
+        for &nf in &proof.nullifiers {
+            self.spent_pq_nullifiers.insert(nf);
+        }
+        self.commit_pq_outputs(outputs);
+        Ok(())
+    }
+
+    fn apply_pq_unshield(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        let VeyTx::PqUnshield {
+            anchor_root,
+            shielded_change,
+            transparent_outputs,
+            fee_motes,
+            proof,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidPqProof("expected PqUnshield"));
+        };
+        if proof.nullifiers.is_empty() || transparent_outputs.is_empty() {
+            return Err(LedgerError::EmptyInputs);
+        }
+        if proof.nullifiers.len() > MAX_NOTE_V2_SPENDS
+            || shielded_change.len() > MAX_NOTE_V2_OUTPUTS
+            || transparent_outputs.len() > MAX_TX_OUTPUTS
+        {
+            return Err(LedgerError::TxBatchTooLarge);
+        }
+        self.check_pq_spends_stateful(*anchor_root, &proof.nullifiers)?;
+        self.check_pq_outputs_unique(shielded_change)?;
+        if self.pq_only_mode && transparent_outputs.iter().any(|o| !is_pq_id(&o.to_pubkey)) {
+            return Err(LedgerError::ClassicalSuiteSunset);
+        }
+        let total_t_out = sum_transparent_outputs(transparent_outputs)?;
+        let total_exit = total_t_out
+            .checked_add(*fee_motes)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let new_pq_pool = self
+            .pq_shielded_pool_motes
+            .checked_sub(total_exit)
+            .ok_or(LedgerError::ShieldedPoolUnderflow)?;
+        let mut deltas = BTreeMap::new();
+        self.credit_transparent_outputs(&mut deltas, transparent_outputs)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
+        if verify_crypto {
+            let binding = tx
+                .binding_digest()
+                .ok_or(LedgerError::InvalidPqProof("missing PqUnshield binding"))?;
+            verify_pq_note_v2_statement(
+                anchor_root,
+                shielded_change,
+                0,
+                total_t_out,
+                *fee_motes,
+                &binding,
+                proof,
+                true,
+            )?;
+        }
+
+        self.pq_shielded_pool_motes = new_pq_pool;
+        self.burned_fees_motes = new_burned_fees;
+        self.validator_tips_motes = new_tips;
+        for (pk, acct) in deltas {
+            self.transparent_accounts.insert(pk, acct);
+        }
+        for &nf in &proof.nullifiers {
+            self.spent_pq_nullifiers.insert(nf);
+        }
+        self.commit_pq_outputs(shielded_change);
+        Ok(())
+    }
+
+    fn validate_pq_slash_stateful(
+        &self,
+        tx: &VeyTx,
+        verify_crypto: bool,
+    ) -> Result<SlashValidation, LedgerError> {
+        let VeyTx::PqSlash {
+            validator_id,
+            pq_pubkey,
+            epoch,
+            round,
+            digest_a,
+            sig_a,
+            digest_b,
+            sig_b,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidSlashProof);
+        };
+        if !is_pq_id(validator_id)
+            || pq_pubkey.validator_id() != *validator_id
+            || digest_a >= digest_b
+        {
+            return Err(LedgerError::InvalidSlashProof);
+        }
+        if verify_crypto {
+            let payload_a = dag_header_mldsa_sign_payload(*epoch, *round, digest_a);
+            let payload_b = dag_header_mldsa_sign_payload(*epoch, *round, digest_b);
+            if !pq_pubkey.verify(MLDSA65_DAG_HEADER_DOMAIN, &payload_a, sig_a)
+                || !pq_pubkey.verify(MLDSA65_DAG_HEADER_DOMAIN, &payload_b, sig_b)
+            {
+                return Err(LedgerError::InvalidSlashProof);
+            }
+        }
+        let pk_commit = pq_pubkey.pk_commitment();
+        let stake_idx = self
+            .stakes
+            .iter()
+            .position(|s| {
+                s.burn_commitment == *validator_id
+                    && s.epoch == *epoch
+                    && s.epoch_slope_root == pk_commit
+            })
+            .ok_or(LedgerError::UnknownStake)?;
+        let stake = &self.stakes[stake_idx];
+        if stake.retired || self.retired_burn_commitments.contains(validator_id) {
+            return Err(LedgerError::UnknownStake);
+        }
+        if stake.slashed || self.is_burn_commitment_slashed(validator_id) {
+            return Err(LedgerError::StakeAlreadySlashed);
+        }
+        if *round >= stake.epoch_rounds {
+            return Err(LedgerError::InvalidSlashProof);
+        }
+        let bond_match = self
+            .validator_bonds
+            .iter()
+            .find(|(_, b)| b.burn_commitment == *validator_id);
+        let slash_amount = match bond_match {
+            Some((_, bond)) => {
+                if bond.slashed {
+                    return Err(LedgerError::StakeAlreadySlashed);
+                }
+                bond.total_bond_motes()?
+            }
+            None => stake.staked_motes,
+        };
+        let bounty = ((u128::from(slash_amount) * u128::from(SLASH_BOUNTY_BPS))
+            / u128::from(BPS_DENOMINATOR)) as u64;
+        let burned = slash_amount.saturating_sub(bounty);
+        let next_slashed = self
+            .total_slashed_motes
+            .checked_add(slash_amount)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let next_burned = self
+            .slash_burned_motes
+            .checked_add(burned)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let next_bounty = self
+            .slash_bounty_motes
+            .checked_add(bounty)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        Ok(SlashValidation {
+            stake_idx,
+            validator_id: bond_match.map(|(id, _)| *id),
+            next_slashed,
+            next_burned,
+            next_bounty,
+        })
+    }
+
+    fn apply_pq_slash(&mut self, tx: &VeyTx, verify_crypto: bool) -> Result<(), LedgerError> {
+        let validation = self.validate_pq_slash_stateful(tx, verify_crypto)?;
+        let validator_id = self.stakes[validation.stake_idx].burn_commitment;
+        self.total_slashed_motes = validation.next_slashed;
+        self.slash_burned_motes = validation.next_burned;
+        self.slash_bounty_motes = validation.next_bounty;
+        for stake in &mut self.stakes {
+            if stake.burn_commitment == validator_id {
+                stake.slashed = true;
+            }
+        }
+        if let Some(vid) = validation.validator_id {
+            if let Some(bond) = self.validator_bonds.get_mut(&vid) {
+                bond.slashed = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_snapshot_monetary(
@@ -2607,7 +3323,7 @@ fn rebuild_transparent_accounts(
     let mut transparent_accounts = BTreeMap::new();
     let mut transparent_acct_total = 0u128;
     for (pk, acct) in entries {
-        if !is_valid_non_identity_point(&pk) {
+        if !is_valid_account_or_validator_id(&pk) {
             return Err(LedgerError::CorruptSnapshot(
                 "invalid or identity pubkey in transparent_accounts",
             ));
@@ -2644,9 +3360,15 @@ fn validate_snapshot_pools(
             "total_minted_rewards_motes exceeds settled epoch emission schedule ceiling",
         ));
     }
+    if snap.pq_committed_outputs.is_empty() && snap.pq_shielded_pool_motes > 0 {
+        return Err(LedgerError::CorruptSnapshot(
+            "pq_shielded_pool_motes is non-zero with empty pq_committed_outputs",
+        ));
+    }
     let tracked_vylt = u128::from(snap.transparent_pool_motes)
         + transparent_acct_total
         + u128::from(snap.shielded_pool_motes)
+        + u128::from(snap.pq_shielded_pool_motes)
         + u128::from(snap.burned_fees_motes)
         + u128::from(snap.validator_tips_motes)
         + u128::from(snap.validator_rewards_pool_motes)
@@ -2709,8 +3431,8 @@ fn validate_snapshot_bonds(
     let mut slashed_total = 0u128;
 
     for bond in bonds {
-        if !is_valid_non_identity_point(&bond.validator_id)
-            || !is_valid_non_identity_point(&bond.burn_commitment)
+        if !is_valid_account_or_validator_id(&bond.validator_id)
+            || !is_valid_account_or_validator_id(&bond.burn_commitment)
         {
             return Err(LedgerError::CorruptSnapshot(
                 "validator bond has invalid or identity key",
@@ -2783,7 +3505,7 @@ fn validate_snapshot_bonds(
         let mut del_sum = 0u64;
         let mut prev_del: Option<[u8; 32]> = None;
         for (delegator_id, amt) in &bond.delegations {
-            if !is_valid_non_identity_point(delegator_id) || *amt == 0 {
+            if !is_valid_account_or_validator_id(delegator_id) || *amt == 0 {
                 return Err(LedgerError::CorruptSnapshot(
                     "invalid delegator address or zero delegation in bond",
                 ));
@@ -3079,6 +3801,121 @@ fn rebuild_snapshot_accumulators(
     ))
 }
 
+type RebuiltPqAccumulators = (
+    FcmpTree,
+    HashSet<FcmpDigest>,
+    HashSet<FcmpDigest>,
+    VecDeque<FcmpDigest>,
+    HashSet<FcmpDigest>,
+);
+
+fn rebuild_snapshot_pq_accumulators(
+    pq_committed_outputs: &[IndexedPqOutput],
+    valid_fcmp_roots_raw: Vec<FcmpDigest>,
+    spent_pq_nullifiers_raw: Vec<FcmpDigest>,
+) -> Result<RebuiltPqAccumulators, LedgerError> {
+    let mut tree = FcmpTree::default();
+    let mut committed_commitments = HashSet::with_capacity(pq_committed_outputs.len());
+    let mut produced_roots = HashMap::with_capacity(pq_committed_outputs.len().saturating_add(1));
+    produced_roots.insert(tree.root(), 0usize);
+
+    for (expected_idx, indexed) in pq_committed_outputs.iter().enumerate() {
+        if indexed.leaf_index != expected_idx {
+            return Err(LedgerError::CorruptSnapshot(
+                "non-contiguous PQ committed output index",
+            ));
+        }
+        indexed.output.verify_integrity()?;
+        if !committed_commitments.insert(indexed.output.note_commitment) {
+            return Err(LedgerError::CorruptSnapshot(
+                "duplicate PQ note commitment in snapshot",
+            ));
+        }
+        tree.append(indexed.output.note_commitment)
+            .map_err(|_| LedgerError::CorruptSnapshot("FCMP tree capacity exceeded"))?;
+        produced_roots.insert(tree.root(), expected_idx + 1);
+    }
+
+    if spent_pq_nullifiers_raw.len() > pq_committed_outputs.len() {
+        return Err(LedgerError::CorruptSnapshot(
+            "spent_pq_nullifiers count exceeds pq_committed_outputs",
+        ));
+    }
+    let mut spent_pq_nullifiers = HashSet::with_capacity(spent_pq_nullifiers_raw.len());
+    for nf in spent_pq_nullifiers_raw {
+        if nf.iter().any(|&v| v >= GOLDILOCKS_MODULUS) {
+            return Err(LedgerError::CorruptSnapshot(
+                "non-canonical Goldilocks limb in spent_pq_nullifiers",
+            ));
+        }
+        if !spent_pq_nullifiers.insert(nf) {
+            return Err(LedgerError::CorruptSnapshot(
+                "duplicate nullifier in spent_pq_nullifiers",
+            ));
+        }
+    }
+
+    let tip_root = tree.root();
+    if pq_committed_outputs.is_empty() && valid_fcmp_roots_raw.is_empty() {
+        let mut valid_fcmp_roots = HashSet::new();
+        valid_fcmp_roots.insert(tip_root);
+        let mut valid_fcmp_roots_order = VecDeque::new();
+        valid_fcmp_roots_order.push_back(tip_root);
+        return Ok((
+            tree,
+            committed_commitments,
+            valid_fcmp_roots,
+            valid_fcmp_roots_order,
+            spent_pq_nullifiers,
+        ));
+    }
+
+    if valid_fcmp_roots_raw.len() > MAX_VALID_ROOTS
+        || valid_fcmp_roots_raw.len() > pq_committed_outputs.len().saturating_add(1)
+    {
+        return Err(LedgerError::CorruptSnapshot(
+            "valid_fcmp_roots count exceeds PQ note history or window limit",
+        ));
+    }
+    let mut valid_fcmp_roots = HashSet::with_capacity(valid_fcmp_roots_raw.len());
+    let mut valid_fcmp_roots_order = VecDeque::with_capacity(valid_fcmp_roots_raw.len());
+    let mut prev_output_count: Option<usize> = None;
+    for root in valid_fcmp_roots_raw {
+        let Some(&output_count) = produced_roots.get(&root) else {
+            return Err(LedgerError::CorruptSnapshot(
+                "valid_fcmp_roots contains root not produced by pq_committed_outputs",
+            ));
+        };
+        if let Some(prev) = prev_output_count {
+            if output_count <= prev {
+                return Err(LedgerError::CorruptSnapshot(
+                    "valid_fcmp_roots must be strictly ordered by PQ note output count",
+                ));
+            }
+        }
+        prev_output_count = Some(output_count);
+        if !valid_fcmp_roots.insert(root) {
+            return Err(LedgerError::CorruptSnapshot(
+                "duplicate entry in valid_fcmp_roots",
+            ));
+        }
+        valid_fcmp_roots_order.push_back(root);
+    }
+    if !valid_fcmp_roots.contains(&tip_root) || valid_fcmp_roots_order.back() != Some(&tip_root) {
+        return Err(LedgerError::CorruptSnapshot(
+            "rebuilt FCMP root absent from valid_fcmp_roots tail",
+        ));
+    }
+
+    Ok((
+        tree,
+        committed_commitments,
+        valid_fcmp_roots,
+        valid_fcmp_roots_order,
+        spent_pq_nullifiers,
+    ))
+}
+
 fn validate_snapshot_asset_pools(
     pools: Vec<(AssetId, u64)>,
 ) -> Result<BTreeMap<AssetId, u64>, LedgerError> {
@@ -3113,7 +3950,7 @@ fn validate_snapshot_stakes(
     let mut burn_slash_status: BTreeMap<[u8; 32], bool> = BTreeMap::new();
     let mut unbonded_slashed_bounds: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
     for &retired in retired_burn_commitments {
-        if !is_valid_non_identity_point(&retired) {
+        if !is_valid_account_or_validator_id(&retired) {
             return Err(LedgerError::CorruptSnapshot(
                 "retired_burn_commitments contains invalid point",
             ));
@@ -3130,7 +3967,7 @@ fn validate_snapshot_stakes(
                 "stake entry has zero epoch_rounds or zero staked_motes",
             ));
         }
-        if !is_valid_non_identity_point(&stake.burn_commitment) {
+        if !is_valid_account_or_validator_id(&stake.burn_commitment) {
             return Err(LedgerError::CorruptSnapshot(
                 "stake entry has invalid or identity burn_commitment",
             ));

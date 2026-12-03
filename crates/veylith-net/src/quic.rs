@@ -169,7 +169,7 @@ fn build_quic_configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig, [u8
     let (cert_der, key_bytes) = generate_quic_identity_cert()?;
     let local_peer_id = quic_cert_fingerprint(cert_der.as_ref());
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::pq_tls::pq_tls_crypto_provider();
     let client_verifier = Arc::new(P2pClientCertVerifier::new(
         provider.signature_verification_algorithms,
     ));
@@ -1136,7 +1136,7 @@ pub(crate) mod test_support {
             .enable_all()
             .build()
             .map_err(|e| NetError::Io(e.to_string()))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::pq_tls::pq_tls_crypto_provider();
         let mut tcfg = quinn::TransportConfig::default();
         tcfg.max_concurrent_uni_streams(64u32.into());
         let (cert_der, key_bytes) = generate_quic_identity_cert()?;
@@ -1189,7 +1189,7 @@ pub(crate) mod test_support {
             .enable_all()
             .build()
             .map_err(|e| NetError::Io(e.to_string()))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::pq_tls::pq_tls_crypto_provider();
         let client_cfg = build_quic_client_config_with_cert(
             provider,
             Arc::new(quinn::TransportConfig::default()),

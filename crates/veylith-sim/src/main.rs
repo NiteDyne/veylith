@@ -1711,6 +1711,7 @@ fn run_attacks(rng: &mut DeterministicRng) {
     verify_attack_check_20_pool_freeze(rng, tree.root());
     verify_attack_check_21_checkpoint_sync();
     verify_attack_check_22_wave_stark(rng);
+    verify_attack_checks_23_to_28_pq_phases(rng, tree.root());
 }
 
 fn verify_attack_check_18_pq_hybrid_kem(rng: &mut DeterministicRng) {
@@ -2172,6 +2173,345 @@ fn verify_attack_check_22_wave_stark(rng: &mut DeterministicRng) {
         "  [BLOCKED] 22. Live {}-bit VeyBatchAir wave tamper -> verified={} tx_count={} rejected={err_tamper}",
         cert.soundness_bits, cert.verified, cert.tx_count
     );
+}
+
+fn verify_attack_checks_23_to_28_pq_phases(rng: &mut DeterministicRng, victim_root: [u8; 32]) {
+    use veylith_consensus::{
+        select_epoch_committee_pq_hash, ConsensusError, DagHeader, EpochValidator, StakeCandidate,
+        VeyDag, DAG_HEADER_SUITE_V2_MLDSA, MIN_COMMITTEE_SELF_BOND_MOTES,
+    };
+    use veylith_crypto::{
+        decrypt_pq_note_memo, encrypt_pq_note_memo, HybridKemKeypair, MlDsa65Keypair,
+        MLDSA65_CHECKPOINT_DOMAIN, MLDSA65_DAG_HEADER_DOMAIN, MLDSA65_SHIELD_TX_DOMAIN,
+        MLDSA65_TRANSPARENT_TX_DOMAIN,
+    };
+    use veylith_ledger::{
+        compute_pq_shield_tx_binding, compute_pq_shielded_tx_binding,
+        compute_pq_transparent_tx_binding, dag_header_mldsa_sign_payload, PqShieldedOutput,
+        VerifiedCryptoTx,
+    };
+    use veylith_net::{P2pCheckpointAttestation, PreVerifyGate};
+    use veylith_prover::{
+        bytes32_to_fcmp_digest, compute_note_commitment, derive_owner_pk, prove_note_v2_transfer,
+        FcmpSpendWitness, NoteV2OutputWitness,
+    };
+
+    let fee = DEFAULT_FEE_MOTES;
+    let mut ledger = LedgerState::bootstrap(100_000_000, victim_root).expect("bootstrap");
+    let alice_pq = MlDsa65Keypair::generate(rng);
+    let bob_pq = MlDsa65Keypair::generate(rng);
+    let alice_id = alice_pq.account_id();
+    let bob_id = bob_pq.account_id();
+    ledger
+        .assign_ops_gas_float_to_account(alice_id)
+        .expect("fund alice pq");
+
+    // 23. Forged ML-DSA-65 header, tx & cross-suite classical theft on PQ bit-255 account.
+    let cross_suite_theft = VeyTx::Transparent {
+        from_pubkey: alice_id,
+        nonce: 0,
+        outputs: vec![TransparentOutput {
+            to_pubkey: bob_id,
+            amount_motes: 10_000,
+            memo_tag: None,
+        }],
+        fee_motes: fee,
+        sig_r: [1u8; 32],
+        sig_s: [2u8; 32],
+    };
+    let err23a = VerifiedCryptoTx::verify(cross_suite_theft).unwrap_err();
+    assert_eq!(err23a, LedgerError::InvalidTransparentAddress);
+
+    let bad_pq_outs = vec![TransparentOutput {
+        to_pubkey: bob_id,
+        amount_motes: 5_000_000,
+        memo_tag: None,
+    }];
+    let bad_bind = compute_pq_transparent_tx_binding(&alice_id, 0, &bad_pq_outs, fee);
+    let wrong_sig = bob_pq
+        .sign(rng, MLDSA65_TRANSPARENT_TX_DOMAIN, &bad_bind)
+        .expect("wrong key sig");
+    let forged_pq_tx = VeyTx::PqTransparent {
+        from_pubkey: Box::new(alice_pq.public_key()),
+        nonce: 0,
+        outputs: bad_pq_outs,
+        fee_motes: fee,
+        signature: Box::new(wrong_sig),
+    };
+    let err23b = VerifiedCryptoTx::verify(forged_pq_tx).unwrap_err();
+    assert_eq!(err23b, LedgerError::InvalidTransparentSignature);
+
+    let val_pq = MlDsa65Keypair::generate(rng);
+    let val_id = val_pq.validator_id();
+    let mut dag = VeyDag::new(
+        1,
+        16,
+        vec![EpochValidator {
+            burn_commitment: val_id,
+            epoch_slope_root: val_pq.public_key().pk_commitment(),
+        }],
+    )
+    .expect("pq dag");
+    let hdr_digest =
+        DagHeader::compute_digest(DAG_HEADER_SUITE_V2_MLDSA, 1, 0, &val_id, &[], &[0xAAu8; 32]);
+    let bad_hdr_sig = bob_pq
+        .sign(
+            rng,
+            MLDSA65_DAG_HEADER_DOMAIN,
+            &dag_header_mldsa_sign_payload(1, 0, &hdr_digest),
+        )
+        .expect("bad hdr sig");
+    let forged_hdr = DagHeader::new_pq(
+        1,
+        0,
+        val_id,
+        vec![],
+        [0xAAu8; 32],
+        val_pq.public_key(),
+        bad_hdr_sig,
+    );
+    let err23c = dag.insert_header(forged_hdr).unwrap_err();
+    assert_eq!(err23c, ConsensusError::InvalidTrapdoorSignature);
+    println!(
+        "  [BLOCKED] 23. Forged ML-DSA-65 tx/header & cross-suite -> {err23a} / {err23b} / {err23c}"
+    );
+
+    // 24. ML-DSA-65 PQ equivocation automatic VeyTx::PqSlash & replay/order checks.
+    let cands = vec![StakeCandidate {
+        validator_id: val_id,
+        vrf_pubkey: [0u8; 32],
+        self_bond_motes: MIN_COMMITTEE_SELF_BOND_MOTES,
+        delegated_motes: 0,
+        slashed: false,
+        unbonding: false,
+    }];
+    assert_eq!(
+        select_epoch_committee_pq_hash(1, &cands, [0x42u8; 32], 1),
+        vec![val_id]
+    );
+    ledger
+        .register_stake(
+            1,
+            16,
+            val_id,
+            val_pq.public_key().pk_commitment(),
+            25_000_000,
+        )
+        .expect("register pq stake");
+    let d1 = DagHeader::compute_digest(DAG_HEADER_SUITE_V2_MLDSA, 1, 0, &val_id, &[], &[0x11; 32]);
+    let s1 = val_pq
+        .sign(
+            rng,
+            MLDSA65_DAG_HEADER_DOMAIN,
+            &dag_header_mldsa_sign_payload(1, 0, &d1),
+        )
+        .expect("s1");
+    let h1 = DagHeader::new_pq(1, 0, val_id, vec![], [0x11; 32], val_pq.public_key(), s1);
+    assert!(dag.insert_header(h1).expect("admit h1").is_none());
+    let d2 = DagHeader::compute_digest(DAG_HEADER_SUITE_V2_MLDSA, 1, 0, &val_id, &[], &[0x22; 32]);
+    let s2 = val_pq
+        .sign(
+            rng,
+            MLDSA65_DAG_HEADER_DOMAIN,
+            &dag_header_mldsa_sign_payload(1, 0, &d2),
+        )
+        .expect("s2");
+    let h2 = DagHeader::new_pq(1, 0, val_id, vec![], [0x22; 32], val_pq.public_key(), s2);
+    let slash_ev = dag
+        .insert_header(h2)
+        .expect("equivocation detected")
+        .expect("PqSlash emitted");
+    ledger.apply_tx(&slash_ev.slash_tx).expect("apply PqSlash");
+    let err24a = ledger.apply_tx(&slash_ev.slash_tx).unwrap_err();
+    assert_eq!(err24a, LedgerError::StakeAlreadySlashed);
+    println!(
+        "  [BLOCKED] 24. ML-DSA-65 PQ equivocation & PqSlash replay -> slashed 25M / {err24a}"
+    );
+
+    // 25. VeyNote v2 STARK value inflation rejection.
+    let alice_kem = HybridKemKeypair::generate(rng).expect("alice kem");
+    let alice_sk = [11u64, 22, 33, 44];
+    let alice_pk = derive_owner_pk(alice_sk);
+    let shield_val = 2_000_000u64;
+    let shield_in = shield_val + fee;
+    let anchor0 = ledger.pq_note_tree.root();
+    let err25 = prove_note_v2_transfer(
+        &[],
+        &[NoteV2OutputWitness {
+            owner_pk: alice_pk,
+            value: shield_val + 1,
+            rho: 1001,
+            rcm: 1002,
+        }],
+        anchor0,
+        shield_in,
+        0,
+        fee,
+        [1, 2, 3, 4],
+    )
+    .unwrap_err();
+    println!("  [BLOCKED] 25. VeyNote v2 STARK value inflation       -> {err25}");
+
+    // 26 & 27. VeyNote v2 double-spend nullifier, stale FCMP root, and kem_ct/memo tamper binding.
+    let cm1 = compute_note_commitment(alice_pk, shield_val, 0, 1001, 1002);
+    let (ct1, memo1) = encrypt_pq_note_memo(
+        rng,
+        &alice_kem.public_key(),
+        &cm1,
+        shield_val,
+        [1001, 1002, 0, 0],
+        "sim-pq-1",
+    )
+    .expect("encrypt pq memo1");
+    let out1 = PqShieldedOutput {
+        note_commitment: cm1,
+        kem_ct: ct1,
+        memo: memo1,
+    };
+    let s_bind = compute_pq_shield_tx_binding(
+        &anchor0,
+        &alice_id,
+        0,
+        shield_in,
+        std::slice::from_ref(&out1),
+        fee,
+    );
+    let s_proof = prove_note_v2_transfer(
+        &[],
+        &[NoteV2OutputWitness {
+            owner_pk: alice_pk,
+            value: shield_val,
+            rho: 1001,
+            rcm: 1002,
+        }],
+        anchor0,
+        shield_in,
+        0,
+        fee,
+        bytes32_to_fcmp_digest(&s_bind),
+    )
+    .expect("prove PqShield");
+    let s_sig = alice_pq
+        .sign(rng, MLDSA65_SHIELD_TX_DOMAIN, &s_bind)
+        .expect("sign PqShield");
+    let pq_shield_tx = VeyTx::PqShield {
+        anchor_root: anchor0,
+        from_pubkey: Box::new(alice_pq.public_key()),
+        nonce: 0,
+        transparent_in_motes: shield_in,
+        outputs: vec![out1.clone()],
+        fee_motes: fee,
+        proof: Box::new(s_proof),
+        signature: Box::new(s_sig),
+    };
+    ledger.apply_tx(&pq_shield_tx).expect("apply PqShield");
+
+    let note2_val = shield_val - fee;
+    let cm2 = compute_note_commitment(alice_pk, note2_val, 0, 2001, 2002);
+    let (ct2, memo2) = encrypt_pq_note_memo(
+        rng,
+        &alice_kem.public_key(),
+        &cm2,
+        note2_val,
+        [2001, 2002, 0, 0],
+        "sim-pq-2",
+    )
+    .expect("encrypt pq memo2");
+    let out2 = PqShieldedOutput {
+        note_commitment: cm2,
+        kem_ct: ct2,
+        memo: memo2,
+    };
+    let anchor1 = ledger.pq_note_tree.root();
+    let path1 = ledger.pq_note_tree.prove(0).expect("prove leaf 0");
+    let p_bind = compute_pq_shielded_tx_binding(&anchor1, std::slice::from_ref(&out2), fee);
+    let p_proof = prove_note_v2_transfer(
+        &[FcmpSpendWitness {
+            spend_sk: alice_sk,
+            value: shield_val,
+            asset_tag: 0,
+            rho: 1001,
+            rcm: 1002,
+            path: path1,
+        }],
+        &[NoteV2OutputWitness {
+            owner_pk: alice_pk,
+            value: note2_val,
+            rho: 2001,
+            rcm: 2002,
+        }],
+        anchor1,
+        0,
+        0,
+        fee,
+        bytes32_to_fcmp_digest(&p_bind),
+    )
+    .expect("prove PqShielded");
+    let pq_priv_tx = VeyTx::PqShielded {
+        anchor_root: anchor1,
+        outputs: vec![out2.clone()],
+        fee_motes: fee,
+        proof: Box::new(p_proof.clone()),
+    };
+    ledger.apply_tx(&pq_priv_tx).expect("apply PqShielded");
+    let err26a = ledger.apply_tx(&pq_priv_tx).unwrap_err();
+    assert_eq!(err26a, LedgerError::DuplicateNullifier);
+    let mut bad_root_tx = pq_priv_tx.clone();
+    if let VeyTx::PqShielded { anchor_root, .. } = &mut bad_root_tx {
+        anchor_root[0] ^= 1;
+    }
+    let err26b = ledger.apply_tx(&bad_root_tx).unwrap_err();
+    assert_eq!(err26b, LedgerError::UnknownAnchorRoot);
+    println!("  [BLOCKED] 26. VeyNote v2 double-spend & stale root   -> {err26a} / {err26b}");
+
+    let mut tampered_out = out2;
+    tampered_out.memo.ciphertext[0] ^= 0x80;
+    assert!(decrypt_pq_note_memo(
+        &alice_kem,
+        &tampered_out.note_commitment,
+        &tampered_out.kem_ct,
+        &tampered_out.memo
+    )
+    .is_none());
+    let tampered_tx = VeyTx::PqShielded {
+        anchor_root: anchor1,
+        outputs: vec![tampered_out],
+        fee_motes: fee,
+        proof: Box::new(p_proof),
+    };
+    let err27 = VerifiedCryptoTx::verify(tampered_tx).unwrap_err();
+    assert!(matches!(err27, LedgerError::InvalidPqProof(_)));
+    println!("  [BLOCKED] 27. VeyNote v2 kem_ct/memo tamper binding  -> {err27}");
+
+    // 28. Classical ECC sunset under pq_only_mode across LedgerState, VeyDag & PQ checkpoints.
+    ledger.enable_pq_only_mode();
+    dag.enable_pq_only_mode();
+    let cl_kp = TransparentKeypair::generate(rng);
+    let cl_tx = make_signed_transparent_tx(
+        rng,
+        &cl_kp,
+        0,
+        vec![TransparentOutput {
+            to_pubkey: bob_id,
+            amount_motes: 1_000,
+            memo_tag: None,
+        }],
+        fee,
+    );
+    let err28a = ledger.apply_tx(&cl_tx).unwrap_err();
+    assert_eq!(err28a, LedgerError::ClassicalSuiteSunset);
+    let cl_val = TrapdoorValidatorKey::generate(rng);
+    let cl_sched = cl_val.prepare_epoch(1, 16).expect("cl sched");
+    let cl_hdr = make_dag_header(&cl_val, &cl_sched, 0, vec![], [0x55; 32]);
+    let err28b = dag.insert_header(cl_hdr).unwrap_err();
+    assert_eq!(err28b, ConsensusError::ClassicalSuiteSunset);
+    let ckpt_sig = val_pq
+        .sign(rng, MLDSA65_CHECKPOINT_DOMAIN, &[0x77u8; 32])
+        .expect("pq ckpt sig");
+    let pq_att =
+        P2pCheckpointAttestation::new_pq(1, 2, [0x77u8; 32], val_id, val_pq.public_key(), ckpt_sig);
+    assert!(PreVerifyGate::preverify_checkpoint_attestation(&pq_att).is_ok());
+    println!("  [BLOCKED] 28. Classical ECC sunset under pq_only     -> {err28a} / {err28b}");
 }
 
 fn build_deterministic_shielded_wave(
