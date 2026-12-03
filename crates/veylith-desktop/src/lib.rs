@@ -20,15 +20,40 @@ use veylith_node::{
 use veylith_wallet::{
     build_pq_shield_tx, build_pq_shielded_tx, build_pq_transparent_tx, build_pq_unshield_tx,
     build_preferred_private_send_tx, build_shield_from_public_tx, build_transparent_send_tx,
-    build_unshield_tx, create_disclosure, parse_vylt_motes, scan_outputs, scan_pq_notes,
-    verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote, WalletStore,
+    build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes, scan_outputs,
+    scan_pq_notes, verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote, WalletStore,
 };
 use zeroize::{Zeroize, Zeroizing};
+
+/// Maximum consecutive failed spend-authorization attempts before the wallet auto-locks.
+pub const MAX_SPEND_AUTH_FAILURES: u8 = 5;
 
 /// Spend authorization factor checked before signing and broadcasting transfers.
 /// Extensible to hardware/2FA factors (TOTP, FIDO2/WebAuthn) without altering UI flow.
 pub enum SpendAuth {
     Passphrase(Zeroizing<String>),
+}
+
+/// Transfer lane route pinned at user confirmation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferRoute {
+    PrivateToPrivate,
+    PrivateToPublic,
+    PublicToPublic,
+    PublicToPrivate,
+}
+
+/// Immutable transfer summary approved by the user in the confirmation modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedTransferRequest {
+    pub from_account: String,
+    pub route: TransferRoute,
+    pub resolved_address: String,
+    pub amount_motes: u64,
+    pub confirmed_fee_motes: u64,
+    pub pq_only_mode: bool,
+    pub memo: String,
+    pub memo_tag: Option<u64>,
 }
 
 /// Single decrypted payment row displayed in the native desktop wallet.
@@ -66,6 +91,7 @@ pub struct WalletController {
     tls_ca_path: Option<PathBuf>,
     wallet_path: PathBuf,
     passphrase: Option<Zeroizing<String>>,
+    failed_spend_auth_attempts: u8,
     store: Option<WalletStore>,
     sync_state: Mutex<NoteSyncState>,
     scanned_cache: Mutex<AccountScannedCache>,
@@ -95,6 +121,7 @@ impl WalletController {
             tls_ca_path: None,
             wallet_path,
             passphrase: None,
+            failed_spend_auth_attempts: 0,
             store: None,
             sync_state: Mutex::new(NoteSyncState::new()),
             scanned_cache: Mutex::new(HashMap::new()),
@@ -216,6 +243,7 @@ impl WalletController {
             store.zeroize();
         }
         self.passphrase = None;
+        self.failed_spend_auth_attempts = 0;
         self.clear_sync_cache();
     }
 
@@ -244,6 +272,7 @@ impl WalletController {
         fresh.save_encrypted(&mut OsRng, &wallet_path, passphrase)?;
         self.wallet_path = wallet_path;
         self.passphrase = Some(Zeroizing::new(passphrase.to_owned()));
+        self.failed_spend_auth_attempts = 0;
         self.store = Some(fresh);
         self.clear_sync_cache();
         Ok(())
@@ -272,6 +301,7 @@ impl WalletController {
             fresh
         };
         self.passphrase = Some(Zeroizing::new(passphrase.to_owned()));
+        self.failed_spend_auth_attempts = 0;
         self.store = Some(store);
         self.clear_sync_cache();
         Ok(())
@@ -279,12 +309,24 @@ impl WalletController {
 
     /// Returns `(account_name, formatted_stealth_address)` pairs for all loaded accounts.
     pub fn accounts(&self) -> Vec<(String, String)> {
+        self.accounts_for_mode(false)
+    }
+
+    /// Returns `(account_name, private_receive_address)` pairs matching `pq_only` (`VYLTPQ:` vs legacy `VYLTZ`).
+    pub fn accounts_for_mode(&self, pq_only: bool) -> Vec<(String, String)> {
         self.store
             .as_ref()
             .map(|s| {
                 s.wallets
                     .iter()
-                    .map(|w| (w.name.clone(), w.formatted_address()))
+                    .map(|w| {
+                        let addr = if pq_only {
+                            w.pq_private_address().unwrap_or_default()
+                        } else {
+                            w.formatted_address()
+                        };
+                        (w.name.clone(), addr)
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -311,7 +353,8 @@ impl WalletController {
     }
 
     /// Verifies the caller-supplied spend authorization factor in constant time before signing.
-    pub fn verify_spend_auth(&self, auth: &SpendAuth) -> Result<(), String> {
+    /// Automatically locks the wallet after `MAX_SPEND_AUTH_FAILURES` consecutive mismatches.
+    pub fn verify_spend_auth(&mut self, auth: &SpendAuth) -> Result<(), String> {
         let Some(expected) = self.passphrase.as_ref() else {
             return Err(String::from("wallet is locked"));
         };
@@ -327,8 +370,17 @@ impl WalletController {
                     .zip(h_got.iter())
                     .fold(0u8, |acc, (a, b)| acc | (a ^ b));
                 if std::hint::black_box(diff) != 0 {
+                    self.failed_spend_auth_attempts =
+                        self.failed_spend_auth_attempts.saturating_add(1);
+                    if self.failed_spend_auth_attempts >= MAX_SPEND_AUTH_FAILURES {
+                        self.lock();
+                        return Err(String::from(
+                            "too many failed passphrase attempts; wallet locked",
+                        ));
+                    }
                     return Err(String::from("invalid wallet passphrase"));
                 }
+                self.failed_spend_auth_attempts = 0;
                 Ok(())
             }
         }
@@ -374,11 +426,12 @@ impl WalletController {
         }
     }
 
-    fn is_node_pq_only(&self) -> bool {
-        self.client
-            .fetch_state()
-            .map(|s| s.pq_only_mode)
-            .unwrap_or(false)
+    fn fetch_tx_mode_and_fee(&self) -> Result<(bool, u64), String> {
+        let state = self.client.fetch_state()?;
+        Ok((
+            state.pq_only_mode,
+            state.base_fee_motes.max(DEFAULT_FEE_MOTES),
+        ))
     }
 
     /// Incrementally fetches new note pages from the remote node, updates the local accumulator, and scans `account`.
@@ -500,12 +553,70 @@ impl WalletController {
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
         let entry = store.get_entry(account)?;
-        let addr = if self.is_node_pq_only() {
+        let (pq_only, _) = self.fetch_tx_mode_and_fee()?;
+        let addr = if pq_only {
             entry.pq_public_address()?
         } else {
             entry.formatted_address()
         };
         self.client.request_faucet(&addr, amount_vylt)
+    }
+
+    /// Executes an already-confirmed transfer after verifying `auth` and ensuring neither node
+    /// PQ mode nor base fee exceeded what the user approved in the confirmation modal.
+    pub fn execute_confirmed_transfer(
+        &mut self,
+        auth: &SpendAuth,
+        req: &ConfirmedTransferRequest,
+    ) -> Result<SubmitTxResponse, String> {
+        self.verify_spend_auth(auth)?;
+        let (live_pq_only, live_fee) = self.fetch_tx_mode_and_fee()?;
+        if live_pq_only != req.pq_only_mode {
+            return Err(String::from(
+                "node PQ mode changed since confirmation; refresh and re-confirm",
+            ));
+        }
+        if live_fee > req.confirmed_fee_motes {
+            return Err(format!(
+                "node fee increased from {} to {} since confirmation; refresh and re-confirm",
+                format_vylt(req.confirmed_fee_motes),
+                format_vylt(live_fee)
+            ));
+        }
+        match req.route {
+            TransferRoute::PrivateToPrivate => self.send_private_with_fee(
+                &req.from_account,
+                &req.resolved_address,
+                req.amount_motes,
+                &req.memo,
+                live_fee,
+                live_pq_only,
+            ),
+            TransferRoute::PrivateToPublic => self.unshield_with_fee(
+                &req.from_account,
+                &req.resolved_address,
+                req.amount_motes,
+                req.memo_tag,
+                live_fee,
+                live_pq_only,
+            ),
+            TransferRoute::PublicToPublic => self.send_public_with_fee(
+                &req.from_account,
+                &req.resolved_address,
+                req.amount_motes,
+                req.memo_tag,
+                live_fee,
+                live_pq_only,
+            ),
+            TransferRoute::PublicToPrivate => self.shield_public_with_fee(
+                &req.from_account,
+                &req.resolved_address,
+                req.amount_motes,
+                &req.memo,
+                live_fee,
+                live_pq_only,
+            ),
+        }
     }
 
     /// Builds, proves, and signs a private spend for exact `amount_motes`, then submits it.
@@ -516,6 +627,19 @@ impl WalletController {
         amount_motes: u64,
         memo: &str,
     ) -> Result<SubmitTxResponse, String> {
+        let (pq_only, fee_motes) = self.fetch_tx_mode_and_fee()?;
+        self.send_private_with_fee(from, to, amount_motes, memo, fee_motes, pq_only)
+    }
+
+    fn send_private_with_fee(
+        &self,
+        from: &str,
+        to: &str,
+        amount_motes: u64,
+        memo: &str,
+        fee_motes: u64,
+        pq_only: bool,
+    ) -> Result<SubmitTxResponse, String> {
         if amount_motes == 0 {
             return Err(String::from("amount must be greater than zero"));
         }
@@ -523,8 +647,7 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = if self.is_node_pq_only() {
+        let tx = if pq_only {
             let sender_entry = store.get_entry(from)?;
             let (owner_pk, kem_pk) = store.resolve_pq_private_target(to.trim())?;
             build_pq_shielded_tx(
@@ -587,7 +710,8 @@ impl WalletController {
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
         let entry = store.get_entry(account)?;
-        if self.is_node_pq_only() {
+        let (pq_only, _) = self.fetch_tx_mode_and_fee()?;
+        if pq_only {
             entry.pq_public_address()
         } else {
             entry.public_address()
@@ -602,6 +726,19 @@ impl WalletController {
         amount_motes: u64,
         memo_tag: Option<u64>,
     ) -> Result<SubmitTxResponse, String> {
+        let (pq_only, fee_motes) = self.fetch_tx_mode_and_fee()?;
+        self.unshield_with_fee(from, to, amount_motes, memo_tag, fee_motes, pq_only)
+    }
+
+    fn unshield_with_fee(
+        &self,
+        from: &str,
+        to: &str,
+        amount_motes: u64,
+        memo_tag: Option<u64>,
+        fee_motes: u64,
+        pq_only: bool,
+    ) -> Result<SubmitTxResponse, String> {
         if amount_motes == 0 {
             return Err(String::from("amount must be greater than zero"));
         }
@@ -609,8 +746,7 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = if self.is_node_pq_only() {
+        let tx = if pq_only {
             let sender_entry = store.get_entry(from)?;
             let to_pk = store.resolve_pq_transparent_pubkey(to.trim())?;
             build_pq_unshield_tx(
@@ -659,6 +795,19 @@ impl WalletController {
         amount_motes: u64,
         memo_tag: Option<u64>,
     ) -> Result<SubmitTxResponse, String> {
+        let (pq_only, fee_motes) = self.fetch_tx_mode_and_fee()?;
+        self.send_public_with_fee(from, to, amount_motes, memo_tag, fee_motes, pq_only)
+    }
+
+    fn send_public_with_fee(
+        &self,
+        from: &str,
+        to: &str,
+        amount_motes: u64,
+        memo_tag: Option<u64>,
+        fee_motes: u64,
+        pq_only: bool,
+    ) -> Result<SubmitTxResponse, String> {
         if amount_motes == 0 {
             return Err(String::from("amount must be greater than zero"));
         }
@@ -666,8 +815,7 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
-        let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = if self.is_node_pq_only() {
+        let tx = if pq_only {
             let sender = store.get_entry(from)?.pq_signing_keypair()?;
             let to_pk = store.resolve_pq_transparent_pubkey(to.trim())?;
             build_pq_transparent_tx(
@@ -716,6 +864,19 @@ impl WalletController {
         amount_motes: u64,
         memo: &str,
     ) -> Result<SubmitTxResponse, String> {
+        let (pq_only, fee_motes) = self.fetch_tx_mode_and_fee()?;
+        self.shield_public_with_fee(from, to, amount_motes, memo, fee_motes, pq_only)
+    }
+
+    fn shield_public_with_fee(
+        &self,
+        from: &str,
+        to: &str,
+        amount_motes: u64,
+        memo: &str,
+        fee_motes: u64,
+        pq_only: bool,
+    ) -> Result<SubmitTxResponse, String> {
         if amount_motes == 0 {
             return Err(String::from("amount must be greater than zero"));
         }
@@ -728,8 +889,7 @@ impl WalletController {
         } else {
             to.trim()
         };
-        let fee_motes = self.client.recommended_fee_motes()?;
-        let tx = if self.is_node_pq_only() {
+        let tx = if pq_only {
             let sender = store.get_entry(from)?.pq_signing_keypair()?;
             let (owner_pk, kem_pk) = store.resolve_pq_private_target(target)?;
             build_pq_shield_tx(
@@ -782,6 +942,12 @@ impl WalletController {
             .store
             .as_ref()
             .ok_or_else(|| String::from("wallet is locked"))?;
+        let (pq_only, _) = self.fetch_tx_mode_and_fee()?;
+        if pq_only {
+            return Err(String::from(
+                "classical DLEQ payment disclosures do not apply to VeyNote v2 PQ notes",
+            ));
+        }
         let kp = store.get_keypair(account)?;
         create_disclosure(&mut OsRng, &self.client, &kp, leaf_index, auditor)
     }
@@ -1038,6 +1204,133 @@ mod tests {
         assert_eq!(b2.public_balance_motes, MOTES_PER_VYLT);
 
         ctrl.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass10_confirmed_transfer_fee_bound_pq_disclosure_block_and_auth_lockout() {
+        use veylith_crypto::{DeterministicRng, MlDsa65Keypair, TrapdoorValidatorKey};
+
+        let mut rng = DeterministicRng::from_seed(10_301);
+        let validators: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let pq_validators: Vec<MlDsa65Keypair> =
+            (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+        let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+        let node_engine = Arc::new(RwLock::new(
+            NodeEngine::new_with_store_and_faucet_pq_full(
+                NodeConfig {
+                    seed: 10_302,
+                    mode: NodeMode::Testnet,
+                    enable_faucet: true,
+                    faucet_cooldown_secs: 0,
+                    epoch_rounds: Some(16),
+                    ..NodeConfig::default()
+                },
+                None,
+                validators,
+                pq_validators,
+                None,
+                Some(pq_faucet.clone()),
+                Some(pq_faucet.account_id()),
+                true,
+            )
+            .expect("boot pq node"),
+        ));
+        let (addr, _handle) =
+            spawn_http_server("127.0.0.1:0", Arc::clone(&node_engine)).expect("bind http");
+
+        let dir =
+            std::env::temp_dir().join(format!("veylith-desktop-pass10-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("pass10.enc.json");
+
+        let mut ctrl = WalletController::new(addr.to_string(), wallet_path);
+        ctrl.create_new_keystore(dir.join("pass10.enc.json"), "correct-horse-99", "alice")
+            .expect("create keystore");
+        ctrl.create_account("bob").expect("create bob");
+        ctrl.request_faucet("alice", 50).expect("faucet alice");
+        let snap = ctrl.sync_account("alice").expect("sync alice");
+        let bob_pub = ctrl
+            .resolve_preview_target("alice", "bob", true, true)
+            .expect("resolve bob pub");
+
+        // 1. Offline/mode-aware account listing never leaks classical VYLTZ in PQ-only mode.
+        let pq_accounts = ctrl.accounts_for_mode(true);
+        assert!(pq_accounts.iter().all(|(_, a)| a.starts_with("VYLTPQ:")));
+
+        // 2. Classical DLEQ create_disclosure is blocked under pq_only_mode.
+        let err_disc = ctrl
+            .create_disclosure("alice", 0, "auditor")
+            .expect_err("classical disclosure must be blocked in pq_only_mode");
+        assert!(err_disc.contains("VeyNote v2"), "got: {err_disc}");
+
+        // 3. Confirmed transfer aborts if node PQ mode flips or live fee exceeds confirmed fee.
+        let good_auth = SpendAuth::Passphrase(Zeroizing::new(String::from("correct-horse-99")));
+        let wrong_mode_req = ConfirmedTransferRequest {
+            from_account: String::from("alice"),
+            route: TransferRoute::PublicToPublic,
+            resolved_address: bob_pub.clone(),
+            amount_motes: MOTES_PER_VYLT,
+            confirmed_fee_motes: snap.base_fee_motes,
+            pq_only_mode: false,
+            memo: String::new(),
+            memo_tag: None,
+        };
+        let err_mode = ctrl
+            .execute_confirmed_transfer(&good_auth, &wrong_mode_req)
+            .expect_err("PQ mode mismatch must abort before signing");
+        assert!(err_mode.contains("PQ mode changed"), "got: {err_mode}");
+
+        // Inflate node base fee after confirmation -> execute_confirmed_transfer must abort!
+        node_engine
+            .write()
+            .unwrap()
+            .ledger
+            .fee_market
+            .base_fee_motes = snap.base_fee_motes + 100_000;
+        let fee_spike_req = ConfirmedTransferRequest {
+            from_account: String::from("alice"),
+            route: TransferRoute::PublicToPublic,
+            resolved_address: bob_pub.clone(),
+            amount_motes: MOTES_PER_VYLT,
+            confirmed_fee_motes: snap.base_fee_motes,
+            pq_only_mode: true,
+            memo: String::new(),
+            memo_tag: Some(77),
+        };
+        let err_fee = ctrl
+            .execute_confirmed_transfer(&good_auth, &fee_spike_req)
+            .expect_err("fee spike above confirmed fee must abort before signing");
+        assert!(err_fee.contains("node fee increased"), "got: {err_fee}");
+
+        // Restore fee and confirm transfer succeeds with pinned fee & resolved address.
+        node_engine
+            .write()
+            .unwrap()
+            .ledger
+            .fee_market
+            .base_fee_motes = snap.base_fee_motes;
+        ctrl.execute_confirmed_transfer(&good_auth, &fee_spike_req)
+            .expect("confirmed transfer succeeds when fee and mode match");
+
+        // 4. Five consecutive failed spend-auth attempts auto-lock the wallet.
+        let bad_auth = SpendAuth::Passphrase(Zeroizing::new(String::from("wrong-pass")));
+        for i in 1..MAX_SPEND_AUTH_FAILURES {
+            assert!(ctrl.verify_spend_auth(&bad_auth).is_err());
+            assert!(
+                ctrl.is_unlocked(),
+                "wallet should stay unlocked after {i} failures"
+            );
+        }
+        let err_lock = ctrl
+            .verify_spend_auth(&bad_auth)
+            .expect_err("5th failure must lock wallet");
+        assert!(err_lock.contains("wallet locked"), "got: {err_lock}");
+        assert!(!ctrl.is_unlocked(), "wallet must be auto-locked");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

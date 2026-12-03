@@ -5085,9 +5085,9 @@ fn pq_only_mode_warmup_redb_restart_rollover_equivocation_and_checkpoint_sync() 
         .all_headers()
         .all(|h| h.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA && h.pq_sig.is_some()));
 
-    // 2. Crash/restart reload from Redb preserves PQ committee, headers, and pq_only_mode even with flag=false.
+    // 2. Crash/restart reload from Redb rejects --legacy-v1 (flag=false) and preserves PQ state with flag=true.
     drop(producer);
-    let mut restarted = NodeEngine::new_with_store_and_faucet_pq(
+    let legacy_err = NodeEngine::new_with_store_and_faucet_pq(
         cfg.clone(),
         Some(Arc::clone(&store)),
         classical.clone(),
@@ -5095,6 +5095,21 @@ fn pq_only_mode_warmup_redb_restart_rollover_equivocation_and_checkpoint_sync() 
         None,
         None,
         false,
+    )
+    .err()
+    .expect("reloading persisted PQ DB with legacy flag=false must be rejected");
+    assert!(
+        legacy_err.contains("irreversibly in pq_only_mode"),
+        "got: {legacy_err}"
+    );
+    let mut restarted = NodeEngine::new_with_store_and_faucet_pq(
+        cfg.clone(),
+        Some(Arc::clone(&store)),
+        classical.clone(),
+        pq_vals_reloaded.clone(),
+        None,
+        None,
+        true,
     )
     .expect("reload PQ producer from redb");
     assert!(restarted.ledger.pq_only_mode);
@@ -5279,4 +5294,136 @@ fn pq_only_rpc_rejects_malformed_v1_at_preparse_and_serves_pq_faucet() {
     assert_eq!(st_acct, 200);
     let acct: TransparentAccountResponse = serde_json::from_str(&body_acct).expect("parse account");
     assert_eq!(acct.balance_motes, 25 * veylith_ledger::MOTES_PER_VYLT);
+}
+
+#[test]
+fn pass10_persisted_db_policy_mismatches_and_classical_faucet_override_rejected() {
+    use veylith_crypto::{MlDsa65Keypair, TransparentKeypair, TrapdoorValidatorKey};
+    use veylith_storage::{FileLedgerStore, LedgerStore};
+
+    let mut rng = DeterministicRng::from_seed(10_101);
+    let validators: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_validators: Vec<MlDsa65Keypair> =
+        (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+    let cl_faucet = TransparentKeypair::generate(&mut rng);
+    let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+
+    // 1. Classical faucet_pubkey_override is rejected under pq_only_mode = true.
+    let err_override = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 10_102,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            epoch_rounds: Some(8),
+            ..NodeConfig::default()
+        },
+        None,
+        validators.clone(),
+        pq_validators.clone(),
+        None,
+        None,
+        Some(cl_faucet.public_key()),
+        true,
+    )
+    .err()
+    .expect("classical faucet_pubkey_override must be rejected in pq_only_mode");
+    assert!(err_override.contains("suite-v2 PQ"), "got: {err_override}");
+
+    // 2. Persisted PQ DB rejects restart with pq_only_mode = false (--legacy-v1).
+    let dir_pq = std::env::temp_dir().join(format!("veylith-pass10-pq-db-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_pq);
+    let store_pq: Arc<dyn LedgerStore> = Arc::new(FileLedgerStore::new(&dir_pq));
+    {
+        let mut eng = NodeEngine::new_with_store_and_faucet_pq_full(
+            NodeConfig {
+                seed: 10_103,
+                mode: NodeMode::Testnet,
+                enable_faucet: true,
+                epoch_rounds: Some(8),
+                ..NodeConfig::default()
+            },
+            Some(Arc::clone(&store_pq)),
+            validators.clone(),
+            pq_validators.clone(),
+            None,
+            Some(pq_faucet.clone()),
+            Some(pq_faucet.account_id()),
+            true,
+        )
+        .expect("boot pq persisted node");
+        eng.advance_round(&[]).expect("advance pq r0");
+    }
+    let err_legacy_on_pq = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 10_103,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            epoch_rounds: Some(8),
+            ..NodeConfig::default()
+        },
+        Some(Arc::clone(&store_pq)),
+        validators.clone(),
+        pq_validators.clone(),
+        Some(cl_faucet.clone()),
+        None,
+        Some(cl_faucet.public_key()),
+        false,
+    )
+    .err()
+    .expect("legacy-v1 restart on persisted PQ DB must fail");
+    assert!(
+        err_legacy_on_pq.contains("irreversibly in pq_only_mode"),
+        "got: {err_legacy_on_pq}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_pq);
+
+    // 3. Persisted active classical v1 DB rejects restart with pq_only_mode = true (default).
+    let dir_cl = std::env::temp_dir().join(format!("veylith-pass10-cl-db-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_cl);
+    let store_cl: Arc<dyn LedgerStore> = Arc::new(FileLedgerStore::new(&dir_cl));
+    {
+        let mut eng = NodeEngine::new_with_store_and_faucet_pq_full(
+            NodeConfig {
+                seed: 10_104,
+                mode: NodeMode::Testnet,
+                enable_faucet: true,
+                epoch_rounds: Some(8),
+                ..NodeConfig::default()
+            },
+            Some(Arc::clone(&store_cl)),
+            validators.clone(),
+            pq_validators.clone(),
+            Some(cl_faucet.clone()),
+            None,
+            Some(cl_faucet.public_key()),
+            false,
+        )
+        .expect("boot classical persisted node");
+        eng.advance_round(&[]).expect("advance classical r0");
+    }
+    let err_pq_on_cl = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 10_104,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            epoch_rounds: Some(8),
+            ..NodeConfig::default()
+        },
+        Some(Arc::clone(&store_cl)),
+        validators,
+        pq_validators,
+        None,
+        Some(pq_faucet.clone()),
+        Some(pq_faucet.account_id()),
+        true,
+    )
+    .err()
+    .expect("pq-only restart on mid-epoch classical DB must fail");
+    assert!(
+        err_pq_on_cl.contains("active classical v1 epoch"),
+        "got: {err_pq_on_cl}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_cl);
 }

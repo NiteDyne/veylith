@@ -984,10 +984,23 @@ impl VeyTx {
 
     /// Decodes a suite-prefixed binary `VeyTx`, rejecting unsupported cryptographic suites.
     pub fn decode_versioned_binary(bytes: &[u8]) -> Result<Self, LedgerError> {
+        Self::decode_versioned_binary_with_policy(bytes, false)
+    }
+
+    /// Decodes a suite-prefixed binary `VeyTx`, rejecting classical suites at byte 0 when
+    /// `pq_only` is true and rejecting mismatched classical tags at byte 1 before body parsing.
+    pub fn decode_versioned_binary_with_policy(
+        bytes: &[u8],
+        pq_only: bool,
+    ) -> Result<Self, LedgerError> {
         let mut r = codec::BinReader::new(bytes);
         let suite = r.read_u8()?;
         validate_tx_suite(suite)?;
-        let tx = codec::read_tx(&mut r)?;
+        if pq_only && suite < TX_CRYPTO_SUITE_V2_PQ {
+            return Err(LedgerError::ClassicalSuiteSunset);
+        }
+        let require_pq = pq_only || suite == TX_CRYPTO_SUITE_V2_PQ;
+        let tx = codec::read_tx_with_policy(&mut r, require_pq)?;
         r.finish()?;
         if tx.tx_suite_version() != suite {
             return Err(LedgerError::UnsupportedCryptoSuite(suite));

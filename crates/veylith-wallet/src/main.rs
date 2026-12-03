@@ -222,11 +222,11 @@ fn run_cli() -> Result<(), String> {
         );
     }
 
-    let use_pq = |rpc: &RpcClient| -> bool {
+    let use_pq = |rpc: &RpcClient| -> Result<bool, String> {
         if legacy_v1 {
-            false
+            Ok(false)
         } else {
-            rpc.fetch_state().map(|s| s.pq_only_mode).unwrap_or(true)
+            rpc.fetch_state().map(|s| s.pq_only_mode)
         }
     };
 
@@ -310,6 +310,11 @@ fn run_cli() -> Result<(), String> {
                 };
                 ParsedAddress::Public { network, pubkey }
             } else {
+                if !legacy_v1 {
+                    return Err(String::from(
+                        "shielded payment URIs use deprecated classical VYLTZ format; pass --public for PQ public URIs or --legacy-v1 for legacy classical URIs",
+                    ));
+                }
                 ParsedAddress::Shielded {
                     network,
                     address: entry.to_keypair()?.address(),
@@ -328,7 +333,7 @@ fn run_cli() -> Result<(), String> {
                 None => {
                     let name = take_flag_value(&mut args, "--name")?;
                     let entry = store.get_entry(&name)?;
-                    if use_pq(&client) {
+                    if use_pq(&client)? {
                         entry.pq_public_address()?
                     } else {
                         entry.public_address()?
@@ -372,7 +377,7 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let pq = use_pq(&client);
+            let pq = use_pq(&client)?;
             let fee_motes = client.recommended_fee_motes()?;
             let tx = if pq {
                 let sender_entry = store.get_entry(&from)?;
@@ -443,7 +448,7 @@ fn run_cli() -> Result<(), String> {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = if use_pq(&client) {
+            let tx = if use_pq(&client)? {
                 let sender = store.get_entry(&from)?.pq_signing_keypair()?;
                 let to_pk = store.resolve_pq_transparent_pubkey(&to)?;
                 build_pq_transparent_tx(
@@ -487,7 +492,7 @@ fn run_cli() -> Result<(), String> {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = if use_pq(&client) {
+            let tx = if use_pq(&client)? {
                 let sender_entry = store.get_entry(&from)?;
                 let sender = sender_entry.pq_signing_keypair()?;
                 let (owner_pk, kem_pk) = store.resolve_pq_private_target(&to)?;
@@ -557,7 +562,7 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let addr_str = if use_pq(&client) {
+            let addr_str = if use_pq(&client)? {
                 let pk = store.resolve_pq_transparent_pubkey(&to)?;
                 veylith_crypto::format_transparent_address(&pk)
             } else {
@@ -579,6 +584,11 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
+            if use_pq(&client)? {
+                return Err(String::from(
+                    "legacy ops-float shield is disabled in PQ-only mode; fund a PQ public address via `faucet` and move to private via `shield-public`",
+                ));
+            }
             let recipient = store.resolve_address(&to)?;
             let resp =
                 shield_to_address_motes(&mut OsRng, &client, &recipient, amount_motes, &memo)?;
@@ -595,7 +605,7 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            if use_pq(&client) {
+            if use_pq(&client)? {
                 let entry = store.get_entry(&name)?;
                 let pq_notes = client.fetch_pq_notes()?;
                 let scanned = scan_pq_notes(entry, &pq_notes)?;
@@ -658,7 +668,7 @@ fn run_cli() -> Result<(), String> {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             let fee_motes = client.recommended_fee_motes()?;
-            let tx = if use_pq(&client) {
+            let tx = if use_pq(&client)? {
                 let sender_entry = store.get_entry(&from)?;
                 let (owner_pk, kem_pk) = store.resolve_pq_private_target(&to)?;
                 build_pq_shielded_tx(
@@ -703,6 +713,11 @@ fn run_cli() -> Result<(), String> {
             let out_file = take_opt_flag(&mut args, "--out")?;
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            if use_pq(&client)? {
+                return Err(String::from(
+                    "classical DLEQ payment disclosures do not apply to VeyNote v2 PQ notes",
+                ));
             }
             let owner = store.get_keypair(&name)?;
             let proof = create_disclosure(&mut OsRng, &client, &owner, leaf_index, &auditor)?;

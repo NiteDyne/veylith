@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, FontFamily, RichText};
 use veylith_crypto::{parse_stealth_address, parse_transparent_address};
-use veylith_desktop::{SpendAuth, WalletController};
+use veylith_desktop::{ConfirmedTransferRequest, SpendAuth, TransferRoute, WalletController};
 use veylith_wallet::{
     format_vylt, parse_vylt_motes, turnstile_privacy_warnings, RpcClient, TurnstileFlow,
 };
@@ -405,6 +405,7 @@ impl VeylithApp {
                             }
                         });
                     if chosen != cur && !self.busy {
+                        self.clear_pending_confirm();
                         self.active_account = Some(chosen.clone());
                         self.trigger_sync(ctx, chosen);
                     }
@@ -856,10 +857,10 @@ impl VeylithApp {
                                             from_account: from,
                                             from_lane: this.send_from_lane,
                                             to_lane: this.send_to_lane,
-                                            raw_target,
                                             resolved_address,
                                             amount_motes,
                                             fee_motes,
+                                            pq_only_mode: this.pq_only_mode,
                                             memo: this.send_memo_input.trim().to_owned(),
                                             memo_tag,
                                             warnings: turnstile_warnings,
@@ -1053,42 +1054,32 @@ impl VeylithApp {
             return;
         }
         if submit_clicked {
-            let auth = SpendAuth::Passphrase(Zeroizing::new(self.confirm_spend_pass.clone()));
-            self.confirm_spend_pass.zeroize();
+            let auth =
+                SpendAuth::Passphrase(Zeroizing::new(std::mem::take(&mut self.confirm_spend_pass)));
+            let route = match (confirm.from_lane, confirm.to_lane) {
+                (BalanceLane::Private, BalanceLane::Private) => TransferRoute::PrivateToPrivate,
+                (BalanceLane::Private, BalanceLane::Public) => TransferRoute::PrivateToPublic,
+                (BalanceLane::Public, BalanceLane::Public) => TransferRoute::PublicToPublic,
+                (BalanceLane::Public, BalanceLane::Private) => TransferRoute::PublicToPrivate,
+            };
+            let req = ConfirmedTransferRequest {
+                from_account: confirm.from_account.clone(),
+                route,
+                resolved_address: confirm.resolved_address.clone(),
+                amount_motes: confirm.amount_motes,
+                confirmed_fee_motes: confirm.fee_motes,
+                pq_only_mode: confirm.pq_only_mode,
+                memo: confirm.memo.clone(),
+                memo_tag: confirm.memo_tag,
+            };
             self.spawn_task(ctx, "Authorizing and signing transaction...", move |ctrl| {
                 let res = ctrl
                     .lock()
                     .map_err(|_| String::from("Wallet is busy, please try again."))
-                    .and_then(|c| {
-                        c.verify_spend_auth(&auth)?;
-                        let sub = match (confirm.from_lane, confirm.to_lane) {
-                            (BalanceLane::Private, BalanceLane::Private) => c.send_private_motes(
-                                &confirm.from_account,
-                                &confirm.raw_target,
-                                confirm.amount_motes,
-                                &confirm.memo,
-                            )?,
-                            (BalanceLane::Private, BalanceLane::Public) => c.unshield_motes(
-                                &confirm.from_account,
-                                &confirm.raw_target,
-                                confirm.amount_motes,
-                                confirm.memo_tag,
-                            )?,
-                            (BalanceLane::Public, BalanceLane::Public) => c.send_public_motes(
-                                &confirm.from_account,
-                                &confirm.raw_target,
-                                confirm.amount_motes,
-                                confirm.memo_tag,
-                            )?,
-                            (BalanceLane::Public, BalanceLane::Private) => c.shield_public_motes(
-                                &confirm.from_account,
-                                &confirm.raw_target,
-                                confirm.amount_motes,
-                                &confirm.memo,
-                            )?,
-                        };
-                        let snap = c.sync_account(&confirm.from_account)?;
-                        Ok((confirm.amount_motes, sub.tx_digest, snap))
+                    .and_then(|mut c| {
+                        let sub = c.execute_confirmed_transfer(&auth, &req)?;
+                        let snap = c.sync_account(&req.from_account)?;
+                        Ok((req.amount_motes, sub.tx_digest, snap))
                     });
                 WorkerEvent::SendDone(res)
             });
@@ -1112,6 +1103,16 @@ impl VeylithApp {
                     .color(pal.muted),
                 );
                 ui.add_space(10.0);
+
+                if this.pq_only_mode {
+                    ui.label(
+                        RichText::new(
+                            "Classical DLEQ payment receipts are not available for PQ-only VeyNote v2 notes.",
+                        )
+                        .color(pal.muted),
+                    );
+                    return;
+                }
 
                 if this.notes.is_empty() {
                     ui.label(

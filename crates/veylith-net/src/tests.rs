@@ -2381,3 +2381,52 @@ fn pq_only_wire_codec_rejects_malformed_v1_payloads_before_body_parsing() {
         "got: {err_ckpt}"
     );
 }
+
+#[test]
+fn pass10_pq_onion_exit_rejects_classical_v1_without_penalizing_relay() {
+    let onion_kp = veylith_crypto::onion::OnionKeypair::from_seed(9902);
+    let onion_pub = onion_kp.public();
+    let onion_kem_pub = onion_kp.kem_public();
+    let mut node = P2pNode::spawn_with_onion_key(
+        "127.0.0.1:0",
+        P2pTransport::Tcp,
+        9901,
+        1,
+        DandelionConfig::default(),
+        vec![],
+        onion_kp,
+    )
+    .expect("bind exit node");
+    node.enable_pq_only_mode();
+
+    let honest_relay: SocketAddr = "198.51.100.88:9000".parse().unwrap();
+    let mut rng = DeterministicRng::from_seed(9903);
+    // Classical v1 VeyTx tag 0 with truncated garbage body wrapped in a valid v2 PQ Sphinx packet.
+    let classical_payload = vec![0u8, 0xDE, 0xAD, 0xBE, 0xEF];
+    for _ in 0..8 {
+        let pkt = veylith_crypto::onion::build_pq_onion_packet(
+            &mut rng,
+            &[veylith_crypto::onion::PqOnionHop {
+                node_pubkey: onion_pub,
+                kem_pubkey: onion_kem_pub.clone(),
+                next_addr: None,
+            }],
+            &classical_payload,
+        )
+        .expect("build valid v2 pq onion");
+        assert!(
+            !dispatch_inbound_wire_message(
+                WireMessage::OnionRelay(Box::new(pkt)),
+                honest_relay,
+                &node.inner,
+                &node.sender,
+            ),
+            "pq_only onion exit must reject classical v1 tx payload"
+        );
+    }
+    assert!(
+        !node.is_banned(&honest_relay),
+        "innocent forwarding relay must never be penalized or banned for encrypted exit payloads"
+    );
+    node.shutdown();
+}

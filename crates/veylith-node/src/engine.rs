@@ -347,7 +347,7 @@ impl BootstrappedChain {
         )?;
         let mut dag = VeyDag::new(last_epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag init failed: {e}"))?;
-        if is_pq || persisted_ledger.pq_only_mode {
+        if is_pq {
             dag.enable_pq_only_mode();
         }
         Ok(Self {
@@ -461,7 +461,7 @@ impl BootstrappedChain {
         )?;
         let mut dag = VeyDag::new(state.epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag restore init failed: {e}"))?;
-        if is_pq || persisted_ledger.pq_only_mode {
+        if is_pq {
             dag.enable_pq_only_mode();
         }
         state
@@ -1215,6 +1215,13 @@ impl NodeEngine {
         }
         let epoch_rounds = config.resolved_epoch_rounds()?;
         let genesis_faucet_pk = if pq_only_mode {
+            if let Some(pk) = faucet_pubkey_override {
+                if !veylith_crypto::is_pq_id(&pk) {
+                    return Err(String::from(
+                        "faucet_pubkey_override must be a suite-v2 PQ account ID in pq_only_mode",
+                    ));
+                }
+            }
             if let (Some(ref fk), Some(pk)) = (&pq_faucet_key, faucet_pubkey_override) {
                 if fk.account_id() != pk {
                     return Err(String::from(
@@ -1262,6 +1269,13 @@ impl NodeEngine {
                 .map_err(|e| format!("failed loading persisted ledger: {e}"))?,
             None => None,
         };
+        if let Some(ref ledger) = persisted_ledger {
+            if !pq_only_mode && ledger.pq_only_mode {
+                return Err(String::from(
+                    "persisted ledger is irreversibly in pq_only_mode; omit --legacy-v1 to start this node",
+                ));
+            }
+        }
         let persisted_consensus = match (&store, &persisted_ledger) {
             (Some(s), Some(_)) => s
                 .load_consensus_state()
@@ -1304,6 +1318,17 @@ impl NodeEngine {
             chain,
         )?;
         if had_persisted && pq_only_mode && !engine.ledger.pq_only_mode {
+            let can_enable_pq =
+                (engine.next_round == 0 && engine.dag.headers.is_empty())
+                    || (engine.dag.committee.keys().all(veylith_crypto::is_pq_id)
+                        && engine.dag.headers.values().all(|h| {
+                            h.crypto_suite == veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA
+                        }));
+            if !can_enable_pq {
+                return Err(String::from(
+                    "persisted data directory contains an active classical v1 epoch; pass --legacy-v1 until a PQ epoch boundary or use a fresh PQ data directory",
+                ));
+            }
             engine.enable_pq_only_mode();
         }
         Ok(engine)

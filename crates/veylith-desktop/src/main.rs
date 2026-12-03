@@ -35,10 +35,10 @@ pub(crate) struct PendingTransferConfirm {
     pub(crate) from_account: String,
     pub(crate) from_lane: BalanceLane,
     pub(crate) to_lane: BalanceLane,
-    pub(crate) raw_target: String,
     pub(crate) resolved_address: String,
     pub(crate) amount_motes: u64,
     pub(crate) fee_motes: u64,
+    pub(crate) pq_only_mode: bool,
     pub(crate) memo: String,
     pub(crate) memo_tag: Option<u64>,
     pub(crate) warnings: Vec<String>,
@@ -292,6 +292,11 @@ impl VeylithApp {
         self.status_is_err = is_err;
     }
 
+    pub(crate) fn clear_pending_confirm(&mut self) {
+        self.pending_confirm = None;
+        self.confirm_spend_pass.zeroize();
+    }
+
     fn clear_synced_account_view(&mut self) {
         self.notes.clear();
         self.private_address.clear();
@@ -300,14 +305,13 @@ impl VeylithApp {
         self.public_balance_motes = 0;
         self.public_nonce = 0;
         self.public_txs.clear();
-        self.pending_confirm = None;
-        self.confirm_spend_pass.zeroize();
+        self.clear_pending_confirm();
     }
 
     fn refresh_controller_metadata(&mut self) {
         if let Ok(guard) = self.ctrl.lock() {
             self.unlocked = guard.is_unlocked();
-            self.accounts = guard.accounts();
+            self.accounts = guard.accounts_for_mode(self.pq_only_mode);
             self.unlock_wallet_path_input = guard.wallet_path().display().to_string();
             if self.active_account.is_none()
                 || !self
@@ -321,6 +325,7 @@ impl VeylithApp {
     }
 
     fn apply_snapshot(&mut self, snap: SyncSnapshot) {
+        self.clear_pending_confirm();
         self.active_account = Some(snap.account);
         self.pq_only_mode = snap.pq_only_mode;
         self.base_fee_motes = snap.base_fee_motes;
@@ -335,6 +340,7 @@ impl VeylithApp {
         if self.selected_receipt_leaf.is_none() {
             self.selected_receipt_leaf = self.notes.first().map(|n| n.leaf_index);
         }
+        self.refresh_controller_metadata();
     }
 
     pub(crate) fn spawn_task<F>(&mut self, ctx: &egui::Context, status: &str, work: F)
@@ -435,6 +441,9 @@ impl VeylithApp {
                     }
                     WorkerEvent::SendDone(Err(e)) => {
                         self.confirm_spend_pass.zeroize();
+                        if !self.unlocked {
+                            self.clear_synced_account_view();
+                        }
                         self.set_status(friendly_error(e), true);
                     }
                     WorkerEvent::ProofCreated(Ok((leaf, auditor, proof))) => {
@@ -467,6 +476,7 @@ impl VeylithApp {
                 self.busy = false;
                 self.password_input.zeroize();
                 self.confirm_password_input.zeroize();
+                self.clear_pending_confirm();
                 self.set_status("Action interrupted. Please try again.", true);
             }
         }
@@ -526,9 +536,13 @@ impl eframe::App for VeylithApp {
                     ui.label(RichText::new("Veylith").size(19.0).strong());
                     if self.unlocked {
                         ui.add_space(12.0);
+                        let prev_tab = self.tab;
                         ui.selectable_value(&mut self.tab, ActiveTab::Home, "Home");
                         ui.selectable_value(&mut self.tab, ActiveTab::Send, "Send");
                         ui.selectable_value(&mut self.tab, ActiveTab::Receipts, "Receipts");
+                        if prev_tab != self.tab && self.tab != ActiveTab::Send {
+                            self.clear_pending_confirm();
+                        }
                         ui.add_space(12.0);
                         if ui
                             .add_enabled(!self.busy, egui::Button::new("Lock").small())

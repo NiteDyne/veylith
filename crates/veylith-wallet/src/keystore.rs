@@ -190,7 +190,7 @@ impl WalletEntry {
     }
 
     /// Formats this wallet's self-contained `VeyNote v2` PQ private receive bundle
-    /// (`VYLTPQ:<64-hex-owner-pk>:<2432-hex-hybrid-kem-pk>`).
+    /// (`VYLTPQ:<64-hex-owner-pk>:<2432-hex-hybrid-kem-pk>:<10-hex-blake3-checksum>`).
     pub fn pq_private_address(&self) -> Result<String, String> {
         let owner_pk = self.pq_note_owner_pk()?;
         let kem_pk = self
@@ -201,15 +201,19 @@ impl WalletEntry {
         for (i, &limb) in owner_pk.iter().enumerate() {
             owner_bytes[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
         }
+        let kem_bytes = kem_pk.to_byte_array();
+        let chk = veylith_crypto::hash32(b"veylith.vyltpq.addr.v1", &[&owner_bytes, &kem_bytes]);
         Ok(format!(
-            "VYLTPQ:{}:{}",
+            "VYLTPQ:{}:{}:{}",
             encode_hex(&owner_bytes),
-            encode_hex(&kem_pk.to_byte_array())
+            encode_hex(&kem_bytes),
+            encode_hex(&chk[..5]),
         ))
     }
 }
 
-/// Parses a `VeyNote v2` PQ private receive bundle (`VYLTPQ:<64-hex-owner-pk>:<2432-hex-kem-pk>`).
+/// Parses a checksummed `VeyNote v2` PQ private receive bundle
+/// (`VYLTPQ:<64-hex-owner-pk>:<2432-hex-kem-pk>:<10-hex-checksum>`).
 pub fn parse_pq_private_address(
     raw: &str,
 ) -> Result<(FcmpDigest, veylith_crypto::pq_kem::HybridKemPublicKey), String> {
@@ -218,11 +222,50 @@ pub fn parse_pq_private_address(
         .strip_prefix("VYLTPQ:")
         .or_else(|| trimmed.strip_prefix("vyltpq:"))
         .ok_or_else(|| String::from("PQ private address must start with VYLTPQ:"))?;
-    let (owner_hex, kem_hex) = rest
-        .split_once(':')
+    let mut parts = rest.split(':');
+    let owner_hex = parts
+        .next()
         .ok_or_else(|| String::from("invalid VYLTPQ address format"))?;
+    let kem_hex = parts
+        .next()
+        .ok_or_else(|| String::from("invalid VYLTPQ address format"))?;
+    let chk_hex = parts
+        .next()
+        .ok_or_else(|| String::from("VYLTPQ address is missing checksum suffix"))?;
+    if parts.next().is_some() {
+        return Err(String::from("invalid VYLTPQ address format"));
+    }
+    if owner_hex.len() != 64 {
+        return Err(String::from(
+            "invalid 32-byte owner_pk hex length in VYLTPQ address",
+        ));
+    }
+    let expected_kem_hex_len = veylith_crypto::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN * 2;
+    if kem_hex.len() != expected_kem_hex_len {
+        return Err(String::from(
+            "invalid hybrid KEM hex length in VYLTPQ address",
+        ));
+    }
+    if chk_hex.len() != 10 {
+        return Err(String::from(
+            "invalid 5-byte checksum hex length in VYLTPQ address",
+        ));
+    }
     let owner_bytes = decode_hex32(owner_hex)
         .ok_or_else(|| String::from("invalid 32-byte owner_pk hex in VYLTPQ address"))?;
+    let kem_bytes = veylith_crypto::decode_hex(kem_hex)
+        .ok_or_else(|| String::from("invalid hybrid KEM hex in VYLTPQ address"))?;
+    let chk_bytes = veylith_crypto::decode_hex(chk_hex)
+        .ok_or_else(|| String::from("invalid checksum hex in VYLTPQ address"))?;
+    let expected_chk =
+        veylith_crypto::hash32(b"veylith.vyltpq.addr.v1", &[&owner_bytes, &kem_bytes]);
+    let chk_diff = chk_bytes
+        .iter()
+        .zip(expected_chk[..5].iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if chk_bytes.len() != 5 || std::hint::black_box(chk_diff) != 0 {
+        return Err(String::from("VYLTPQ address checksum mismatch"));
+    }
     let mut owner_pk = [0u64; 4];
     for i in 0..4 {
         let limb = u64::from_le_bytes([
@@ -245,8 +288,6 @@ pub fn parse_pq_private_address(
     if owner_pk == [0u64; 4] {
         return Err(String::from("zero owner_pk disallowed in VYLTPQ address"));
     }
-    let kem_bytes = veylith_crypto::decode_hex(kem_hex)
-        .ok_or_else(|| String::from("invalid hybrid KEM hex in VYLTPQ address"))?;
     let kem_pk = veylith_crypto::pq_kem::HybridKemPublicKey::from_bytes(&kem_bytes)
         .map_err(|e| format!("invalid hybrid KEM pubkey in VYLTPQ address: {e}"))?;
     Ok((owner_pk, kem_pk))

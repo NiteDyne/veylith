@@ -48,6 +48,7 @@ const MAX_PACKET_EVENTS: usize = 240;
 const MAX_LOG_ENTRIES: usize = 48;
 const MAX_TPS_HISTORY: usize = 60;
 const MAX_VISIBLE_DAG_ROUNDS: u64 = 12;
+const MAX_PENDING_TXS: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -699,6 +700,14 @@ impl SimCluster {
         }
     }
 
+    fn push_pending_tx(&mut self, tx_digest: [u8; 32]) {
+        if self.pending_txs.len() >= MAX_PENDING_TXS {
+            let overflow = self.pending_txs.len() + 1 - MAX_PENDING_TXS;
+            self.pending_txs.drain(0..overflow);
+        }
+        self.pending_txs.push(tx_digest);
+    }
+
     pub fn faucet_drip_node(&mut self, node_id: usize, amount_vylt: u64) -> Result<(), String> {
         let amount_vylt = amount_vylt.clamp(1, 2_000_000);
         let node = self
@@ -745,7 +754,7 @@ impl SimCluster {
             .apply_verified_tx(&vtx)
             .map_err(|e| format!("apply drip: {e}"))?;
         self.verified_txs = self.verified_txs.saturating_add(1);
-        self.pending_txs.push(tx_digest);
+        self.push_pending_tx(tx_digest);
 
         let src = (node_id + 1) % self.nodes.len();
         let _ = self.transmit_hop(
@@ -953,7 +962,7 @@ impl SimCluster {
         match self.ledger.apply_verified_tx(&vtx) {
             Ok(()) => {
                 self.verified_txs = self.verified_txs.saturating_add(1);
-                self.pending_txs.push(tx_digest);
+                self.push_pending_tx(tx_digest);
                 let label = format!("{amount_vylt}V");
                 self.route_tx_via_dandelion(from_node, tx_digest, amount_vylt, &label);
                 self.push_log(
@@ -1064,7 +1073,7 @@ impl SimCluster {
             .apply_verified_tx(&vtx)
             .map_err(|e| format!("apply PqShield: {e}"))?;
         self.verified_txs = self.verified_txs.saturating_add(1);
-        self.pending_txs.push(tx_digest);
+        self.push_pending_tx(tx_digest);
 
         for dst in self.link_neighbors(node_id) {
             let _ = self.transmit_hop(
@@ -1708,7 +1717,7 @@ impl SimCluster {
                 Ok(()) => {
                     tick_verified = tick_verified.saturating_add(1);
                     self.verified_txs = self.verified_txs.saturating_add(1);
-                    self.pending_txs.push(tx_digest);
+                    self.push_pending_tx(tx_digest);
                     verified_routes.push((sender, tx_digest, amount_vylt));
                 }
                 Err(err) => {
@@ -1812,7 +1821,7 @@ impl SimCluster {
                 if self.ledger.apply_verified_tx(&vtx).is_ok() {
                     applied = applied.saturating_add(1);
                     self.verified_txs = self.verified_txs.saturating_add(1);
-                    self.pending_txs.push(digest);
+                    self.push_pending_tx(digest);
                     if idx % 20 == 0 {
                         burst_hops.push((idx, sender));
                     }
@@ -2477,7 +2486,7 @@ fn handle_viz_request(
                 (1u16, 0u64)
             } else {
                 match serde_json::from_slice::<TickRequest>(&req.body) {
-                    Ok(t) => (t.steps.unwrap_or(1).clamp(1, 50), t.since_pkt.unwrap_or(0)),
+                    Ok(t) => (t.steps.unwrap_or(1).clamp(1, 10), t.since_pkt.unwrap_or(0)),
                     Err(_) => {
                         return http::json_err(stream, "400 Bad Request", "invalid tick JSON")
                     }
@@ -2525,16 +2534,27 @@ fn handle_viz_request(
 }
 
 pub fn run_viz_server(bind_addr: &str, seed: u64) -> Result<(), String> {
-    let cluster = Arc::new(Mutex::new(SimCluster::new(seed)?));
     let listener = TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
     let local = listener
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?;
+    if !local.ip().is_loopback() {
+        return Err(format!(
+            "visualizer server only binds to loopback addresses (refusing non-loopback {local})"
+        ));
+    }
+    let cluster = Arc::new(Mutex::new(SimCluster::new(seed)?));
     println!("Veylith 3D Protocol Simulator listening on http://{local} (seed={seed})");
     println!("Press Ctrl+C to stop.");
 
+    let port = local.port();
     let options = http::HttpServerOptions {
-        allowed_hosts: Vec::new(),
+        allowed_hosts: vec![
+            local.to_string(),
+            format!("localhost:{port}"),
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+        ],
         ..http::HttpServerOptions::default()
     };
     http::serve_http_with_options(listener, MAX_SIM_BODY_BYTES, options, move |req, stream| {

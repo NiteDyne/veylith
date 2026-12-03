@@ -1903,13 +1903,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                     true
                 }
                 OnionPeelResult::Exit { payload, .. } => {
-                    let Ok(tx) = VeyTx::decode_binary(&payload) else {
+                    let Ok(tx) = VeyTx::decode_binary_with_policy(&payload, pq_only) else {
                         return false;
                     };
-                    if pq_only && tx.tx_suite_version() < veylith_ledger::TX_CRYPTO_SUITE_V2_PQ {
-                        penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                        return false;
-                    }
                     let Ok(pre_digest) = PreVerifyGate::tx_digest(&tx) else {
                         return false;
                     };

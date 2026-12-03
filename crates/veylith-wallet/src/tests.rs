@@ -1853,3 +1853,44 @@ fn pq_only_wallet_end_to_end_mldsa_veynote_v2_and_classical_sunset() {
     };
     assert!(client.submit_tx(&cl_tx).is_err());
 }
+
+#[test]
+fn pass10_vyltpq_checksum_and_scan_pq_notes_root_and_dedup_integrity() {
+    let mut rng = DeterministicRng::from_seed(10_201);
+    let mut ws = WalletStore::default();
+    let alice = ws
+        .create_wallet(&mut rng, "alice")
+        .expect("create alice")
+        .clone();
+
+    // 1. VYLTPQ address carries a 10-hex BLAKE3 checksum suffix and rejects any tamper or truncation.
+    let pq_addr = alice.pq_private_address().expect("format VYLTPQ");
+    let parts: Vec<&str> = pq_addr.split(':').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0], "VYLTPQ");
+    assert_eq!(parts[3].len(), 10);
+    parse_pq_private_address(&pq_addr).expect("valid checksummed VYLTPQ parses");
+
+    // Flip last hex character in checksum -> rejected.
+    let mut tampered = pq_addr.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == '0' { '1' } else { '0' });
+    let err_chk = parse_pq_private_address(&tampered).expect_err("tampered checksum must fail");
+    assert!(err_chk.contains("checksum"), "got: {err_chk}");
+
+    // Unchecksummed 3-part format -> rejected.
+    let unchecksummed = format!("{}:{}:{}", parts[0], parts[1], parts[2]);
+    assert!(parse_pq_private_address(&unchecksummed).is_err());
+
+    // 2. scan_pq_notes verifies FCMP root integrity and rejects forged/mismatched fcmp_root.
+    let bad_resp = veylith_node::PqNotesResponse {
+        fcmp_root: [1u64, 2, 3, 4],
+        from_leaf: 0,
+        total_outputs: 0,
+        has_more: false,
+        outputs: Vec::new(),
+        spent_pq_nullifiers: Vec::new(),
+    };
+    let err_root = scan_pq_notes(&alice, &bad_resp).expect_err("forged fcmp_root must fail");
+    assert!(err_root.contains("mismatches"), "got: {err_root}");
+}

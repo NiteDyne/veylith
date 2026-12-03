@@ -1119,12 +1119,13 @@ pub fn build_local_fcmp_tree(notes: &PqNotesResponse) -> Result<FcmpTree, String
     Ok(tree)
 }
 
-/// Scans `PqNotesResponse` for `VeyNote v2` notes owned by `owner`, verifying commitment preimages
-/// and marking spent nullifiers.
+/// Scans `PqNotesResponse` for `VeyNote v2` notes owned by `owner`, verifying local FCMP
+/// tree root integrity, deduplicating note commitments, verifying preimages, and marking spent nullifiers.
 pub fn scan_pq_notes(
     owner: &crate::WalletEntry,
     notes: &PqNotesResponse,
 ) -> Result<Vec<ScannedPqNote>, String> {
+    let _tree = build_local_fcmp_tree(notes)?;
     let kp = owner.to_keypair()?;
     let kem = kp
         .hybrid_kem_keypair()
@@ -1132,9 +1133,13 @@ pub fn scan_pq_notes(
     let spend_sk = owner.pq_note_spend_sk()?;
     let owner_pk = owner.pq_note_owner_pk()?;
     let spent_set: HashSet<FcmpDigest> = notes.spent_pq_nullifiers.iter().copied().collect();
+    let mut seen_commitments: HashSet<FcmpDigest> = HashSet::with_capacity(notes.outputs.len());
 
     let mut owned = Vec::new();
     for item in &notes.outputs {
+        if !seen_commitments.insert(item.output.note_commitment) {
+            continue;
+        }
         let Some(plain) = decrypt_pq_note_memo(
             kem,
             &item.output.note_commitment,

@@ -512,6 +512,43 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+    if let Some(ref s) = store {
+        match s.load_ledger() {
+            Ok(Some(persisted)) => {
+                if !cfg.pq_only_mode && persisted.pq_only_mode {
+                    eprintln!(
+                        "failed to boot Veylith node: persisted ledger is irreversibly in pq_only_mode; omit --legacy-v1 to start this node"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                if cfg.pq_only_mode && !persisted.pq_only_mode {
+                    let last_epoch = persisted
+                        .stakes
+                        .iter()
+                        .map(|st| st.epoch)
+                        .max()
+                        .unwrap_or(1);
+                    let epoch_has_classical = persisted
+                        .stakes
+                        .iter()
+                        .filter(|st| st.epoch == last_epoch && !st.slashed)
+                        .any(|st| !veylith_crypto::is_pq_id(&st.burn_commitment));
+                    let has_consensus = matches!(s.load_consensus_state(), Ok(Some(_)));
+                    if epoch_has_classical && has_consensus {
+                        eprintln!(
+                            "failed to boot Veylith node: persisted data directory contains an active classical v1 epoch; pass --legacy-v1 until a PQ epoch boundary or use a fresh PQ data directory"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("failed loading persisted ledger: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let node_cfg = NodeConfig {
         seed: cfg.seed,
         mode: cfg.mode,

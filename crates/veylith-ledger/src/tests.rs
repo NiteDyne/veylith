@@ -4906,3 +4906,20 @@ fn pq_phase2_3_4_full_lifecycle_slash_sunset_and_snapshot_roundtrip() {
     assert_eq!(restored.pq_shielded_pool_motes, 0);
     assert!(restored.pq_only_mode);
 }
+
+#[test]
+fn pass10_decode_versioned_binary_with_policy_blocks_classical_and_mismatched_tags_pre_parse() {
+    // 1. pq_only=true rejects classical suite prefix (1) at byte 0 with zero body bytes.
+    assert_eq!(
+        VeyTx::decode_versioned_binary_with_policy(&[TX_CRYPTO_SUITE_V1], true),
+        Err(LedgerError::ClassicalSuiteSunset)
+    );
+    // 2. Suite v2 prefix + classical tag (0..=6) + garbage bytes rejects at byte 1 BEFORE parsing body
+    //    even when pq_only=false.
+    for tag in 0u8..=6u8 {
+        assert_eq!(
+            VeyTx::decode_versioned_binary_with_policy(&[TX_CRYPTO_SUITE_V2_PQ, tag, 0xFF], false),
+            Err(LedgerError::ClassicalSuiteSunset)
+        );
+    }
+}
