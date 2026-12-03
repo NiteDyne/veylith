@@ -190,7 +190,7 @@ pub fn prove_asset_payment_disclosure_as_recipient(
     let r1 = RistrettoPoint::mul_base(&k).compress().to_bytes();
     let r2 = (*k * r_pt).compress().to_bytes();
     let c = hash_to_scalar(
-        b"veylith.disclosure.dleq.recipient.v2",
+        b"veylith.disclosure.dleq.recipient.v3",
         &[
             &recipient.view_pk,
             &recipient.spend_pk,
@@ -200,6 +200,9 @@ pub fn prove_asset_payment_disclosure_as_recipient(
             &r1,
             &r2,
             &stealth.output_index.to_le_bytes(),
+            &value_commit.0,
+            &asset_id.0,
+            &amount_motes.to_le_bytes(),
             auditor_context,
         ],
     );
@@ -291,7 +294,7 @@ pub fn prove_asset_payment_disclosure_as_sender(
     let r1 = RistrettoPoint::mul_base(&k).compress().to_bytes();
     let r2 = (*k * v_pt).compress().to_bytes();
     let c = hash_to_scalar(
-        b"veylith.disclosure.dleq.sender.v2",
+        b"veylith.disclosure.dleq.sender.v3",
         &[
             &stealth.tx_pubkey,
             &stealth.output_pubkey,
@@ -301,6 +304,9 @@ pub fn prove_asset_payment_disclosure_as_sender(
             &r1,
             &r2,
             &stealth.output_index.to_le_bytes(),
+            &value_commit.0,
+            &asset_id.0,
+            &amount_motes.to_le_bytes(),
             auditor_context,
         ],
     );
@@ -382,7 +388,7 @@ pub fn verify_payment_disclosure_details(
                     .to_bytes();
             let r2 = (s_dleq * r_pt - c_dleq * d_pt).compress().to_bytes();
             hash_to_scalar(
-                b"veylith.disclosure.dleq.recipient.v2",
+                b"veylith.disclosure.dleq.recipient.v3",
                 &[
                     &proof.recipient.view_pk,
                     &proof.recipient.spend_pk,
@@ -392,6 +398,9 @@ pub fn verify_payment_disclosure_details(
                     &r1,
                     &r2,
                     &stealth.output_index.to_le_bytes(),
+                    &value_commit.0,
+                    &proof.asset_id.0,
+                    &proof.amount_motes.to_le_bytes(),
                     auditor_context,
                 ],
             )
@@ -403,7 +412,7 @@ pub fn verify_payment_disclosure_details(
                     .to_bytes();
             let r2 = (s_dleq * v_pt - c_dleq * d_pt).compress().to_bytes();
             hash_to_scalar(
-                b"veylith.disclosure.dleq.sender.v2",
+                b"veylith.disclosure.dleq.sender.v3",
                 &[
                     &stealth.tx_pubkey,
                     &stealth.output_pubkey,
@@ -413,6 +422,9 @@ pub fn verify_payment_disclosure_details(
                     &r1,
                     &r2,
                     &stealth.output_index.to_le_bytes(),
+                    &value_commit.0,
+                    &proof.asset_id.0,
+                    &proof.amount_motes.to_le_bytes(),
                     auditor_context,
                 ],
             )

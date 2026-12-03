@@ -9,9 +9,10 @@
 //!   `MAX_BATCH_TRANSITIONS` transitions.
 //! - `fcmp`: in-circuit depth-32 Poseidon2-12 Full-Chain Membership Proof AIR (`VeyFcmpAir`).
 //!
-//! Both circuits instantiate `TwoAdicFriPcs` over Goldilocks (`log_blowup = 2`, `num_queries = 56`,
-//! `query_proof_of_work_bits = 16`, `batch_proof_of_work_bits = 10`, `ood_proof_of_work_bits = 16`,
-//! `128`-bit conjectured FRI and OOD security).
+//! Both circuits instantiate zero-knowledge `HidingFriPcs` + `MerkleTreeHidingMmcs` over Goldilocks
+//! (`log_blowup = 2`, `num_queries = 56`, `query_proof_of_work_bits = 16`,
+//! `batch_proof_of_work_bits = 10`, `commit_proof_of_work_bits = 10`,
+//! `ood_proof_of_work_bits = 16`, `128`-bit conjectured FRI and OOD security).
 
 use std::fmt;
 
@@ -24,12 +25,13 @@ use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
 use p3_field::extension::BinomialExtensionField;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
-use p3_fri::{FriParameters, TwoAdicFriPcs};
+use p3_fri::{FriParameters, HidingFriPcs};
 use p3_goldilocks::{default_goldilocks_poseidon2_12, Goldilocks, Poseidon2Goldilocks};
 use p3_matrix::dense::RowMajorMatrix;
-use p3_merkle_tree::MerkleTreeMmcs;
+use p3_merkle_tree::MerkleTreeHidingMmcs;
 use p3_symmetric::{PaddingFreeSponge, TruncatedPermutation};
-use p3_uni_stark::{prove, verify, Proof, StarkConfig};
+use p3_uni_stark::{prove, verify, Proof, StarkConfig, StarkGenericConfig};
+use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 
 use crate::poseidon2_air::{
@@ -47,8 +49,9 @@ pub const DOMAIN_BATCH_SPONGE_B: u64 = 0x5659_4C54_5F42_5406;
 
 /// Goldilocks prime modulus `p = 2^64 - 2^32 + 1`.
 pub const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
-/// Minimum padded STARK trace height (`2^4 = 16` rows, supporting up to 8 transactions at 2 rows/tx).
-pub const MIN_BATCH_TRACE_ROWS: usize = 16;
+/// Minimum padded STARK trace height (`2^7 = 128` rows, satisfying `HidingFriPcs` hiding budget
+/// `2 * (num_queries + ext_deg * num_points) = 2 * (56 + 2 * 2) = 120 <= 128`).
+pub const MIN_BATCH_TRACE_ROWS: usize = 128;
 /// Maximum trace height (`2^14 = 16,384` rows), guaranteeing `MAX_BATCH_ROWS * 2^FEE_VALUE_BITS < 2^54`.
 pub const MAX_BATCH_ROWS: usize = 16_384;
 /// Maximum transaction transitions per batch (`MAX_BATCH_ROWS / 2 = 8,192` txs at 2 absorb rows/tx).
@@ -70,6 +73,8 @@ pub const FRI_NUM_QUERIES: usize = 56;
 pub const FRI_QUERY_POW_BITS: usize = 16;
 /// FRI batch-opening PoW grinding bits (`batch_proof_of_work_bits = 10`).
 pub const FRI_BATCH_POW_BITS: usize = 10;
+/// FRI folding commit-phase PoW grinding bits (`commit_proof_of_work_bits = 10`).
+pub const FRI_COMMIT_POW_BITS: usize = 10;
 /// Out-of-domain sampling PoW grinding bits (`ood_proof_of_work_bits = 16`), lifting OOD soundness above 128 bits.
 pub const STARK_OOD_POW_BITS: usize = 16;
 /// Conjectured FRI soundness: `log_blowup * num_queries + query_pow_bits = 2 * 56 + 16 = 128` bits.
@@ -97,25 +102,32 @@ const COL_PIN_0: usize = COL_FEE_BITS_START + FEE_VALUE_BITS;
 const NUM_COLS: usize = COL_PIN_0 + POSEIDON_TOTAL_COLS;
 const NUM_PUBLIC_VALUES: usize = 14;
 
+/// Number of random Goldilocks salt elements hashed into each Merkle leaf (`4 * 64 = 256` bits).
+pub const HIDING_MMCS_SALT_ELEMS: usize = 4;
+/// Number of random masking codewords appended by `HidingFriPcs` (`>= Challenge::DIMENSION = 2`).
+pub const HIDING_RANDOM_CODEWORDS: usize = 4;
+
 type Val = Goldilocks;
 type Perm = Poseidon2Goldilocks<12>;
 type SpongeHash = PaddingFreeSponge<Perm, 12, 8, 4>;
 type TreeCompress = TruncatedPermutation<Perm, 2, 4, 12>;
-type ValMmcs = MerkleTreeMmcs<
+type ValMmcs = MerkleTreeHidingMmcs<
     <Val as Field>::Packing,
     <Val as Field>::Packing,
     SpongeHash,
     TreeCompress,
+    StdRng,
     2,
     4,
+    HIDING_MMCS_SALT_ELEMS,
 >;
 type Challenge = BinomialExtensionField<Val, 2>;
 type ChallengeMmcs = ExtensionMmcs<Val, Challenge, ValMmcs>;
 type Challenger = DuplexChallenger<Val, Perm, 12, 8>;
 type Dft = Radix2DitParallel<Val>;
-type Pcs = TwoAdicFriPcs<Val, Dft, ValMmcs, ChallengeMmcs>;
+type Pcs = HidingFriPcs<Val, Dft, ValMmcs, ChallengeMmcs, StdRng>;
 
-/// Canonical Plonky3 `0.9.0-rc.2` Goldilocks + Poseidon2-12 + TwoAdicFriPcs configuration.
+/// Canonical Plonky3 `0.9.0-rc.2` Goldilocks + Poseidon2-12 + zero-knowledge `HidingFriPcs` configuration.
 pub type VeyStarkConfig = StarkConfig<Pcs, Challenge, Challenger>;
 
 /// Underlying Plonky3 serialized STARK proof type.
@@ -487,13 +499,13 @@ pub fn compute_batch_final_digest(
     Ok(core::array::from_fn(|i| cur[i].as_canonical_u64()))
 }
 
-/// Construct the canonical `Plonky3` `0.9.0-rc.2` Goldilocks + Poseidon2-12 FRI configuration.
+/// Construct the canonical `Plonky3` `0.9.0-rc.2` Goldilocks + Poseidon2-12 ZK `HidingFriPcs` configuration.
 #[must_use]
 pub fn default_stark_config() -> VeyStarkConfig {
     let perm: Perm = default_goldilocks_poseidon2_12();
     let hash = SpongeHash::new(perm.clone());
     let compress = TreeCompress::new(perm.clone());
-    let val_mmcs = ValMmcs::new(hash, compress, 0);
+    let val_mmcs = ValMmcs::new(hash, compress, 0, rand::make_rng::<StdRng>());
     let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
     let fri_params = FriParameters {
         log_blowup: FRI_LOG_BLOWUP,
@@ -501,11 +513,17 @@ pub fn default_stark_config() -> VeyStarkConfig {
         max_log_arity: 1,
         num_queries: FRI_NUM_QUERIES,
         batch_proof_of_work_bits: FRI_BATCH_POW_BITS,
-        commit_proof_of_work_bits: 0,
+        commit_proof_of_work_bits: FRI_COMMIT_POW_BITS,
         query_proof_of_work_bits: FRI_QUERY_POW_BITS,
         mmcs: challenge_mmcs,
     };
-    let pcs = Pcs::new(Dft::default(), val_mmcs, fri_params);
+    let pcs = Pcs::new(
+        Dft::default(),
+        val_mmcs,
+        fri_params,
+        HIDING_RANDOM_CODEWORDS,
+        rand::make_rng::<StdRng>(),
+    );
     let challenger = Challenger::new(perm);
     VeyStarkConfig::new(pcs, challenger).with_ood_proof_of_work_bits(STARK_OOD_POW_BITS)
 }
@@ -521,10 +539,19 @@ pub fn public_inputs_to_field_vec(pis: &BatchPublicInputs) -> Result<Vec<Goldilo
             pis.trace_rows
         )));
     }
-    if pis.active_tx_count == 0 || pis.active_tx_count > (pis.trace_rows / 2) as u64 {
+    if pis.active_tx_count == 0 || pis.active_tx_count > MAX_BATCH_TRANSITIONS as u64 {
         return Err(ProverError::InvalidPublicInputs(format!(
-            "active_tx_count ({}) out of bounds for {} trace rows (2 rows/tx)",
-            pis.active_tx_count, pis.trace_rows
+            "active_tx_count ({}) out of bounds [1, {MAX_BATCH_TRANSITIONS}]",
+            pis.active_tx_count
+        )));
+    }
+    let expected_trace_rows = (pis.active_tx_count as usize * 2)
+        .next_power_of_two()
+        .max(MIN_BATCH_TRACE_ROWS);
+    if pis.trace_rows != expected_trace_rows {
+        return Err(ProverError::InvalidPublicInputs(format!(
+            "trace_rows ({}) must equal minimal padded height ({expected_trace_rows}) for {} txs",
+            pis.trace_rows, pis.active_tx_count
         )));
     }
     if pis.init_shielded_pool >= MAX_OUT_MOTES || pis.init_burned_fees >= MAX_OUT_MOTES {
@@ -797,14 +824,14 @@ pub fn verify_batch_raw(
     public_inputs: &BatchPublicInputs,
 ) -> Result<(), ProverError> {
     let pis_vec = public_inputs_to_field_vec(public_inputs)?;
-    let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize;
+    let config = default_stark_config();
+    let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize + config.is_zk();
     if proof.degree_bits != expected_degree_bits {
         return Err(ProverError::VerificationFailed(format!(
             "proof degree_bits ({}) != expected ({expected_degree_bits})",
             proof.degree_bits
         )));
     }
-    let config = default_stark_config();
     verify(&config, &VeyBatchAir, proof, &pis_vec)
         .map_err(|err| ProverError::VerificationFailed(format!("{err:?}")))
 }
@@ -872,8 +899,8 @@ mod tests {
         let init_burned = 42_000_000u64;
         let init_digest = [11, 29, 0, 0];
         let proof =
-            prove_batch(&rows, init_pool, init_burned, init_digest).expect("prove 11->32 batch");
-        assert_eq!(proof.public_inputs.trace_rows, 32);
+            prove_batch(&rows, init_pool, init_burned, init_digest).expect("prove 11->128 batch");
+        assert_eq!(proof.public_inputs.trace_rows, 128);
         assert_eq!(proof.public_inputs.active_tx_count, 11);
         let total_fees: u64 = rows.iter().map(|r| r.fee_motes).sum();
         assert_eq!(
@@ -888,6 +915,12 @@ mod tests {
             proof.public_inputs.final_digest,
             compute_batch_final_digest(init_digest, &rows).expect("valid batch digest")
         );
+        verify_batch(&proof).expect("verify ZK batch proof");
+        let mut bloated = proof.public_inputs.clone();
+        bloated.trace_rows = 256;
+        let err = public_inputs_to_field_vec(&bloated)
+            .expect_err("non-minimal batch trace_rows must be rejected");
+        assert!(format!("{err}").contains("minimal padded height"));
         verify_batch(&proof).expect("verify 11->32 batch");
 
         // compute_batch_final_digest must reject non-canonical init_digest, out-of-range amounts, and conservation violations.
@@ -1035,20 +1068,21 @@ mod tests {
         let perm = default_goldilocks_poseidon2_12();
         let hash = SpongeHash::new(perm.clone());
         let compress = TreeCompress::new(perm);
-        let val_mmcs = ValMmcs::new(hash, compress, 0);
+        let val_mmcs = ValMmcs::new(hash, compress, 0, rand::make_rng::<StdRng>());
         let challenge_mmcs = ChallengeMmcs::new(val_mmcs);
         let fri_params = FriParameters {
             log_blowup: FRI_LOG_BLOWUP,
             log_final_poly_len: 0,
             max_log_arity: 1,
             num_queries: FRI_NUM_QUERIES,
-            batch_proof_of_work_bits: 0,
-            commit_proof_of_work_bits: 0,
+            batch_proof_of_work_bits: FRI_BATCH_POW_BITS,
+            commit_proof_of_work_bits: FRI_COMMIT_POW_BITS,
             query_proof_of_work_bits: FRI_QUERY_POW_BITS,
             mmcs: challenge_mmcs,
         };
         assert_eq!(fri_params.conjectured_soundness_bits(), 128);
         assert!(fri_params.conjectured_soundness_bits() >= 128);
+        assert_eq!(default_stark_config().is_zk(), 1);
     }
 
     #[test]

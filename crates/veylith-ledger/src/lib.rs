@@ -649,6 +649,21 @@ impl LedgerState {
         {
             return Err(LedgerError::ValidatorAlreadyRegistered);
         }
+        let bond = ValidatorBondRecord {
+            validator_id,
+            burn_commitment,
+            vrf_pubkey: [0u8; 32],
+            self_bond_motes,
+            ecosystem_grant_bond_motes: 0,
+            vested_ecosystem_motes: 0,
+            ecosystem_live_epochs: 0,
+            delegated_motes: 0,
+            delegations: Vec::new(),
+            slashed: false,
+            unbonding_unlock_epoch: None,
+        };
+        let _ = bond.max_delegation_motes()?;
+        let _ = bond.total_bond_motes()?;
         let mut acct = self
             .transparent_accounts
             .get(&validator_id)
@@ -659,22 +674,7 @@ impl LedgerState {
             .checked_sub(self_bond_motes)
             .ok_or(LedgerError::InsufficientTransparentBalance)?;
         self.transparent_accounts.insert(validator_id, acct);
-        self.validator_bonds.insert(
-            validator_id,
-            ValidatorBondRecord {
-                validator_id,
-                burn_commitment,
-                vrf_pubkey: [0u8; 32],
-                self_bond_motes,
-                ecosystem_grant_bond_motes: 0,
-                vested_ecosystem_motes: 0,
-                ecosystem_live_epochs: 0,
-                delegated_motes: 0,
-                delegations: Vec::new(),
-                slashed: false,
-                unbonding_unlock_epoch: None,
-            },
-        );
+        self.validator_bonds.insert(validator_id, bond);
         Ok(())
     }
 
@@ -725,10 +725,12 @@ impl LedgerState {
             if next_self < MIN_VALIDATOR_SELF_BOND_MOTES {
                 return Err(LedgerError::InsufficientValidatorSelfBond);
             }
+            let mut updated = existing.clone();
+            updated.ecosystem_grant_bond_motes = grant_motes;
+            let _ = updated.max_delegation_motes()?;
+            let _ = updated.total_bond_motes()?;
             self.ecosystem_infra_remaining_motes = next_eco_remaining;
-            if let Some(bond) = self.validator_bonds.get_mut(&validator_id) {
-                bond.ecosystem_grant_bond_motes = grant_motes;
-            }
+            self.validator_bonds.insert(validator_id, updated);
             return Ok(());
         }
 
@@ -743,23 +745,23 @@ impl LedgerState {
             return Err(LedgerError::InsufficientValidatorSelfBond);
         }
 
-        self.ecosystem_infra_remaining_motes = next_eco_remaining;
-        self.validator_bonds.insert(
+        let bond = ValidatorBondRecord {
             validator_id,
-            ValidatorBondRecord {
-                validator_id,
-                burn_commitment,
-                vrf_pubkey: [0u8; 32],
-                self_bond_motes: 0,
-                ecosystem_grant_bond_motes: grant_motes,
-                vested_ecosystem_motes: 0,
-                ecosystem_live_epochs: 0,
-                delegated_motes: 0,
-                delegations: Vec::new(),
-                slashed: false,
-                unbonding_unlock_epoch: None,
-            },
-        );
+            burn_commitment,
+            vrf_pubkey: [0u8; 32],
+            self_bond_motes: 0,
+            ecosystem_grant_bond_motes: grant_motes,
+            vested_ecosystem_motes: 0,
+            ecosystem_live_epochs: 0,
+            delegated_motes: 0,
+            delegations: Vec::new(),
+            slashed: false,
+            unbonding_unlock_epoch: None,
+        };
+        let _ = bond.max_delegation_motes()?;
+        let _ = bond.total_bond_motes()?;
+        self.ecosystem_infra_remaining_motes = next_eco_remaining;
+        self.validator_bonds.insert(validator_id, bond);
         Ok(())
     }
 
@@ -807,6 +809,7 @@ impl LedgerState {
 
         let mut updated_bond = bond.clone();
         updated_bond.add_delegation(delegator_id, amount_motes)?;
+        let _ = updated_bond.total_bond_motes()?;
 
         self.transparent_accounts
             .insert(delegator_id, delegator_acct);

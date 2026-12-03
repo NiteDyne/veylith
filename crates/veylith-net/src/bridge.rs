@@ -67,15 +67,23 @@ fn is_disallowed_bridge_ip(ip: std::net::IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+                || (s[0] == 0x0064
+                    && s[1] == 0xff9b
+                    && s[2] == 0
+                    && s[3] == 0
+                    && s[4] == 0
+                    && s[5] == 0)
+                || s[0] == 0x2002
         }
     }
 }
 
 fn is_valid_dns_hostname(host: &str) -> bool {
     let trimmed = host.strip_suffix('.').unwrap_or(host);
-    if trimmed.is_empty() || trimmed.len() > 253 {
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
         return false;
     }
+    let mut last_label = "";
     for label in trimmed.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -87,6 +95,14 @@ fn is_valid_dns_hostname(host: &str) -> bool {
         {
             return false;
         }
+        last_label = label;
+    }
+    // Reject non-dotted / hex / octal / shorthand IPv4 literals (RFC 3696 / WHATWG URL host rules).
+    if last_label.bytes().all(|b| b.is_ascii_digit())
+        || last_label.starts_with("0x")
+        || last_label.starts_with("0X")
+    {
+        return false;
     }
     let lower = trimmed.to_ascii_lowercase();
     lower != "localhost" && !lower.ends_with(".localhost") && !lower.ends_with(".local")
@@ -591,6 +607,12 @@ mod tests {
             ("https://198.18.0.1:443", "https"),
             ("https://relay.example/x", "obfs-bridge"),
             ("https://user@relay.example:443", "https"),
+            ("https://2130706433:443/x", "https"),
+            ("https://0x7f000001:443/x", "https"),
+            ("https://127.1:443/x", "https"),
+            ("https://0177.0.0.1:443/x", "https"),
+            ("https://[64:ff9b::127.0.0.1]:443/x", "https"),
+            ("https://[2002:7f00:1::1]:443/x", "https"),
         ] {
             assert!(
                 BridgeTicket::sign(

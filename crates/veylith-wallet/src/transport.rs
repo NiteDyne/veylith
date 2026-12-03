@@ -755,7 +755,21 @@ impl RpcClient {
                 return false;
             }
         }
+        if let Some(proxy) = &self.socks5_proxy {
+            let proxy_host = parse_target_host_port_with_default(proxy.trim(), 1080)
+                .map(|(h, _, _)| h)
+                .unwrap_or_default();
+            if !host_is_loopback(&proxy_host) {
+                return false;
+            }
+        }
         true
+    }
+
+    /// Queries `/api/state` and returns the effective network transaction fee (`max(base_fee_motes, DEFAULT_FEE_MOTES)`).
+    pub fn recommended_fee_motes(&self) -> Result<u64, String> {
+        let state = self.fetch_state()?;
+        Ok(state.base_fee_motes.max(veylith_node::DEFAULT_FEE_MOTES))
     }
 
     fn resolve_dial_plan(&self) -> Result<(ParsedEndpoint, String, String), String> {

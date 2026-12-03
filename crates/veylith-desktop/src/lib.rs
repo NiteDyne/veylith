@@ -11,9 +11,7 @@ use std::sync::Mutex;
 use rand_core::OsRng;
 use veylith_crypto::{encode_hex, AssetId, PaymentDisclosureProof};
 use veylith_ledger::MOTES_PER_VYLT;
-use veylith_node::{
-    SubmitTxResponse, TransparentTxRecord, VerifyDisclosureResponse, DEFAULT_FEE_MOTES,
-};
+use veylith_node::{SubmitTxResponse, TransparentTxRecord, VerifyDisclosureResponse};
 use veylith_wallet::{
     build_preferred_private_send_tx, build_shield_from_public_tx, build_transparent_send_tx,
     build_unshield_tx, create_disclosure, parse_vylt_motes, scan_outputs,
@@ -401,13 +399,14 @@ impl WalletController {
             .ok_or_else(|| String::from("wallet is locked"))?;
         let sender = store.get_keypair(from)?;
         let recipient = store.resolve_address(to.trim())?;
+        let fee_motes = self.client.recommended_fee_motes()?;
         let tx = build_preferred_private_send_tx(
             &mut OsRng,
             &self.client,
             &sender,
             &recipient,
             amount_motes,
-            DEFAULT_FEE_MOTES,
+            fee_motes,
             memo,
         )?;
         self.client.submit_tx(&tx)
@@ -466,6 +465,7 @@ impl WalletController {
             .ok_or_else(|| String::from("wallet is locked"))?;
         let sender = store.get_keypair(from)?;
         let to_pk = store.resolve_transparent_pubkey(to.trim())?;
+        let fee_motes = self.client.recommended_fee_motes()?;
         let tx = build_unshield_tx(
             &mut OsRng,
             &self.client,
@@ -473,7 +473,7 @@ impl WalletController {
             to_pk,
             amount_motes,
             memo_tag,
-            DEFAULT_FEE_MOTES,
+            fee_motes,
         )?;
         self.client.submit_tx(&tx)
     }
@@ -508,6 +508,7 @@ impl WalletController {
             .ok_or_else(|| String::from("wallet is locked"))?;
         let sender = store.get_entry(from)?.transparent_keypair()?;
         let to_pk = store.resolve_transparent_pubkey(to.trim())?;
+        let fee_motes = self.client.recommended_fee_motes()?;
         let tx = build_transparent_send_tx(
             &mut OsRng,
             &self.client,
@@ -515,7 +516,7 @@ impl WalletController {
             to_pk,
             amount_motes,
             memo_tag,
-            DEFAULT_FEE_MOTES,
+            fee_motes,
         )?;
         self.client.submit_tx(&tx)
     }
@@ -555,13 +556,14 @@ impl WalletController {
             to.trim()
         };
         let recipient = store.resolve_address(target)?;
+        let fee_motes = self.client.recommended_fee_motes()?;
         let tx = build_shield_from_public_tx(
             &mut OsRng,
             &self.client,
             &sender,
             &recipient,
             amount_motes,
-            DEFAULT_FEE_MOTES,
+            fee_motes,
             memo,
         )?;
         self.client.submit_tx(&tx)
@@ -612,7 +614,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use super::*;
-    use veylith_node::{spawn_http_server, NodeConfig, NodeEngine, NodeMode};
+    use veylith_node::{spawn_http_server, NodeConfig, NodeEngine, NodeMode, DEFAULT_FEE_MOTES};
 
     #[test]
     fn wallet_controller_e2e_encrypted_faucet_decimal_send_new_keystore_and_disclosure() {

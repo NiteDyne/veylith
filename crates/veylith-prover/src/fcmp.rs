@@ -26,7 +26,7 @@ use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
 use p3_goldilocks::Goldilocks;
 use p3_matrix::dense::RowMajorMatrix;
-use p3_uni_stark::{prove, verify};
+use p3_uni_stark::{prove, verify, StarkGenericConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::poseidon2_air::{
@@ -43,8 +43,9 @@ pub type FcmpDigest = [u64; 4];
 pub const FCMP_TREE_DEPTH: usize = 32;
 /// Number of Poseidon2 permutation rows consumed by each complete spend (`PK + CM + NF + NF_ABSORB + 32 Merkle`).
 pub const FCMP_ROWS_PER_SPEND: usize = 4 + FCMP_TREE_DEPTH;
-/// Minimum STARK trace height for `VeyFcmpAir` (`2^6 = 64 >= 36`).
-pub const MIN_FCMP_TRACE_ROWS: usize = 64;
+/// Minimum STARK trace height for `VeyFcmpAir` (`2^7 = 128`, satisfying `HidingFriPcs` hiding
+/// budget `2 * (num_queries + ext_deg * num_points) = 2 * (56 + 2 * 2) = 120 <= 128`).
+pub const MIN_FCMP_TRACE_ROWS: usize = 128;
 /// Maximum STARK trace height supported by `VeyFcmpAir` (`2^12 = 4,096` rows).
 pub const MAX_FCMP_TRACE_ROWS: usize = 4_096;
 /// Maximum spends provable inside a single `VeyFcmpAir` proof (`floor(4096 / 36) = 113`).
@@ -708,9 +709,13 @@ pub fn validate_fcmp_public_inputs(
             pis.spend_count
         )));
     }
-    if pis.spend_count as usize * FCMP_ROWS_PER_SPEND > pis.trace_rows {
+    let expected_trace_rows = (pis.spend_count as usize * FCMP_ROWS_PER_SPEND)
+        .next_power_of_two()
+        .max(MIN_FCMP_TRACE_ROWS);
+    if pis.trace_rows != expected_trace_rows {
         return Err(ProverError::InvalidPublicInputs(format!(
-            "spend_count * {FCMP_ROWS_PER_SPEND} exceeds trace_rows"
+            "trace_rows ({}) must equal minimal padded height ({expected_trace_rows}) for {} spends",
+            pis.trace_rows, pis.spend_count
         )));
     }
     if nullifiers.len() != pis.spend_count as usize {
@@ -1030,14 +1035,14 @@ pub fn verify_fcmp_batch_raw(
     nullifiers: &[FcmpDigest],
 ) -> Result<(), ProverError> {
     let pis_vec = validate_fcmp_public_inputs(public_inputs, nullifiers)?;
-    let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize;
+    let config = default_stark_config();
+    let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize + config.is_zk();
     if proof.degree_bits != expected_degree_bits {
         return Err(ProverError::VerificationFailed(format!(
             "FCMP proof degree_bits ({}) != expected ({expected_degree_bits})",
             proof.degree_bits
         )));
     }
-    let config = default_stark_config();
     verify(&config, &VeyFcmpAir, proof, &pis_vec)
         .map_err(|err| ProverError::VerificationFailed(format!("{err:?}")))
 }
@@ -1172,10 +1177,32 @@ mod tests {
 
         let proof = prove_fcmp_batch(&witnesses, tree.root(), [7, 11, 13, 17])
             .expect("prove single depth-32 FCMP");
-        assert_eq!(proof.public_inputs.trace_rows, 64);
+        assert_eq!(proof.public_inputs.trace_rows, 128);
         assert_eq!(proof.public_inputs.spend_count, 1);
         assert_eq!(proof.nullifiers.len(), 1);
         verify_fcmp_batch(&proof).expect("verify single depth-32 FCMP");
+
+        // Zero-knowledge check: proving the identical witness twice must produce distinct
+        // randomized commitments and OOD trace openings (HidingFriPcs + MerkleTreeHidingMmcs).
+        let (raw_a, _, _) =
+            prove_fcmp_batch_raw(&witnesses, tree.root(), [7, 11, 13, 17]).expect("zk raw a");
+        let (raw_b, _, _) =
+            prove_fcmp_batch_raw(&witnesses, tree.root(), [7, 11, 13, 17]).expect("zk raw b");
+        assert_ne!(
+            raw_a.commitments.trace, raw_b.commitments.trace,
+            "ZK hiding MMCS must produce distinct salted trace commitments"
+        );
+        assert_ne!(
+            raw_a.opened_values.trace_local, raw_b.opened_values.trace_local,
+            "ZK HidingFriPcs must blind OOD trace evaluations across proofs"
+        );
+
+        // Minimal trace_rows check: non-minimal trace_rows (256 for 1 spend) must be rejected.
+        let mut bloated = proof.public_inputs.clone();
+        bloated.trace_rows = 256;
+        let err = validate_fcmp_public_inputs(&bloated, &proof.nullifiers)
+            .expect_err("non-minimal trace_rows must be rejected");
+        assert!(format!("{err}").contains("minimal padded height"));
     }
 
     #[test]

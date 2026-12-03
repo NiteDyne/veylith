@@ -12,7 +12,7 @@ Experimental Layer-1 blockchain prototype in Rust pairing stealth-address privat
 Requires Rust (`rustc 1.96.0` verified in workspace):
 
 ```powershell
-# Workspace tests (242 passing) and strict clippy checks (0 warnings)
+# Workspace tests (245 passing) and strict clippy checks (0 warnings)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -80,7 +80,7 @@ quint verify specs/veil_stake.qnt --max-steps=6
 | :--- | :--- |
 | `crates/veylith-crypto` | Ristretto255 DKSAP-v2 stealth keys, opt-in hybrid `X25519 + ML-KEM-768` KEM, Crockford Base32 `VYLTP`/`VYLTZ` addresses and `VYLT:` POS URIs, Pedersen commitments, 672B Bulletproofs, 1-of-64 Triptych rings, hedged-nonce ECVRF/Schnorr, Sphinx onions, empty-sentinel incremental BLAKE3/Poseidon2 accumulators, and blind round trapdoors |
 | `crates/veylith-ledger` | Dual-lane `VeyTx` verification and state transitions, hidden-index `RingSpend` unshielding, MASP turnstile accounting with Pedersen-verified bridge mints, dynamic `VeilStake` bond registry (`10,000 VYLT` self-bond, `10x` delegation cap, `14`-epoch unbonding, `vrf_pubkey` binding), proof-authenticated `PoolFreezeState` emergency PQ recovery (`PqRecoveryRegistrationProof`), monetary policy, and canonical binary codecs |
-| `crates/veylith-prover` | `Plonky3` (`0.9.0-rc.2`) Goldilocks FRI-STARK provers at `128`-bit conjectured PQ soundness (`VeyBatchAir` 2-phase full-256-bit in-circuit Poseidon2-12 wave sponge, `VeyFcmpAir` depth-32 Poseidon2 membership with in-circuit 256-bit Poseidon2-12 rolling nullifier sponge, and OOD/batch/query PoW grinding) |
+| `crates/veylith-prover` | `Plonky3` (`0.9.0-rc.2`) Goldilocks zero-knowledge `HidingFriPcs` + `MerkleTreeHidingMmcs` FRI-STARK provers at `128`-bit conjectured PQ soundness (`VeyBatchAir` 2-phase full-256-bit in-circuit Poseidon2-12 wave sponge, `VeyFcmpAir` depth-32 Poseidon2 membership with in-circuit 256-bit Poseidon2-12 rolling nullifier sponge, `MIN_*_TRACE_ROWS = 128`, minimal `trace_rows` enforcement, and OOD/commit/batch/query PoW grinding) |
 | `crates/veylith-consensus` | Uncertified 3-round wave causal DAG-BFT (`VeyDag` with deterministic indirect anchor commits, wave-indexed leader rotation, referenced-parent equivocation retention preventing `f = 1` decoy halts, and suite-versioned headers) and pure-integer ECVRF stake-weighted committee sortition (`VeilStake`) |
 | `crates/veylith-storage` | ACID embedded storage (`RedbLedgerStore` with MAC-authenticated headers, chronological legacy V2 root reconstruction, accounts, bonds, and freeze state) plus OS-locked atomic checkpoint and WAL persistence (`FileLedgerStore`) |
 | `crates/veylith-net` | Dandelion++ relay, atomic `peers.json` persistence, bounded DNS seed resolution, SSRF-separated PEX with negative cooldown and isolated outbound worker pools, committee-gated header/attestation ingress, mutually authenticated static+ephemeral TCP P2P (`--tcp-peer` / `pin_tcp_peer` + LRU `TofuCache`), bounded non-blocking outbound TCP/ObfsBridge/QUIC relay, mTLS QUIC with server idle teardown (`TofuCache`), `shared_static`-authenticated `ObfsBridge`, normalized public-endpoint `BridgeDirectory`, `CheckpointAttest` gossip, and suite-checked `PreVerifyGate` |

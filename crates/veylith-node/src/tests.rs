@@ -4048,7 +4048,7 @@ fn multi_operator_four_nodes_aggregate_quorum_checkpoint_for_fifth_node_sync() {
     let mut quorum_bundle = None;
     while Instant::now() < deadline {
         if let Ok(g0) = engines[0].read() {
-            if !g0.ledger.committed_outputs.is_empty() && g0.next_round >= 3 {
+            if !g0.ledger.committed_outputs.is_empty() && (g0.epoch > 1 || g0.next_round >= 3) {
                 if let Ok(bundle) = g0.export_checkpoint_bundle() {
                     if bundle.attestations.len() >= g0.dag.quorum() {
                         quorum_bundle = Some(bundle);
@@ -4349,11 +4349,39 @@ fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_a
     )
     .expect("boot consumer");
     let err = consumer
-        .import_verified_checkpoint(tampered)
-        .expect_err("inflated next_round must be rejected");
+        .import_verified_checkpoint(tampered.clone())
+        .expect_err("unsigned inflated next_round must fail signature check");
     assert!(
-        err.contains("mismatches verified DAG frontier"),
-        "got: {err}"
+        err.contains("invalid validator Schnorr attestation"),
+        "expected Schnorr rejection for unsigned next_round tamper, got: {err}"
+    );
+    // Even if a malicious quorum signs inflated summary.next_round = 16 without matching DAG headers,
+    // import must still reject the frontier mismatch.
+    let mut rng_re = DeterministicRng::from_seed(9509);
+    let sd_tampered = NodeEngine::compute_checkpoint_state_digest(
+        tampered.version,
+        &tampered.summary,
+        &tampered.snapshot,
+    )
+    .expect("state digest");
+    tampered.attestations = producer
+        .validators
+        .iter()
+        .map(|v| {
+            let (r, s) = v.sign_checkpoint(&mut rng_re, &sd_tampered);
+            CheckpointAttestation {
+                validator_burn_commitment: v.burn_commitment,
+                sig_r: r,
+                sig_s: s,
+            }
+        })
+        .collect();
+    let err2 = consumer
+        .import_verified_checkpoint(tampered)
+        .expect_err("quorum-signed inflated next_round must still be rejected");
+    assert!(
+        err2.contains("mismatches verified DAG frontier"),
+        "got: {err2}"
     );
 
     // 2. H4: A single Byzantine validator flooding distinct checkpoint digests cannot evict honest quorum digests.
@@ -4450,7 +4478,7 @@ fn checkpoint_blocks_single_validator_quorum_bypass_frontier_skip_and_ws_non_bin
         .stakes
         .retain(|s| s.burn_commitment == byz.burn_commitment);
     forged.dag_headers.clear();
-    forged.summary.next_round = consumer.next_round;
+    forged.summary.next_round = consumer.next_round + 1;
     forged.summary.executed_anchor_count = 0;
     forged.summary.executed_headers_root =
         NodeEngine::compute_executed_headers_root(&std::collections::HashSet::new());
@@ -4548,5 +4576,167 @@ fn checkpoint_blocks_single_validator_quorum_bypass_frontier_skip_and_ws_non_bin
     assert!(
         text_err.contains("binary frames"),
         "expected binary-frame rejection, got: {text_err}"
+    );
+}
+
+#[test]
+fn pass7_rollover_gating_next_epoch_author_cap_and_checkpoint_replay_guard() {
+    use veylith_consensus::{empty_batch_root, DagHeader};
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9701);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+
+    // 1. Multi-operator node must NOT roll over after proposing final round without final-round quorum,
+    // and MUST auto-rollover once final-round quorum arrives via apply_remote_headers.
+    let mut nodes: Vec<NodeEngine> = (0..4)
+        .map(|slot| {
+            let cfg = NodeConfig {
+                seed: 9702,
+                mode: NodeMode::Testnet,
+                enable_faucet: false,
+                faucet_cooldown_secs: 60,
+                max_faucet_vylt: 100,
+                validator_slots: Some(vec![slot]),
+                epoch_rounds: Some(8),
+            };
+            NodeEngine::new_with_store(cfg, None, vals.clone()).expect("boot slot node")
+        })
+        .collect();
+
+    // Exchange bootstrap round-0 headers and advance all 4 nodes to round 6.
+    let mut r0_hdrs = Vec::new();
+    for node in &nodes {
+        r0_hdrs.extend(node.dag.all_headers().cloned());
+    }
+    for node in &mut nodes {
+        let _ = node.apply_remote_headers(r0_hdrs.clone());
+    }
+    for round in 1..7u64 {
+        let mut round_hdrs = Vec::new();
+        for node in &mut nodes {
+            if node.next_round == round {
+                let (r, hdrs) = node.advance_round_collect_headers(&[]).expect("advance");
+                assert_eq!(r, round);
+                round_hdrs.extend(hdrs);
+            }
+        }
+        // Only deliver headers up to `round` without letting nodes auto-propose round 7 yet.
+        for node in &mut nodes {
+            for h in &round_hdrs {
+                if h.round == round {
+                    let _ = node.dag.insert_header(h.clone());
+                }
+            }
+        }
+    }
+    // Node 0 proposes final round 7 alone -> next_round reaches 8 == epoch_rounds, but only 1 header at round 7.
+    let (r7, n0_r7) = nodes[0].advance_round_collect_headers(&[]).expect("n0 r7");
+    assert_eq!(r7, 7);
+    assert_eq!(nodes[0].epoch, 1);
+    assert_eq!(nodes[0].next_round, 8);
+    // Attempting to advance again MUST refuse premature rollover without final-round quorum.
+    let err = nodes[0]
+        .advance_round_collect_headers(&[])
+        .expect_err("must not prematurely roll over without final-round quorum");
+    assert!(
+        err.contains("final-round quorum"),
+        "unexpected rollover gate error: {err}"
+    );
+    assert_eq!(nodes[0].epoch, 1);
+
+    // 2. Per-author cap in pending_next_epoch_headers: Byzantine author 0 flooding 100 epoch-2 headers
+    // cannot evict honest author 1's buffered epoch-2 header.
+    let sched_byz = vals[0].prepare_epoch(2, 8).expect("byz ep2");
+    let sched_hon = vals[1].prepare_epoch(2, 8).expect("hon ep2");
+    let hon_br = empty_batch_root(2, 0);
+    let hon_d = DagHeader::compute_digest(
+        veylith_consensus::DAG_HEADER_SUITE_V1_TRAPDOOR,
+        2,
+        0,
+        &vals[1].burn_commitment,
+        &[],
+        &hon_br,
+    );
+    let hon_sig = vals[1]
+        .sign_round_header(&sched_hon, 0, hon_d)
+        .expect("hon sig");
+    let hon_ep2 = DagHeader::new(2, 0, vals[1].burn_commitment, vec![], hon_br, hon_sig);
+    let _ = nodes[0].apply_remote_headers(vec![hon_ep2.clone()]);
+    let mut byz_flood = Vec::new();
+    for i in 0..80u64 {
+        let br = veylith_crypto::hash32(b"byz.ep2.flood", &[&i.to_le_bytes()]);
+        let d = DagHeader::compute_digest(
+            veylith_consensus::DAG_HEADER_SUITE_V1_TRAPDOOR,
+            2,
+            0,
+            &vals[0].burn_commitment,
+            &[],
+            &br,
+        );
+        let sig = vals[0]
+            .sign_round_header(&sched_byz, 0, d)
+            .expect("byz sig");
+        byz_flood.push(DagHeader::new(
+            2,
+            0,
+            vals[0].burn_commitment,
+            vec![],
+            br,
+            sig,
+        ));
+    }
+    let _ = nodes[0].apply_remote_headers(byz_flood);
+    let byz_count = nodes[0]
+        .pending_next_epoch_headers
+        .iter()
+        .filter(|h| h.author_burn_commitment == vals[0].burn_commitment)
+        .count();
+    assert!(
+        byz_count <= 32,
+        "per-author cap must hold Byzantine pending_next_epoch_headers <= 32, got {byz_count}"
+    );
+    assert!(
+        nodes[0]
+            .pending_next_epoch_headers
+            .iter()
+            .any(|h| h.digest() == hon_ep2.digest()),
+        "honest validator epoch-2 header must survive Byzantine flood"
+    );
+
+    // Deliver round 7 headers from nodes 1 and 2 -> reaches quorum at final round -> auto-rollover to epoch 2!
+    let (_, n1_r7) = nodes[1].advance_round_collect_headers(&[]).expect("n1 r7");
+    let (_, n2_r7) = nodes[2].advance_round_collect_headers(&[]).expect("n2 r7");
+    let mut quorum_r7 = Vec::new();
+    quorum_r7.extend(n0_r7);
+    quorum_r7.extend(n1_r7);
+    quorum_r7.extend(n2_r7);
+    let _ = nodes[0].apply_remote_headers(quorum_r7);
+    assert_eq!(
+        nodes[0].epoch, 2,
+        "node 0 must auto-rollover to epoch 2 once final-round quorum arrives"
+    );
+
+    // 3. Equal-round checkpoint replay must be rejected.
+    let cfg_demo = NodeConfig {
+        seed: 9703,
+        mode: NodeMode::Demo,
+        epoch_rounds: Some(16),
+        ..NodeConfig::default()
+    };
+    let mut prod = NodeEngine::new_with_config(cfg_demo.clone(), None).expect("prod");
+    let mut cons = NodeEngine::new_with_config(cfg_demo, None).expect("cons");
+    prod.advance_round(&[]).expect("r");
+    let bundle = prod.export_checkpoint_bundle().expect("export");
+    cons.import_verified_checkpoint(bundle.clone())
+        .expect("first forward import succeeds");
+    let replay_err = cons
+        .import_verified_checkpoint(bundle)
+        .expect_err("equal-round checkpoint replay must be rejected");
+    assert!(
+        replay_err.contains("precedes local"),
+        "expected equal-round replay rejection, got: {replay_err}"
     );
 }

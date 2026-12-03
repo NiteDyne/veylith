@@ -265,7 +265,7 @@ impl<'de> Deserialize<'de> for OnionPacket {
                 OnionPacket::decode_bytes(&bytes).map_err(serde::de::Error::custom)
             }
         }
-        deserializer.deserialize_any(FixedOnionVisitor)
+        deserializer.deserialize_seq(FixedOnionVisitor)
     }
 }
 
@@ -354,12 +354,14 @@ fn stream_bytes(key: &[u8; 32], domain: &[u8], out: &mut [u8]) {
 
 fn compute_onion_mac(
     mac_key: &[u8; 32],
+    version: u8,
     ephem_pk: &[u8; 32],
     routing: &[u8; ONION_ROUTING_BYTES],
     payload: &[u8],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(mac_key);
-    h.update(b"veylith.onion.mac.v1");
+    h.update(b"veylith.onion.mac.v2");
+    h.update(&[version]);
     h.update(ephem_pk);
     h.update(routing);
     h.update(payload);
@@ -484,6 +486,7 @@ pub fn build_onion_packet(
 
         cur_mac = compute_onion_mac(
             &hop_keys[i].mac_key,
+            ONION_VERSION,
             &hop_ephems[i],
             &cur_routing,
             &cur_payload,
@@ -521,6 +524,7 @@ pub fn peel_onion_packet(
     let keys = derive_hop_keys(&pkt.ephem_pk, &shared);
     let expected_mac = compute_onion_mac(
         &keys.mac_key,
+        pkt.version,
         &pkt.ephem_pk,
         &pkt.routing_info,
         &pkt.payload,

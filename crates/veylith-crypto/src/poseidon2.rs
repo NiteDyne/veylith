@@ -297,55 +297,198 @@ pub struct Poseidon2Accumulator {
     levels: Vec<Vec<[u8; 32]>>,
 }
 
+/// Hard upper bound on leaves accepted during untrusted `Poseidon2Accumulator` deserialization
+/// (`2^20 = 1,048,576` leaves, matching `LedgerState` snapshot ceilings while bounding pre-validation heap use).
+const MAX_DESERIALIZED_POSEIDON2_LEAVES: usize = 1_048_576;
+
 impl<'de> Deserialize<'de> for Poseidon2Accumulator {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct RawPoseidon2Accumulator {
-            levels: Vec<Vec<[u8; 32]>>,
+        struct BoundedLevel<'a> {
+            expected_len: Option<usize>,
+            prev_level: Option<&'a [[u8; 32]]>,
+            empty_node: [u8; 32],
         }
-        let raw = RawPoseidon2Accumulator::deserialize(deserializer)?;
-        if raw.levels.is_empty() {
-            return Ok(Self { levels: Vec::new() });
-        }
-        if raw.levels.len() > usize::BITS as usize {
-            return Err(serde::de::Error::custom(
-                "Poseidon2Accumulator depth exceeds maximum binary tree height",
-            ));
-        }
-        if raw.levels[0].is_empty() {
-            return Err(serde::de::Error::custom(
-                "Poseidon2Accumulator leaf level cannot be empty when levels is non-empty",
-            ));
-        }
-        if raw.levels.last().map_or(0, Vec::len) != 1 {
-            return Err(serde::de::Error::custom(
-                "Poseidon2Accumulator root level must contain exactly 1 node",
-            ));
-        }
-        let empty_node = empty_poseidon2_node();
-        for d in 0..raw.levels.len() - 1 {
-            if raw.levels[d].len() <= 1
-                || raw.levels[d + 1].len() != raw.levels[d].len().div_ceil(2)
-            {
-                return Err(serde::de::Error::custom(
-                    "Poseidon2Accumulator level lengths violate binary tree invariants",
-                ));
-            }
-            for (p_idx, expected_parent) in raw.levels[d + 1].iter().enumerate() {
-                let left = raw.levels[d][p_idx * 2];
-                let right = raw.levels[d]
-                    .get(p_idx * 2 + 1)
-                    .copied()
-                    .unwrap_or(empty_node);
-                let actual = poseidon2_hash_bytes(b"veylith.poseidon2.node.v1", &[&left, &right]);
-                if actual != *expected_parent {
-                    return Err(serde::de::Error::custom(
-                        "Poseidon2Accumulator parent hash mismatches child nodes",
-                    ));
+        impl<'de> serde::de::DeserializeSeed<'de> for BoundedLevel<'_> {
+            type Value = Vec<[u8; 32]>;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct LevelVisitor<'a> {
+                    expected_len: Option<usize>,
+                    prev_level: Option<&'a [[u8; 32]]>,
+                    empty_node: [u8; 32],
                 }
+                impl<'de> serde::de::Visitor<'de> for LevelVisitor<'_> {
+                    type Value = Vec<[u8; 32]>;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        write!(f, "bounded Poseidon2 accumulator level")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let max_len = self
+                            .expected_len
+                            .unwrap_or(MAX_DESERIALIZED_POSEIDON2_LEAVES);
+                        let cap = self
+                            .expected_len
+                            .unwrap_or_else(|| seq.size_hint().unwrap_or(0).min(1024));
+                        let mut level = Vec::with_capacity(cap);
+                        while let Some(node) = seq.next_element::<[u8; 32]>()? {
+                            if level.len() >= max_len {
+                                return Err(serde::de::Error::custom(
+                                    "Poseidon2Accumulator level length exceeds allowed bound",
+                                ));
+                            }
+                            if let Some(prev) = self.prev_level {
+                                let p_idx = level.len();
+                                let left = prev[p_idx * 2];
+                                let right =
+                                    prev.get(p_idx * 2 + 1).copied().unwrap_or(self.empty_node);
+                                let actual = poseidon2_hash_bytes(
+                                    b"veylith.poseidon2.node.v1",
+                                    &[&left, &right],
+                                );
+                                if actual != node {
+                                    return Err(serde::de::Error::custom(
+                                        "Poseidon2Accumulator parent hash mismatches child nodes",
+                                    ));
+                                }
+                            }
+                            level.push(node);
+                        }
+                        if let Some(expected) = self.expected_len {
+                            if level.len() != expected {
+                                return Err(serde::de::Error::custom(
+                                    "Poseidon2Accumulator level lengths violate binary tree invariants",
+                                ));
+                            }
+                        } else if level.is_empty() {
+                            return Err(serde::de::Error::custom(
+                                "Poseidon2Accumulator leaf level cannot be empty when levels is non-empty",
+                            ));
+                        }
+                        Ok(level)
+                    }
+                }
+                deserializer.deserialize_seq(LevelVisitor {
+                    expected_len: self.expected_len,
+                    prev_level: self.prev_level,
+                    empty_node: self.empty_node,
+                })
             }
         }
-        Ok(Self { levels: raw.levels })
+
+        struct BoundedLevels;
+        impl<'de> serde::de::DeserializeSeed<'de> for BoundedLevels {
+            type Value = Vec<Vec<[u8; 32]>>;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct LevelsVisitor;
+                impl<'de> serde::de::Visitor<'de> for LevelsVisitor {
+                    type Value = Vec<Vec<[u8; 32]>>;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        write!(f, "bounded Poseidon2 accumulator levels")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let max_depth = usize::BITS as usize;
+                        let empty_node = empty_poseidon2_node();
+                        let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
+                        loop {
+                            let (expected_len, prev_len) = match levels.last() {
+                                None => (None, None),
+                                Some(prev) => (Some(prev.len().div_ceil(2)), Some(prev.len())),
+                            };
+                            if let Some(prev_n) = prev_len {
+                                // Check whether another level follows when the previous level already reached root (len == 1).
+                                let next_opt = seq.next_element_seed(BoundedLevel {
+                                    expected_len: if prev_n <= 1 { Some(0) } else { expected_len },
+                                    prev_level: if prev_n <= 1 {
+                                        None
+                                    } else {
+                                        levels.last().map(Vec::as_slice)
+                                    },
+                                    empty_node,
+                                })?;
+                                let Some(lvl) = next_opt else {
+                                    break;
+                                };
+                                if prev_n <= 1 {
+                                    return Err(serde::de::Error::custom(
+                                        "Poseidon2Accumulator level lengths violate binary tree invariants",
+                                    ));
+                                }
+                                if levels.len() >= max_depth {
+                                    return Err(serde::de::Error::custom(
+                                        "Poseidon2Accumulator depth exceeds maximum binary tree height",
+                                    ));
+                                }
+                                levels.push(lvl);
+                            } else {
+                                let next_opt = seq.next_element_seed(BoundedLevel {
+                                    expected_len: None,
+                                    prev_level: None,
+                                    empty_node,
+                                })?;
+                                let Some(lvl) = next_opt else {
+                                    break;
+                                };
+                                levels.push(lvl);
+                            }
+                        }
+                        if !levels.is_empty() && levels.last().map_or(0, Vec::len) != 1 {
+                            return Err(serde::de::Error::custom(
+                                "Poseidon2Accumulator root level must contain exactly 1 node",
+                            ));
+                        }
+                        Ok(levels)
+                    }
+                }
+                deserializer.deserialize_seq(LevelsVisitor)
+            }
+        }
+
+        struct AccVisitor;
+        impl<'de> serde::de::Visitor<'de> for AccVisitor {
+            type Value = Poseidon2Accumulator;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write!(f, "struct Poseidon2Accumulator")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut levels: Option<Vec<Vec<[u8; 32]>>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "levels" {
+                        if levels.is_some() {
+                            return Err(serde::de::Error::duplicate_field("levels"));
+                        }
+                        levels = Some(map.next_value_seed(BoundedLevels)?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let levels = levels.ok_or_else(|| serde::de::Error::missing_field("levels"))?;
+                Ok(Poseidon2Accumulator { levels })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let levels = seq
+                    .next_element_seed(BoundedLevels)?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                Ok(Poseidon2Accumulator { levels })
+            }
+        }
+        deserializer.deserialize_struct("Poseidon2Accumulator", &["levels"], AccVisitor)
     }
 }
 
@@ -530,5 +673,9 @@ mod tests {
         let mut forged = acc.levels.clone();
         forged[1][0][0] ^= 0xFF;
         assert!(Poseidon2Accumulator::deserialize(AccDe(forged)).is_err());
+
+        // Empty-level flood must fail on the very first empty level during streaming deserialization.
+        let empty_flood: Vec<Vec<[u8; 32]>> = (0..128).map(|_| Vec::new()).collect();
+        assert!(Poseidon2Accumulator::deserialize(AccDe(empty_flood)).is_err());
     }
 }

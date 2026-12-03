@@ -1559,4 +1559,19 @@ fn is_transport_encrypted_requires_tls_or_onion_service() {
 
     let tls_direct = RpcClient::new("https://198.51.100.10:8787");
     assert!(tls_direct.is_transport_encrypted());
+
+    // Loopback target routed through a non-loopback SOCKS5 proxy must NOT count as loopback.
+    let remote_proxy = RpcClient::with_socks5_proxy(
+        "http://127.0.0.1:8787",
+        Some(String::from("198.51.100.77:1080")),
+    );
+    assert!(
+        !remote_proxy.is_loopback(),
+        "loopback target via remote SOCKS5 proxy traverses the network"
+    );
+    let local_proxy = RpcClient::with_socks5_proxy(
+        "http://127.0.0.1:8787",
+        Some(String::from("127.0.0.1:9050")),
+    );
+    assert!(local_proxy.is_loopback());
 }

@@ -739,11 +739,30 @@ fn handle_post_faucet(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>)
     };
     let requester_key = requester_ip_key(req);
     let amount = freq.amount_vylt.unwrap_or(100);
+    let job = {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
+        };
+        match guard.prepare_faucet_shield(&requester_key, &freq.address, amount) {
+            Ok(job) => job,
+            Err((status, msg)) => return RpcReply::from_engine_err(status, msg),
+        }
+    };
+    // Run Bulletproofs proving and verification outside the engine write lock.
+    let vtx = match NodeEngine::prove_faucet_shield(&job) {
+        Ok(vtx) => vtx,
+        Err((status, msg)) => {
+            if let Ok(mut guard) = engine.write() {
+                guard.abort_faucet_shield(&job);
+            }
+            return RpcReply::from_engine_err(status, msg);
+        }
+    };
     let result = {
         let Ok(mut guard) = engine.write() else {
             return RpcReply::poisoned_lock();
         };
-        guard.faucet_shield_with_status_deferred(&requester_key, &freq.address, amount)
+        guard.commit_faucet_shield(&requester_key, &job, vtx)
     };
     match result {
         Ok((resp, gossip)) => reply_with_gossip(&resp, gossip),

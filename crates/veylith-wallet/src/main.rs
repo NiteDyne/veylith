@@ -10,7 +10,6 @@ use veylith_crypto::{
     encode_hex, format_stealth_address, AddressNetwork, AssetId, ParsedAddress,
     PaymentDisclosureProof, PaymentUri,
 };
-use veylith_node::DEFAULT_FEE_MOTES;
 use veylith_wallet::{
     build_local_accumulator, build_preferred_private_send_tx, build_shield_from_public_tx,
     build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
@@ -353,6 +352,7 @@ fn run_cli() -> Result<(), String> {
             {
                 eprintln!("privacy notice: {notice}");
             }
+            let fee_motes = client.recommended_fee_motes()?;
             let tx = build_unshield_tx(
                 &mut OsRng,
                 &client,
@@ -360,7 +360,7 @@ fn run_cli() -> Result<(), String> {
                 to_pk,
                 amount_motes,
                 memo_tag,
-                DEFAULT_FEE_MOTES,
+                fee_motes,
             )?;
             let resp = client.submit_tx(&tx)?;
             println!(
@@ -388,6 +388,7 @@ fn run_cli() -> Result<(), String> {
             }
             let sender = store.get_entry(&from)?.transparent_keypair()?;
             let to_pk = store.resolve_transparent_pubkey(&to)?;
+            let fee_motes = client.recommended_fee_motes()?;
             let tx = build_transparent_send_tx(
                 &mut OsRng,
                 &client,
@@ -395,7 +396,7 @@ fn run_cli() -> Result<(), String> {
                 to_pk,
                 amount_motes,
                 memo_tag,
-                DEFAULT_FEE_MOTES,
+                fee_motes,
             )?;
             let resp = client.submit_tx(&tx)?;
             println!(
@@ -429,13 +430,14 @@ fn run_cli() -> Result<(), String> {
             ) {
                 eprintln!("privacy notice: {notice}");
             }
+            let fee_motes = client.recommended_fee_motes()?;
             let tx = build_shield_from_public_tx(
                 &mut OsRng,
                 &client,
                 &sender,
                 &recipient,
                 amount_motes,
-                DEFAULT_FEE_MOTES,
+                fee_motes,
                 &memo,
             )?;
             let resp = client.submit_tx(&tx)?;
@@ -531,13 +533,14 @@ fn run_cli() -> Result<(), String> {
             }
             let sender = store.get_keypair(&from)?;
             let recipient = store.resolve_address(&to)?;
+            let fee_motes = client.recommended_fee_motes()?;
             let tx = build_preferred_private_send_tx(
                 &mut OsRng,
                 &client,
                 &sender,
                 &recipient,
                 amount_motes,
-                DEFAULT_FEE_MOTES,
+                fee_motes,
                 &memo,
             )?;
             let resp = client.submit_tx(&tx)?;

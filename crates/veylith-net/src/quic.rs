@@ -426,6 +426,25 @@ async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<
 const QUIC_MAX_INFLIGHT_OUTBOUND: usize = 64;
 /// Separate smaller outbound QUIC permit pool for unauthenticated PEX peers.
 const QUIC_PEX_MAX_INFLIGHT_OUTBOUND: usize = 16;
+/// Separate smaller outbound QUIC permit pool for `OnionRelay` forwarding so onion ingress cannot starve consensus relays.
+const QUIC_ONION_MAX_INFLIGHT_OUTBOUND: usize = 16;
+/// Maximum consecutive stream-level I/O failures on an open QUIC connection before closing & penalizing.
+const QUIC_MAX_CONSECUTIVE_STREAM_IO_ERRS: u8 = 4;
+
+struct DialGuard<'a> {
+    map: &'a Mutex<HashMap<SocketAddr, Arc<tokio::sync::Notify>>>,
+    key: SocketAddr,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.lock() {
+            g.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
 
 /// Asynchronous `quinn` QUIC transport exposed synchronously to `P2pNode`.
 pub struct QuicTransport {
@@ -436,8 +455,10 @@ pub struct QuicTransport {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     endpoint: quinn::Endpoint,
     conns: Mutex<HashMap<SocketAddr, quinn::Connection>>,
+    dialing_peers: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Notify>>>,
     outbound_permits: Arc<tokio::sync::Semaphore>,
     pex_outbound_permits: Arc<tokio::sync::Semaphore>,
+    onion_outbound_permits: Arc<tokio::sync::Semaphore>,
     worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -501,8 +522,13 @@ impl QuicTransport {
             .local_addr()
             .map_err(|e| NetError::Io(e.to_string()))?;
 
-        let (tx_inbound, rx_inbound) =
-            std_mpsc::sync_channel::<(SocketAddr, WireMessage)>(QUIC_INBOUND_QUEUE_CAP);
+        let (tx_inbound, rx_inbound) = std_mpsc::sync_channel::<(
+            SocketAddr,
+            WireMessage,
+            Arc<std::sync::atomic::AtomicU64>,
+            Arc<std::sync::atomic::AtomicU32>,
+            std::time::Instant,
+        )>(QUIC_INBOUND_QUEUE_CAP);
 
         let pinned_peers = Arc::new(Mutex::new(HashMap::new()));
         let tofu_peers = Arc::new(Mutex::new(TofuCache::default()));
@@ -514,9 +540,13 @@ impl QuicTransport {
             runtime: Mutex::new(Some(runtime)),
             endpoint: endpoint.clone(),
             conns: Mutex::new(HashMap::new()),
+            dialing_peers: Mutex::new(HashMap::new()),
             outbound_permits: Arc::new(tokio::sync::Semaphore::new(QUIC_MAX_INFLIGHT_OUTBOUND)),
             pex_outbound_permits: Arc::new(tokio::sync::Semaphore::new(
                 QUIC_PEX_MAX_INFLIGHT_OUTBOUND,
+            )),
+            onion_outbound_permits: Arc::new(tokio::sync::Semaphore::new(
+                QUIC_ONION_MAX_INFLIGHT_OUTBOUND,
             )),
             worker_handle: Mutex::new(None),
         });
@@ -530,13 +560,20 @@ impl QuicTransport {
                 let outbound = OutboundSender::Quic(dispatch_transport);
                 while !dispatch_shutdown.load(Ordering::Acquire) {
                     match rx_inbound.recv_timeout(Duration::from_millis(50)) {
-                        Ok((peer_addr, msg)) => {
-                            dispatch_inbound_wire_message(
+                        Ok((peer_addr, msg, last_useful_ms, noop_count, conn_start)) => {
+                            if dispatch_inbound_wire_message(
                                 msg,
                                 peer_addr,
                                 &dispatch_inner,
                                 &outbound,
-                            );
+                            ) {
+                                let ms = u64::try_from(conn_start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                last_useful_ms.store(ms, Ordering::Release);
+                                noop_count.store(0, Ordering::Release);
+                            } else {
+                                noop_count.fetch_add(1, Ordering::AcqRel);
+                            }
                         }
                         Err(std_mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
@@ -622,11 +659,21 @@ impl QuicTransport {
                             )
                             .is_err()
                             {
-                                penalize_peer(&conn_inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                                crate::penalize_identity_mismatch(
+                                    &conn_inner,
+                                    &conn_pinned,
+                                    peer_addr,
+                                );
                                 conn.close(4u32.into(), b"unauthenticated_peer");
                                 return;
                             }
-                            let mut last_activity = tokio::time::Instant::now();
+                            let conn_start = std::time::Instant::now();
+                            let last_useful_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                            let noop_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                            let mut consecutive_stream_io_errs = 0u8;
+                            let max_idle_ms =
+                                u64::try_from(crate::MAX_TCP_IDLE_DURATION.as_millis())
+                                    .unwrap_or(30_000);
                             while !conn_shutdown.load(Ordering::Acquire) {
                                 if conn_inner
                                     .lock()
@@ -636,7 +683,13 @@ impl QuicTransport {
                                     conn.close(1u32.into(), b"banned");
                                     break;
                                 }
-                                if last_activity.elapsed() >= crate::MAX_TCP_IDLE_DURATION {
+                                let now_ms = u64::try_from(conn_start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                let last_ms = last_useful_ms.load(Ordering::Acquire);
+                                if now_ms.saturating_sub(last_ms) >= max_idle_ms
+                                    || noop_count.load(Ordering::Acquire)
+                                        >= crate::MAX_CONSECUTIVE_NOOP_FRAMES
+                                {
                                     conn.close(5u32.into(), b"idle_timeout");
                                     break;
                                 }
@@ -652,8 +705,17 @@ impl QuicTransport {
                                 };
                                 match read_quic_frame(recv).await {
                                     Ok(msg) => {
-                                        last_activity = tokio::time::Instant::now();
-                                        if conn_tx.try_send((peer_addr, msg)).is_err() {
+                                        consecutive_stream_io_errs = 0;
+                                        if conn_tx
+                                            .try_send((
+                                                peer_addr,
+                                                msg,
+                                                Arc::clone(&last_useful_ms),
+                                                Arc::clone(&noop_count),
+                                                conn_start,
+                                            ))
+                                            .is_err()
+                                        {
                                             tokio::time::sleep(Duration::from_millis(5)).await;
                                         }
                                     }
@@ -679,6 +741,19 @@ impl QuicTransport {
                                     }
                                     Err(NetError::Io(_)) => {
                                         if conn.close_reason().is_some() {
+                                            break;
+                                        }
+                                        consecutive_stream_io_errs =
+                                            consecutive_stream_io_errs.saturating_add(1);
+                                        if consecutive_stream_io_errs
+                                            >= QUIC_MAX_CONSECUTIVE_STREAM_IO_ERRS
+                                        {
+                                            penalize_peer(
+                                                &conn_inner,
+                                                peer_addr,
+                                                PENALTY_INVALID_PAYLOAD,
+                                            );
+                                            conn.close(6u32.into(), b"stream_io_abuse");
                                             break;
                                         }
                                         continue;
@@ -737,16 +812,20 @@ impl QuicTransport {
             return;
         }
         let norm = canonical_sock_addr(target);
-        let is_protected = self.is_pinned_peer(&norm)
-            || self
-                .inner
-                .lock()
-                .map(|g| g.configured_peers.contains(&norm))
-                .unwrap_or(false);
-        let pool = if is_protected {
-            &self.outbound_permits
+        let pool = if matches!(msg, WireMessage::OnionRelay(_)) {
+            &self.onion_outbound_permits
         } else {
-            &self.pex_outbound_permits
+            let is_protected = self.is_pinned_peer(&norm)
+                || self
+                    .inner
+                    .lock()
+                    .map(|g| g.configured_peers.contains(&norm))
+                    .unwrap_or(false);
+            if is_protected {
+                &self.outbound_permits
+            } else {
+                &self.pex_outbound_permits
+            }
         };
         let Ok(permit) = Arc::clone(pool).try_acquire_owned() else {
             return;
@@ -819,6 +898,55 @@ impl QuicTransport {
             }
         }
 
+        // Coalesce concurrent dials to the same peer so bursts do not stampede remote per-IP caps.
+        let dial_guard = loop {
+            let waiter = {
+                let Ok(mut map) = self.dialing_peers.lock() else {
+                    return Err(NetError::Io(String::from("QUIC dial table poisoned")));
+                };
+                if let Some(existing) = map.get(&cache_key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    map.insert(cache_key, Arc::clone(&notify));
+                    break DialGuard {
+                        map: &self.dialing_peers,
+                        key: cache_key,
+                        notify,
+                    };
+                }
+            };
+            if let Some(notify) = waiter {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(QUIC_CONNECT_TIMEOUT_MS),
+                    notify.notified(),
+                )
+                .await;
+                let now_cached = self.conns.lock().ok().and_then(|mut map| {
+                    let conn = map.get(&cache_key).cloned()?;
+                    if conn.close_reason().is_some() {
+                        map.remove(&cache_key);
+                        None
+                    } else {
+                        Some(conn)
+                    }
+                });
+                if let Some(conn) = now_cached {
+                    let res = write_quic_payload(&conn, payload).await;
+                    if matches!(res, Err(NetError::Timeout)) {
+                        conn.close(0u32.into(), b"write_timeout");
+                        if let Ok(mut map) = self.conns.lock() {
+                            map.remove(&cache_key);
+                        }
+                    }
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.record_dial_result(cache_key, res.is_ok());
+                    }
+                    return res;
+                }
+            }
+        };
+
         let connecting = self
             .endpoint
             .connect(target, "localhost")
@@ -856,12 +984,24 @@ impl QuicTransport {
         if let Ok(mut map) = self.conns.lock() {
             if !map.contains_key(&cache_key) && map.len() >= MAX_KNOWN_PEERS {
                 if let Some(evict) = map.keys().next().copied() {
-                    map.remove(&evict);
+                    if let Some(old_conn) = map.remove(&evict) {
+                        old_conn.close(0u32.into(), b"cache_evict");
+                    }
                 }
             }
-            map.insert(cache_key, conn.clone());
+            if let Some(prev) = map.insert(cache_key, conn.clone()) {
+                prev.close(0u32.into(), b"replaced");
+            }
         }
+        drop(dial_guard);
+
         let res = write_quic_payload(&conn, payload).await;
+        if matches!(res, Err(NetError::Timeout)) {
+            conn.close(0u32.into(), b"write_timeout");
+            if let Ok(mut map) = self.conns.lock() {
+                map.remove(&cache_key);
+            }
+        }
         if let Ok(mut g) = self.inner.lock() {
             g.record_dial_result(cache_key, res.is_ok());
         }

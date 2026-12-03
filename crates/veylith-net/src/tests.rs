@@ -1688,6 +1688,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         pex_cooldown: HashMap::new(),
         pex_last_from: HashMap::new(),
         peer_msg_rate: HashMap::new(),
+        consensus_author_rate: HashMap::new(),
         committee_keys: HashSet::new(),
         bridge_keys: Arc::new(Mutex::new(HashMap::new())),
         router: DandelionRouter::new(1, DandelionConfig::default()),
@@ -1718,6 +1719,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         inner: Arc::clone(&inner),
         inflight_outbound: Arc::new(AtomicUsize::new(0)),
         pex_inflight_outbound: Arc::new(AtomicUsize::new(0)),
+        onion_inflight_outbound: Arc::new(AtomicUsize::new(0)),
     };
     let srv_handle = std::thread::spawn(move || {
         let (sock, peer_addr) = listener.accept().unwrap();
@@ -2188,6 +2190,23 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
     }
     assert!(node.is_banned(&rogue_peer));
     assert!(node.inner.lock().unwrap().received_attestations.is_empty());
+
+    // 5. Empty PeerExchange no-op returns false so it cannot reset connection idle timers.
+    assert!(!dispatch_inbound_wire_message(
+        WireMessage::PeerExchange(vec![]),
+        "198.51.100.55:9001".parse().unwrap(),
+        &node.inner,
+        &node.sender,
+    ));
+
+    // 6. Inbound handshake mismatches from a shared /64 IPv6 prefix with a configured peer never ban it.
+    let cfg_v6: SocketAddr = "[2001:db8:cafe:1::10]:9000".parse().unwrap();
+    let spoof_v6: SocketAddr = "[2001:db8:cafe:1::99]:54321".parse().unwrap();
+    node.set_peers(vec![cfg_v6]);
+    for _ in 0..10 {
+        penalize_identity_mismatch(&node.inner, &node.tcp_pinned_peers, spoof_v6);
+    }
+    assert!(!node.is_banned(&cfg_v6));
 
     node.shutdown();
 }

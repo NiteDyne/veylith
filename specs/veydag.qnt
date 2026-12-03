@@ -130,12 +130,15 @@ module veydag {
 
   // Independent node commit rule for wave anchor at target_round (target_round % WAVE_ROUNDS == 0).
   // Models asynchronous partial views by checking direct wave quorum support over an arbitrary
-  // causally-closed view subset, plus indirect commit of an immediately preceding wave anchor
-  // (`target_round - WAVE_ROUNDS`) when causally supported by >= QUORUM voters.
+  // causally-closed view subset, while prohibiting omission of any uncommitted prior wave anchor
+  // that is indirectly committable inside `view`.
   action commit_anchor_for(is_node_a: bool, target_round: int, view: Set[Header]): bool = {
     val leader = wave_leader(target_round)
     val anchors = view.filter(h => h.round == target_round and h.author == leader)
     val cur_committed = if (is_node_a) committed_a else committed_b
+    val prev_round = target_round - WAVE_ROUNDS
+    val prev_leader = wave_leader(prev_round)
+    val prev_anchors = view.filter(h => h.round == prev_round and h.author == prev_leader)
     if (anchors.size() == 0) {
       all {
         committed_a' = committed_a,
@@ -147,6 +150,10 @@ module veydag {
     } else {
       nondet anchor = anchors.oneOf()
       val next_committed = cur_committed.put(target_round, anchor.id)
+      val skipped_indirect =
+        prev_round >= 0 and
+        not(cur_committed.keys().contains(prev_round)) and
+        prev_anchors.exists(pa => has_indirect_wave_commit(view, prev_round, pa.id, target_round, anchor.id))
       all {
         view.subseteq(headers),
         is_causally_closed(view),
@@ -155,6 +162,7 @@ module veydag {
         target_round + 2 <= MAX_ROUND,
         not(cur_committed.keys().contains(target_round)),
         cur_committed.keys().forall(cr => cr < target_round),
+        not(skipped_indirect),
         has_direct_wave_commit(view, target_round, anchor.id),
         committed_a' = if (is_node_a) next_committed else committed_a,
         committed_b' = if (is_node_a) committed_b else next_committed,
@@ -292,11 +300,21 @@ module veydag {
     })
   }
 
-  // Invariant 7: Two independent nodes never commit conflicting anchors for the same wave round.
+  // Invariant 7: Two independent nodes agree on every committed wave anchor and never diverge on
+  // skipped-wave prefixes up to their common committed horizon.
   val inv_two_node_agreement: bool = {
-    committed_a.keys().intersect(committed_b.keys()).forall(r =>
-      committed_a.get(r) == committed_b.get(r)
-    )
+    val ka = committed_a.keys()
+    val kb = committed_b.keys()
+    val common_ok = ka.intersect(kb).forall(r => committed_a.get(r) == committed_b.get(r))
+    val prefix_ok =
+      if (ka.size() == 0 or kb.size() == 0) true
+      else {
+        val max_a = ka.fold(0, (acc, r) => if (r > acc) r else acc)
+        val max_b = kb.fold(0, (acc, r) => if (r > acc) r else acc)
+        val horizon = if (max_a < max_b) max_a else max_b
+        ka.filter(r => r <= horizon) == kb.filter(r => r <= horizon)
+      }
+    common_ok and prefix_ok
   }
 
   val all_invariants: bool = all {

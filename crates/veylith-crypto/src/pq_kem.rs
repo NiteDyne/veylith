@@ -164,6 +164,20 @@ fn combine_hybrid_shared_secret_into(
     hasher.finalize_into(out);
 }
 
+/// Returns `true` iff `u` is a canonical, non-zero RFC 7748 X25519 u-coordinate (`0 < u < 2^255 - 19`,
+/// with bit 255 cleared). Rejecting non-canonical encodings guarantees 1-to-1 binding between
+/// `MontgomeryPoint` scalar multiplication and raw-byte transcript hashing.
+fn is_canonical_nonzero_x25519_u(bytes: &[u8; X25519_PUBLIC_KEY_LEN]) -> bool {
+    if (bytes[31] & 0x80) != 0 {
+        return false;
+    }
+    let ge_prime = bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed;
+    if ge_prime {
+        return false;
+    }
+    !is_zero_x25519_output_ct(&MontgomeryPoint(*bytes))
+}
+
 /// Validated hybrid X25519 + ML-KEM-768 public key (`x25519_pk[32] || mlkem768_ek[1184]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridKemPublicKey {
@@ -177,7 +191,7 @@ impl HybridKemPublicKey {
         x25519: [u8; X25519_PUBLIC_KEY_LEN],
         mlkem768: [u8; MLKEM768_PUBLIC_KEY_LEN],
     ) -> Result<Self, PqKemError> {
-        if is_zero_x25519_output_ct(&MontgomeryPoint(x25519)) {
+        if !is_canonical_nonzero_x25519_u(&x25519) {
             return Err(PqKemError::InvalidX25519Key);
         }
         ml_kem_768::EncapsKey::try_from_bytes(mlkem768)
@@ -320,7 +334,7 @@ fn deserialize_exact_bytes<'de, D: Deserializer<'de>, const N: usize>(
             Ok(out)
         }
     }
-    deserializer.deserialize_any(ExactBytesVisitor::<N>(label))
+    deserializer.deserialize_seq(ExactBytesVisitor::<N>(label))
 }
 
 impl<'de> Deserialize<'de> for HybridKemPublicKey {
@@ -346,7 +360,7 @@ impl HybridKemCiphertext {
         x25519: [u8; X25519_CIPHERTEXT_LEN],
         mlkem768: [u8; MLKEM768_CIPHERTEXT_LEN],
     ) -> Result<Self, PqKemError> {
-        if is_zero_x25519_output_ct(&MontgomeryPoint(x25519)) {
+        if !is_canonical_nonzero_x25519_u(&x25519) {
             return Err(PqKemError::InvalidX25519Key);
         }
         ml_kem_768::CipherText::try_from_bytes(mlkem768)
@@ -782,4 +796,50 @@ pub fn recover_hybrid_stealth_secret(
     recovered.one_time_spend_sk = *one_time_spend_sk;
     recovered.shared_scalar = *shared_scalar;
     Ok(recovered)
+}
+
+#[cfg(test)]
+mod pass7_tests {
+    use super::*;
+    use crate::DeterministicRng;
+
+    #[test]
+    fn rejects_non_canonical_x25519_u_coordinates_in_pubkey_and_ciphertext() {
+        let mut rng = DeterministicRng::from_seed(7701);
+        let kp = HybridKemKeypair::generate(&mut rng).expect("generate hybrid kem");
+        let pk = kp.public_key();
+        let (_, ct) = pk.encapsulate(&mut rng).expect("encapsulate");
+
+        // Bit 255 set in X25519 public key and ciphertext must be rejected.
+        let mut bad_pk_x = *pk.x25519_bytes();
+        bad_pk_x[31] |= 0x80;
+        assert_eq!(
+            HybridKemPublicKey::from_parts(bad_pk_x, *pk.mlkem768_bytes()),
+            Err(PqKemError::InvalidX25519Key)
+        );
+        let mut bad_ct_x = *ct.x25519_bytes();
+        bad_ct_x[31] |= 0x80;
+        assert_eq!(
+            HybridKemCiphertext::from_parts(bad_ct_x, *ct.mlkem768_bytes()),
+            Err(PqKemError::InvalidX25519Key)
+        );
+
+        // Values in [2^255 - 19, 2^255 - 1] must be rejected.
+        let mut ge_prime = [0xffu8; 32];
+        ge_prime[31] = 0x7f;
+        ge_prime[0] = 0xed; // 2^255 - 19 == 0 mod p
+        assert_eq!(
+            HybridKemPublicKey::from_parts(ge_prime, *pk.mlkem768_bytes()),
+            Err(PqKemError::InvalidX25519Key)
+        );
+        ge_prime[0] = 0xee; // 2^255 - 18 == 1 mod p (non-canonical!)
+        assert_eq!(
+            HybridKemPublicKey::from_parts(ge_prime, *pk.mlkem768_bytes()),
+            Err(PqKemError::InvalidX25519Key)
+        );
+        assert_eq!(
+            HybridKemCiphertext::from_parts(ge_prime, *ct.mlkem768_bytes()),
+            Err(PqKemError::InvalidX25519Key)
+        );
+    }
 }

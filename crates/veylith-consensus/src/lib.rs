@@ -514,6 +514,7 @@ pub struct VeyDag {
     author_round_digests: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
     parent_ref_counts: HashMap<[u8; 32], usize>,
     needed_parents_by_ref: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
+    max_admitted_round: u64,
     pub committed_anchors: Vec<CommittedAnchor>,
     pub committed_rounds: Vec<u64>,
 }
@@ -563,6 +564,7 @@ impl VeyDag {
             author_round_digests: BTreeMap::new(),
             parent_ref_counts: HashMap::new(),
             needed_parents_by_ref: BTreeMap::new(),
+            max_admitted_round: 0,
             committed_anchors: Vec::new(),
             committed_rounds: Vec::new(),
         })
@@ -607,7 +609,45 @@ impl VeyDag {
         self.headers_by_digest.values()
     }
 
-    fn is_needed_parent(&self, round: u64, digest: &[u8; 32]) -> bool {
+    fn prune_illegal_needed_parent_refs(
+        &mut self,
+        parent_round: u64,
+        parent_author: [u8; 32],
+        candidate_digest: [u8; 32],
+    ) {
+        let Some(child_round) = parent_round.checked_add(1) else {
+            return;
+        };
+        let start = (child_round, [0u8; 32]);
+        let end = (child_round, [0xFFu8; 32]);
+        let mut illegal_keys = Vec::new();
+        for (ref_key, parents) in self.needed_parents_by_ref.range(start..=end) {
+            let mut author_hits = 0usize;
+            for p in parents {
+                let matches_author = if *p == candidate_digest {
+                    true
+                } else {
+                    self.headers_by_digest.get(p).is_some_and(|h| {
+                        h.round == parent_round && h.author_burn_commitment == parent_author
+                    })
+                };
+                if matches_author {
+                    author_hits += 1;
+                    if author_hits >= 2 {
+                        // Provably illegal DuplicateParent r+1 header: purge immediately so it
+                        // cannot pin multiple decoys from the same round-r author.
+                        illegal_keys.push(*ref_key);
+                        break;
+                    }
+                }
+            }
+        }
+        for k in illegal_keys {
+            self.needed_parents_by_ref.remove(&k);
+        }
+    }
+
+    fn is_needed_parent(&self, round: u64, parent_author: [u8; 32], digest: &[u8; 32]) -> bool {
         let Some(child_round) = round.checked_add(1) else {
             return false;
         };
@@ -615,7 +655,18 @@ impl VeyDag {
         let end = (child_round, [0xFFu8; 32]);
         self.needed_parents_by_ref
             .range(start..=end)
-            .any(|(_, parents)| parents.contains(digest))
+            .any(|(_, parents)| {
+                if !parents.contains(digest) {
+                    return false;
+                }
+                // A valid round r+1 header can reference at most one parent per round-r author.
+                !parents.iter().any(|p| {
+                    p != digest
+                        && self.headers_by_digest.get(p).is_some_and(|h| {
+                            h.round == round && h.author_burn_commitment == parent_author
+                        })
+                })
+            })
     }
 
     /// Inserts an uncertified header; detects equivocation automatically and returns `SlashEvidence`.
@@ -664,9 +715,10 @@ impl VeyDag {
                 return Err(ConsensusError::UnexpectedGenesisParents);
             }
         } else {
-            if header.parents.len() > MAX_HEADER_PARENTS {
+            let max_parents = MAX_HEADER_PARENTS.min(self.committee.len());
+            if header.parents.len() > max_parents {
                 return Err(ConsensusError::TooManyParents {
-                    max: MAX_HEADER_PARENTS,
+                    max: max_parents,
                     got: header.parents.len(),
                 });
             }
@@ -695,11 +747,13 @@ impl VeyDag {
                 });
             }
             if missing_parent {
-                // Record missing parent digests from the first verified committee-signed header
-                // per (round, author) so referenced round r-1 equivocations are never dropped.
-                self.needed_parents_by_ref
-                    .entry((header.round, header.author_burn_commitment))
-                    .or_insert_with(|| header.parents.clone());
+                // Record missing parent digests only for frontier-adjacent rounds (<= max_admitted_round + 1)
+                // from the first verified committee-signed header per (round, author), bounding memory.
+                if header.round <= self.max_admitted_round.saturating_add(1) {
+                    self.needed_parents_by_ref
+                        .entry((header.round, header.author_burn_commitment))
+                        .or_insert_with(|| header.parents.clone());
+                }
                 return Err(ConsensusError::InvalidParent);
             }
         }
@@ -708,12 +762,16 @@ impl VeyDag {
             return Ok(None);
         }
 
+        // Purge any buffered r+1 entries that illegally cite >= 2 digests from this round-r author.
+        self.prune_illegal_needed_parent_refs(header.round, header.author_burn_commitment, digest);
+
         let key = (header.round, header.author_burn_commitment);
         if let Some(existing) = self.headers.get(&key).cloned() {
             let existing_digest = existing.digest();
             if existing_digest != digest {
                 let stored_len = self.author_round_digests.get(&key).map_or(1, Vec::len);
-                let is_needed = self.is_needed_parent(header.round, &digest);
+                let is_needed =
+                    self.is_needed_parent(header.round, header.author_burn_commitment, &digest);
                 let admit = if stored_len < MAX_HEADERS_PER_AUTHOR_ROUND {
                     true
                 } else if is_needed {
@@ -722,7 +780,11 @@ impl VeyDag {
                             *d != existing_digest
                                 && self.parent_ref_counts.get(d).copied().unwrap_or(0) == 0
                                 && !self.committed_anchors.iter().any(|a| a.digest == *d)
-                                && !self.is_needed_parent(header.round, d)
+                                && !self.is_needed_parent(
+                                    header.round,
+                                    header.author_burn_commitment,
+                                    d,
+                                )
                         })
                     });
                     if let Some(evicted) = evict_digest {
@@ -748,6 +810,8 @@ impl VeyDag {
                     for p in &header.parents {
                         *self.parent_ref_counts.entry(*p).or_insert(0) += 1;
                     }
+                    self.max_admitted_round = self.max_admitted_round.max(header.round);
+                    self.needed_parents_by_ref.remove(&key);
                     self.headers_by_digest.insert(digest, header.clone());
                     self.author_round_digests
                         .entry(key)
@@ -786,6 +850,8 @@ impl VeyDag {
         for p in &header.parents {
             *self.parent_ref_counts.entry(*p).or_insert(0) += 1;
         }
+        self.max_admitted_round = self.max_admitted_round.max(header.round);
+        self.needed_parents_by_ref.remove(&key);
         self.headers_by_digest.insert(digest, header.clone());
         self.headers.insert(key, header);
         self.author_round_digests.insert(key, vec![digest]);
@@ -932,6 +998,8 @@ impl VeyDag {
                     }
                     self.committed_rounds.push(direct.round);
                     self.committed_anchors.push(direct);
+                    self.needed_parents_by_ref
+                        .retain(|(r, _), _| *r > direct.round);
                     break;
                 }
             }
@@ -2297,5 +2365,111 @@ mod tests {
         // Now P1 and P2 both succeed and liveness continues without halt.
         assert!(v0.insert_header(p1).unwrap().is_none());
         assert!(v0.insert_header(p2).unwrap().is_none());
+    }
+
+    #[test]
+    fn byzantine_multi_parent_pinning_and_future_round_prefill_cannot_halt_or_bloat_dag() {
+        let mut rng = DeterministicRng::from_seed(5504);
+        let keys: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let scheds: Vec<_> = keys
+            .iter()
+            .map(|k| k.prepare_epoch(1, 32).unwrap())
+            .collect();
+        let committee: Vec<EpochValidator> = keys
+            .iter()
+            .zip(&scheds)
+            .map(|(k, s)| EpochValidator {
+                burn_commitment: k.burn_commitment,
+                epoch_slope_root: s.epoch_slope_root,
+            })
+            .collect();
+        let mut v0 = VeyDag::new(1, 32, committee).unwrap();
+
+        let make_hdr = |idx: usize, round: u64, parents: Vec<[u8; 32]>, salt: u8| {
+            let batch_root = [salt; 32];
+            let digest = DagHeader::compute_digest(
+                DAG_HEADER_SUITE_V1_TRAPDOOR,
+                1,
+                round,
+                &keys[idx].burn_commitment,
+                &parents,
+                &batch_root,
+            );
+            let sig = keys[idx]
+                .sign_round_header(&scheds[idx], round, digest)
+                .unwrap();
+            DagHeader::new(
+                1,
+                round,
+                keys[idx].burn_commitment,
+                parents,
+                batch_root,
+                sig,
+            )
+        };
+
+        // 1. Future-round orphan headers (round > max_admitted_round + 1) must not bloat needed_parents_by_ref.
+        for r in 2..20u64 {
+            let fake_parents = vec![[r as u8; 32], [(r + 100) as u8; 32], [(r + 200) as u8; 32]];
+            let future_hdr = make_hdr(3, r, fake_parents, r as u8);
+            assert_eq!(
+                v0.insert_header(future_hdr),
+                Err(ConsensusError::InvalidParent)
+            );
+        }
+        assert!(v0.needed_parents_by_ref.is_empty());
+
+        // 2. Byzantine validator attempting to pin >committee.len() or multiple own round-0 decoys via r=1 header.
+        let h_v0_r0 = make_hdr(0, 0, vec![], 0x10);
+        let h_v1_r0 = make_hdr(1, 0, vec![], 0x11);
+        let h_v2_r0 = make_hdr(2, 0, vec![], 0x12);
+        v0.insert_header(h_v0_r0.clone()).unwrap();
+        v0.insert_header(h_v1_r0.clone()).unwrap();
+        v0.insert_header(h_v2_r0.clone()).unwrap();
+
+        let decoys: Vec<DagHeader> = (0..8u8).map(|i| make_hdr(3, 0, vec![], 0x50 + i)).collect();
+        // > committee.len() parents rejected with TooManyParents immediately.
+        let oversized_pin = make_hdr(
+            3,
+            1,
+            decoys.iter().take(5).map(DagHeader::digest).collect(),
+            0x70,
+        );
+        assert!(matches!(
+            v0.insert_header(oversized_pin),
+            Err(ConsensusError::TooManyParents { .. })
+        ));
+        // Even a 4-parent illegal DuplicateParent r=1 header citing 4 of B's own decoys is purged once >=2 arrive.
+        let dup_author_pin = make_hdr(
+            3,
+            1,
+            decoys.iter().take(4).map(DagHeader::digest).collect(),
+            0x71,
+        );
+        assert_eq!(
+            v0.insert_header(dup_author_pin),
+            Err(ConsensusError::InvalidParent)
+        );
+        for d in &decoys {
+            let _ = v0.insert_header(d.clone()).unwrap();
+        }
+        assert!(v0.needed_parents_by_ref.is_empty());
+
+        // Honest v1 references H_real; v0 must evict an unpinned decoy and admit H_real + P1.
+        let h_real = make_hdr(3, 0, vec![], 0x99);
+        let p1 = make_hdr(
+            1,
+            1,
+            vec![h_v0_r0.digest(), h_v1_r0.digest(), h_real.digest()],
+            0x21,
+        );
+        assert_eq!(
+            v0.insert_header(p1.clone()),
+            Err(ConsensusError::InvalidParent)
+        );
+        assert!(v0.insert_header(h_real).unwrap().is_some());
+        assert!(v0.insert_header(p1).unwrap().is_none());
     }
 }

@@ -90,16 +90,24 @@ const MAX_PEX_COOLDOWN_ENTRIES: usize = 512;
 const MAX_ONION_REPLAY_TAGS: usize = 32_768;
 /// Maximum concurrent non-blocking outbound TCP/ObfsBridge relay workers reserved for configured/pinned peers.
 const MAX_TCP_INFLIGHT_OUTBOUND: usize = 64;
+/// Outbound worker slots reserved exclusively for consensus frames (`DagHeaderBroadcast` / `CheckpointAttest`).
+const CONSENSUS_RESERVED_OUTBOUND_SLOTS: usize = 16;
 /// Separate smaller outbound TCP/ObfsBridge worker pool for unauthenticated PEX peers.
 const MAX_PEX_INFLIGHT_OUTBOUND: usize = 16;
+/// Separate smaller outbound TCP/ObfsBridge worker pool for `OnionRelay` forwarding.
+const MAX_ONION_INFLIGHT_OUTBOUND: usize = 16;
 /// Consecutive dial/timeout failures before an unauthenticated PEX peer is evicted.
 const MAX_PEX_CONSECUTIVE_FAILURES: u8 = 3;
-/// Sliding window duration for per-peer inbound manifest and onion-exit rate limits.
+/// Maximum consecutive duplicate/no-op/rate-limited frames permitted on an inbound connection before teardown.
+pub(crate) const MAX_CONSECUTIVE_NOOP_FRAMES: u32 = 64;
+/// Sliding window duration for per-peer inbound manifest, onion, and consensus rate limits.
 const PEER_MSG_RATE_WINDOW: Duration = Duration::from_secs(10);
 /// Maximum `BatchManifest` frames accepted per peer IP within `PEER_MSG_RATE_WINDOW`.
 const MAX_MANIFESTS_PER_PEER_WINDOW: u32 = 32;
-/// Maximum `OnionRelay` exit tx verifications accepted per peer IP within `PEER_MSG_RATE_WINDOW`.
-const MAX_ONION_EXITS_PER_PEER_WINDOW: u32 = 32;
+/// Maximum `OnionRelay` packets peeled per peer IP within `PEER_MSG_RATE_WINDOW`.
+const MAX_ONION_RELAYS_PER_PEER_WINDOW: u32 = 32;
+/// Maximum consensus frames (`DagHeaderBroadcast` + `CheckpointAttest`) accepted per validator author per window.
+const MAX_CONSENSUS_MSGS_PER_AUTHOR_WINDOW: u32 = 128;
 
 /// Typed errors returned by P2P framing, pre-verification, and reputation gates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +155,7 @@ pub(crate) struct NodeInner {
     pex_cooldown: HashMap<SocketAddr, Instant>,
     pex_last_from: HashMap<IpAddr, Instant>,
     peer_msg_rate: HashMap<IpAddr, (Instant, u32, u32)>,
+    consensus_author_rate: HashMap<[u8; 32], (Instant, u32)>,
     committee_keys: HashSet<[u8; 32]>,
     bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
     router: DandelionRouter,
@@ -333,7 +342,7 @@ impl NodeInner {
             *entry = (now, 0, 0);
         }
         if is_onion_exit {
-            if entry.2 >= MAX_ONION_EXITS_PER_PEER_WINDOW {
+            if entry.2 >= MAX_ONION_RELAYS_PER_PEER_WINDOW {
                 return false;
             }
             entry.2 += 1;
@@ -343,6 +352,30 @@ impl NodeInner {
             }
             entry.1 += 1;
         }
+        true
+    }
+
+    fn allow_consensus_author_rate(&mut self, author: [u8; 32]) -> bool {
+        let now = Instant::now();
+        if !self.consensus_author_rate.contains_key(&author)
+            && self.consensus_author_rate.len() >= MAX_PEX_COOLDOWN_ENTRIES
+        {
+            self.consensus_author_rate
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < PEER_MSG_RATE_WINDOW);
+            if self.consensus_author_rate.len() >= MAX_PEX_COOLDOWN_ENTRIES {
+                if let Some(evict) = self.consensus_author_rate.keys().next().copied() {
+                    self.consensus_author_rate.remove(&evict);
+                }
+            }
+        }
+        let entry = self.consensus_author_rate.entry(author).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= PEER_MSG_RATE_WINDOW {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_CONSENSUS_MSGS_PER_AUTHOR_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
         true
     }
 
@@ -494,15 +527,37 @@ pub(crate) fn penalize_identity_mismatch(
     target: SocketAddr,
 ) {
     let norm = canonical_sock_addr(target);
+    let target_bucket = conn_rate_limit_ip(norm.ip());
     let is_pinned = pinned_peers
         .lock()
-        .map(|m| m.contains_key(&norm))
+        .map(|m| {
+            m.contains_key(&norm)
+                || (!is_loopback_ip(&target_bucket)
+                    && m.keys()
+                        .any(|k| conn_rate_limit_ip(k.ip()) == target_bucket))
+        })
         .unwrap_or(false);
     if let Ok(mut guard) = inner.lock() {
-        let protected = is_pinned || guard.configured_peers.contains(&norm);
+        let is_bridge = guard
+            .bridge_keys
+            .lock()
+            .map(|m| {
+                m.contains_key(&norm)
+                    || (!is_loopback_ip(&target_bucket)
+                        && m.keys()
+                            .any(|k| conn_rate_limit_ip(k.ip()) == target_bucket))
+            })
+            .unwrap_or(false);
+        let is_configured = guard.configured_peers.contains(&norm)
+            || (!is_loopback_ip(&target_bucket)
+                && guard
+                    .configured_peers
+                    .iter()
+                    .any(|p| conn_rate_limit_ip(p.ip()) == target_bucket));
+        let protected = is_pinned || is_bridge || is_configured;
         if protected {
-            // Record negative score telemetry without permanently self-banning a configured/pinned peer
-            // during a transient MitM or key rotation.
+            // Record negative score telemetry without permanently banning a configured/pinned peer
+            // or its shared NAT IPv4 / IPv6 /64 prefix on transient MitM, key rotation, or spoofed handshakes.
             guard.peer_table.adjust_with_floor(
                 target,
                 PENALTY_INVALID_PAYLOAD,
@@ -523,6 +578,7 @@ pub(crate) enum OutboundSender {
         inner: Arc<Mutex<NodeInner>>,
         inflight_outbound: Arc<AtomicUsize>,
         pex_inflight_outbound: Arc<AtomicUsize>,
+        onion_inflight_outbound: Arc<AtomicUsize>,
     },
     Quic(Arc<quic::QuicTransport>),
     ObfsBridge {
@@ -530,6 +586,7 @@ pub(crate) enum OutboundSender {
         inner: Arc<Mutex<NodeInner>>,
         inflight_outbound: Arc<AtomicUsize>,
         pex_inflight_outbound: Arc<AtomicUsize>,
+        onion_inflight_outbound: Arc<AtomicUsize>,
     },
 }
 
@@ -625,6 +682,11 @@ impl OutboundSender {
     }
 
     pub(crate) fn relay_wire(&self, target: &SocketAddr, msg: &WireMessage) {
+        let is_consensus = matches!(
+            msg,
+            WireMessage::DagHeaderBroadcast(_) | WireMessage::CheckpointAttest(_)
+        );
+        let is_onion = matches!(msg, WireMessage::OnionRelay(_));
         match self {
             Self::Quic(q) => q.send_wire_nonblocking(*target, msg),
             Self::Tcp {
@@ -632,21 +694,31 @@ impl OutboundSender {
                 inner,
                 inflight_outbound,
                 pex_inflight_outbound,
+                onion_inflight_outbound,
                 ..
             } => {
-                let norm = canonical_sock_addr(*target);
-                let is_protected = pinned_peers
-                    .lock()
-                    .map(|m| m.contains_key(&norm))
-                    .unwrap_or(false)
-                    || inner
-                        .lock()
-                        .map(|g| g.configured_peers.contains(&norm))
-                        .unwrap_or(false);
-                let (pool, limit) = if is_protected {
-                    (inflight_outbound, MAX_TCP_INFLIGHT_OUTBOUND)
+                let (pool, limit) = if is_onion {
+                    (onion_inflight_outbound, MAX_ONION_INFLIGHT_OUTBOUND)
                 } else {
-                    (pex_inflight_outbound, MAX_PEX_INFLIGHT_OUTBOUND)
+                    let norm = canonical_sock_addr(*target);
+                    let is_protected = pinned_peers
+                        .lock()
+                        .map(|m| m.contains_key(&norm))
+                        .unwrap_or(false)
+                        || inner
+                            .lock()
+                            .map(|g| g.configured_peers.contains(&norm))
+                            .unwrap_or(false);
+                    if is_protected {
+                        let cap = if is_consensus {
+                            MAX_TCP_INFLIGHT_OUTBOUND
+                        } else {
+                            MAX_TCP_INFLIGHT_OUTBOUND - CONSENSUS_RESERVED_OUTBOUND_SLOTS
+                        };
+                        (inflight_outbound, cap)
+                    } else {
+                        (pex_inflight_outbound, MAX_PEX_INFLIGHT_OUTBOUND)
+                    }
                 };
                 let Some(slot_guard) = try_acquire_outbound_slot(pool, limit) else {
                     return;
@@ -666,20 +738,30 @@ impl OutboundSender {
                 inner,
                 inflight_outbound,
                 pex_inflight_outbound,
+                onion_inflight_outbound,
             } => {
-                let norm = canonical_sock_addr(*target);
-                let is_protected = bridge_keys
-                    .lock()
-                    .map(|m| m.contains_key(&norm))
-                    .unwrap_or(false)
-                    || inner
-                        .lock()
-                        .map(|g| g.configured_peers.contains(&norm))
-                        .unwrap_or(false);
-                let (pool, limit) = if is_protected {
-                    (inflight_outbound, MAX_TCP_INFLIGHT_OUTBOUND)
+                let (pool, limit) = if is_onion {
+                    (onion_inflight_outbound, MAX_ONION_INFLIGHT_OUTBOUND)
                 } else {
-                    (pex_inflight_outbound, MAX_PEX_INFLIGHT_OUTBOUND)
+                    let norm = canonical_sock_addr(*target);
+                    let is_protected = bridge_keys
+                        .lock()
+                        .map(|m| m.contains_key(&norm))
+                        .unwrap_or(false)
+                        || inner
+                            .lock()
+                            .map(|g| g.configured_peers.contains(&norm))
+                            .unwrap_or(false);
+                    if is_protected {
+                        let cap = if is_consensus {
+                            MAX_TCP_INFLIGHT_OUTBOUND
+                        } else {
+                            MAX_TCP_INFLIGHT_OUTBOUND - CONSENSUS_RESERVED_OUTBOUND_SLOTS
+                        };
+                        (inflight_outbound, cap)
+                    } else {
+                        (pex_inflight_outbound, MAX_PEX_INFLIGHT_OUTBOUND)
+                    }
                 };
                 let Some(slot_guard) = try_acquire_outbound_slot(pool, limit) else {
                     return;
@@ -775,6 +857,7 @@ impl P2pNode {
             pex_cooldown: HashMap::new(),
             pex_last_from: HashMap::new(),
             peer_msg_rate: HashMap::new(),
+            consensus_author_rate: HashMap::new(),
             committee_keys: HashSet::new(),
             bridge_keys: Arc::clone(&bridge_keys),
             router: DandelionRouter::new(seed, config),
@@ -799,6 +882,7 @@ impl P2pNode {
 
         let inflight_outbound = Arc::new(AtomicUsize::new(0));
         let pex_inflight_outbound = Arc::new(AtomicUsize::new(0));
+        let onion_inflight_outbound = Arc::new(AtomicUsize::new(0));
         let (local_addr, sender, quic, accept_handle) = match transport {
             P2pTransport::Tcp => {
                 let sender = OutboundSender::Tcp {
@@ -808,6 +892,7 @@ impl P2pNode {
                     inner: Arc::clone(&inner),
                     inflight_outbound: Arc::clone(&inflight_outbound),
                     pex_inflight_outbound: Arc::clone(&pex_inflight_outbound),
+                    onion_inflight_outbound: Arc::clone(&onion_inflight_outbound),
                 };
                 let (local_addr, handle) = spawn_tcp_accept_loop(
                     bind_addr,
@@ -825,6 +910,7 @@ impl P2pNode {
                     inner: Arc::clone(&inner),
                     inflight_outbound: Arc::clone(&inflight_outbound),
                     pex_inflight_outbound: Arc::clone(&pex_inflight_outbound),
+                    onion_inflight_outbound: Arc::clone(&onion_inflight_outbound),
                 };
                 let (local_addr, handle) = spawn_tcp_accept_loop(
                     bind_addr,
@@ -1463,37 +1549,38 @@ fn forward_stem_or_fluff(
     }
 }
 
+/// Dispatches one verified inbound wire message, returning `true` iff it was novel and accepted.
 pub(crate) fn dispatch_inbound_wire_message(
     msg: WireMessage,
     peer_addr: SocketAddr,
     inner: &Arc<Mutex<NodeInner>>,
     sender: &OutboundSender,
-) {
+) -> bool {
     match msg {
         WireMessage::TxStem(tx_box) => {
             let tx = *tx_box;
             let Ok(digest) = PreVerifyGate::tx_digest(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             if inner
                 .lock()
                 .map(|g| g.gate.has_seen(&digest))
                 .unwrap_or(false)
             {
-                return;
+                return false;
             }
             let Ok(verified_digest) = PreVerifyGate::preverify_tx(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             let forward = {
                 let Ok(mut guard) = inner.lock() else {
-                    return;
+                    return false;
                 };
                 guard.stem_hops_seen = guard.stem_hops_seen.saturating_add(1);
                 if !guard.gate.record_seen(verified_digest) {
-                    return;
+                    return false;
                 }
                 guard.push_tx(tx.clone());
                 let epoch = guard.epoch;
@@ -1518,27 +1605,28 @@ pub(crate) fn dispatch_inbound_wire_message(
                 }
             };
             forward_stem_or_fluff(verified_digest, &tx, forward, inner, sender, true);
+            true
         }
         WireMessage::TxFluff(tx_box) => {
             let tx = *tx_box;
             let Ok(digest) = PreVerifyGate::tx_digest(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             if inner
                 .lock()
                 .map(|g| g.gate.has_seen(&digest) && g.fluffed_digests.contains(&digest))
                 .unwrap_or(false)
             {
-                return;
+                return false;
             }
             let Ok(verified_digest) = PreVerifyGate::preverify_tx(&tx) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             let relay_peers = {
                 let Ok(mut guard) = inner.lock() else {
-                    return;
+                    return false;
                 };
                 guard.router.clear_embargo(&verified_digest);
                 if guard.gate.record_seen(verified_digest) {
@@ -1554,35 +1642,45 @@ pub(crate) fn dispatch_inbound_wire_message(
             };
             if let Some(peers) = relay_peers {
                 sender.broadcast_fluff(&peers, &tx);
+                true
+            } else {
+                false
             }
         }
         WireMessage::DagHeaderBroadcast(hdr_box) => {
             let hdr = *hdr_box;
             let pre_digest = hdr.digest();
-            let (already_seen, committee_rejected) = inner
+            let (already_seen, committee_rejected, epoch_out_of_window, rate_ok) = inner
                 .lock()
-                .map(|g| {
-                    (
-                        g.gate.has_seen(&pre_digest),
-                        !g.committee_keys.is_empty()
-                            && !g.committee_keys.contains(&hdr.author_burn_commitment),
-                    )
+                .map(|mut g| {
+                    let seen = g.gate.has_seen(&pre_digest);
+                    let has_committee = !g.committee_keys.is_empty();
+                    let bad_comm =
+                        has_committee && !g.committee_keys.contains(&hdr.author_burn_commitment);
+                    let bad_epoch = has_committee
+                        && (hdr.epoch < g.epoch || hdr.epoch > g.epoch.saturating_add(1));
+                    let rate = if !seen && !bad_comm && !bad_epoch {
+                        g.allow_consensus_author_rate(hdr.author_burn_commitment)
+                    } else {
+                        true
+                    };
+                    (seen, bad_comm, bad_epoch, rate)
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false, false));
             if committee_rejected {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             }
-            if already_seen {
-                return;
+            if already_seen || epoch_out_of_window || !rate_ok {
+                return false;
             }
             let Ok(digest) = PreVerifyGate::preverify_header(&hdr) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             let relay_peers = {
                 let Ok(mut guard) = inner.lock() else {
-                    return;
+                    return false;
                 };
                 if !guard.gate.record_seen(digest) {
                     None
@@ -1602,18 +1700,26 @@ pub(crate) fn dispatch_inbound_wire_message(
                 for peer in peers {
                     sender.relay_wire(&peer, &out);
                 }
+                true
+            } else {
+                false
             }
         }
         WireMessage::PeerExchange(addrs) => {
             if addrs.len() > MAX_PEX_PEERS {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
+            }
+            if addrs.is_empty() {
+                return false;
             }
             if let Ok(mut guard) = inner.lock() {
                 if !guard.allow_pex_from(peer_addr) {
-                    return;
+                    return false;
                 }
-                guard.add_discovered_peers(addrs);
+                guard.add_discovered_peers(addrs) > 0
+            } else {
+                false
             }
         }
         WireMessage::BatchManifest {
@@ -1625,12 +1731,12 @@ pub(crate) fn dispatch_inbound_wire_message(
                 || compute_batch_root(&tx_digests) != batch_root
             {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             }
             let seen_key = manifest_seen_key(batch_root);
             let relay_peers = {
                 let Ok(mut guard) = inner.lock() else {
-                    return;
+                    return false;
                 };
                 if guard.gate.has_seen(&seen_key)
                     || !guard.allow_peer_msg_rate(peer_addr, false)
@@ -1656,22 +1762,30 @@ pub(crate) fn dispatch_inbound_wire_message(
                 for peer in peers {
                     sender.relay_wire(&peer, &out);
                 }
+                true
+            } else {
+                false
             }
         }
         WireMessage::OnionRelay(pkt_box) => {
-            let (onion_key, local_addr, bridge_keys) = {
-                let Ok(guard) = inner.lock() else {
-                    return;
+            let (onion_key, local_addr, bridge_keys, rate_ok) = {
+                let Ok(mut guard) = inner.lock() else {
+                    return false;
                 };
+                let ok = guard.allow_peer_msg_rate(peer_addr, true);
                 (
                     guard.onion_key.clone(),
                     guard.local_addr,
                     Arc::clone(&guard.bridge_keys),
+                    ok,
                 )
             };
+            if !rate_ok {
+                return false;
+            }
             let Ok(peel_result) = peel_onion_packet(&onion_key, &pkt_box) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             let replay_tag = match &peel_result {
                 OnionPeelResult::Forward { replay_tag, .. }
@@ -1683,14 +1797,14 @@ pub(crate) fn dispatch_inbound_wire_message(
                 .unwrap_or(false);
             if !fresh_tag {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             }
             match peel_result {
                 OnionPeelResult::Forward {
                     next_addr, packet, ..
                 } => {
                     let Ok(next_sock) = next_addr.parse::<SocketAddr>() else {
-                        return;
+                        return false;
                     };
                     let tcp_pins_ref = match sender {
                         OutboundSender::Tcp { pinned_peers, .. } => Some(pinned_peers.as_ref()),
@@ -1711,64 +1825,65 @@ pub(crate) fn dispatch_inbound_wire_message(
                             &next_sock,
                         )
                     {
-                        return;
+                        return false;
                     }
                     sender.relay_wire(&next_sock, &WireMessage::OnionRelay(packet));
+                    true
                 }
                 OnionPeelResult::Exit { payload, .. } => {
-                    let rate_ok = inner
-                        .lock()
-                        .map(|mut g| g.allow_peer_msg_rate(peer_addr, true))
-                        .unwrap_or(false);
-                    if !rate_ok {
-                        return;
-                    }
                     let Ok(tx) = VeyTx::decode_binary(&payload) else {
-                        return;
+                        return false;
                     };
                     let Ok(pre_digest) = PreVerifyGate::tx_digest(&tx) else {
-                        return;
+                        return false;
                     };
                     if inner
                         .lock()
                         .map(|g| g.gate.has_seen(&pre_digest))
                         .unwrap_or(false)
                     {
-                        return;
+                        return false;
                     }
                     let Ok(digest) = PreVerifyGate::preverify_tx(&tx) else {
-                        return;
+                        return false;
                     };
-                    let _ = dispatch_origin_tx(digest, tx, inner, sender, true);
+                    dispatch_origin_tx(digest, tx, inner, sender, true).is_ok()
                 }
             }
         }
         WireMessage::CheckpointAttest(att) => {
             let pre_key = PreVerifyGate::checkpoint_attestation_key(&att);
-            let (already_seen, committee_rejected) = inner
+            let (already_seen, committee_rejected, epoch_out_of_window, rate_ok) = inner
                 .lock()
-                .map(|g| {
-                    (
-                        g.gate.has_seen(&pre_key),
-                        !g.committee_keys.is_empty()
-                            && !g.committee_keys.contains(&att.validator_burn_commitment),
-                    )
+                .map(|mut g| {
+                    let seen = g.gate.has_seen(&pre_key);
+                    let has_committee = !g.committee_keys.is_empty();
+                    let bad_comm =
+                        has_committee && !g.committee_keys.contains(&att.validator_burn_commitment);
+                    let bad_epoch = has_committee
+                        && (att.epoch < g.epoch || att.epoch > g.epoch.saturating_add(1));
+                    let rate = if !seen && !bad_comm && !bad_epoch {
+                        g.allow_consensus_author_rate(att.validator_burn_commitment)
+                    } else {
+                        true
+                    };
+                    (seen, bad_comm, bad_epoch, rate)
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false, false));
             if committee_rejected {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             }
-            if already_seen {
-                return;
+            if already_seen || epoch_out_of_window || !rate_ok {
+                return false;
             }
             let Ok(key) = PreVerifyGate::preverify_checkpoint_attestation(&att) else {
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
-                return;
+                return false;
             };
             let relay_peers = {
                 let Ok(mut guard) = inner.lock() else {
-                    return;
+                    return false;
                 };
                 if !guard.gate.record_seen(key) {
                     None
@@ -1788,6 +1903,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                 for peer in peers {
                     sender.relay_wire(&peer, &out);
                 }
+                true
+            } else {
+                false
             }
         }
     }
@@ -1963,9 +2081,21 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
     };
     let mut encrypted = match accepted {
         Ok(s) => s,
-        Err(
-            NetError::Serialization(_) | NetError::InvalidHeader(_) | NetError::InvalidHandshake,
-        ) => {
+        Err(NetError::InvalidHandshake) => {
+            match &sender {
+                OutboundSender::Tcp { pinned_peers, .. } => {
+                    penalize_identity_mismatch(&inner, pinned_peers, peer_addr);
+                }
+                OutboundSender::ObfsBridge { bridge_keys, .. } => {
+                    penalize_identity_mismatch(&inner, bridge_keys, peer_addr);
+                }
+                OutboundSender::Quic(_) => {
+                    penalize_peer(&inner, peer_addr, PENALTY_INVALID_PAYLOAD);
+                }
+            }
+            return;
+        }
+        Err(NetError::Serialization(_) | NetError::InvalidHeader(_)) => {
             penalize_peer(&inner, peer_addr, PENALTY_INVALID_PAYLOAD);
             return;
         }
@@ -1973,6 +2103,7 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
     };
     let mut last_activity = Instant::now();
     let mut consecutive_timeouts = 0usize;
+    let mut consecutive_noops = 0u32;
     while !shutdown.load(Ordering::Acquire) {
         if inner
             .lock()
@@ -1981,10 +2112,14 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
         {
             break;
         }
+        if last_activity.elapsed() >= idle_timeout
+            || consecutive_noops >= MAX_CONSECUTIVE_NOOP_FRAMES
+        {
+            break;
+        }
 
         let msg = match encrypted.read_msg() {
             Ok(m) => {
-                last_activity = Instant::now();
                 consecutive_timeouts = 0;
                 m
             }
@@ -2009,6 +2144,11 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
             Err(_) => break,
         };
 
-        dispatch_inbound_wire_message(msg, peer_addr, &inner, &sender);
+        if dispatch_inbound_wire_message(msg, peer_addr, &inner, &sender) {
+            last_activity = Instant::now();
+            consecutive_noops = 0;
+        } else {
+            consecutive_noops = consecutive_noops.saturating_add(1);
+        }
     }
 }

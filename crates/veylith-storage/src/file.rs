@@ -100,6 +100,17 @@ impl FileLedgerStore {
         self.dir.join(CONSENSUS_STATE_FILE_NAME)
     }
 
+    #[cfg(unix)]
+    fn sync_dir(&self) -> Result<(), StorageError> {
+        let dir = fs::File::open(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        dir.sync_all().map_err(|e| StorageError::Io(e.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn sync_dir(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     fn write_atomic_private(
         &self,
         final_path: &Path,
@@ -109,7 +120,10 @@ impl FileLedgerStore {
     ) -> Result<(), StorageError> {
         fs::create_dir_all(&self.dir).map_err(|e| StorageError::Io(e.to_string()))?;
         let tmp_path = self.dir.join(tmp_name);
+        #[cfg(not(unix))]
         let bak_path = self.dir.join(bak_name);
+        #[cfg(unix)]
+        let _ = bak_name;
 
         {
             let mut opts = OpenOptions::new();
@@ -128,20 +142,29 @@ impl FileLedgerStore {
             }
         }
 
-        if final_path.exists() {
-            if bak_path.exists() {
-                fs::remove_file(&bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
-            }
-            fs::rename(final_path, &bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            fs::rename(&tmp_path, final_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            self.sync_dir()?;
         }
-        if let Err(err) = fs::rename(&tmp_path, final_path) {
-            if bak_path.exists() {
-                let _ = fs::rename(&bak_path, final_path);
+
+        #[cfg(not(unix))]
+        {
+            if final_path.exists() {
+                if bak_path.exists() {
+                    fs::remove_file(&bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
+                }
+                fs::rename(final_path, &bak_path).map_err(|e| StorageError::Io(e.to_string()))?;
             }
-            return Err(StorageError::Io(err.to_string()));
-        }
-        if bak_path.exists() {
-            let _ = fs::remove_file(&bak_path);
+            if let Err(err) = fs::rename(&tmp_path, final_path) {
+                if bak_path.exists() {
+                    let _ = fs::rename(&bak_path, final_path);
+                }
+                return Err(StorageError::Io(err.to_string()));
+            }
+            if bak_path.exists() {
+                let _ = fs::remove_file(&bak_path);
+            }
         }
         Ok(())
     }
@@ -245,6 +268,8 @@ impl FileLedgerStore {
         frame.extend_from_slice(&p2_root);
         frame.extend_from_slice(&payload_bytes);
 
+        let wal_path = self.wal_file_path();
+        let wal_existed = wal_path.exists();
         {
             let mut opts = OpenOptions::new();
             opts.create(true).append(true);
@@ -254,11 +279,14 @@ impl FileLedgerStore {
                 opts.mode(0o600);
             }
             let mut wal = opts
-                .open(self.wal_file_path())
+                .open(&wal_path)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
             wal.write_all(&frame)
                 .and_then(|_| wal.sync_data())
                 .map_err(|e| StorageError::Io(e.to_string()))?;
+        }
+        if !wal_existed {
+            self.sync_dir()?;
         }
 
         let wal_weight = txs.len().max(1);

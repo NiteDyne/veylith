@@ -19,11 +19,22 @@ use veylith_node::{
 use veylith_wallet::{verify_disclosure_via_node, RpcClient};
 
 const EMBEDDED_EXPLORER_HTML: &str = include_str!("explorer.html");
-const MAX_EXPLORER_BODY_BYTES: usize = 256 * 1024;
+const MAX_EXPLORER_BODY_BYTES: usize = 32 * 1024;
+const MAX_DISCLOSURE_BODY_BYTES: usize = 32 * 1024;
+const MAX_EXPLORER_GET_BODY_BYTES: usize = 16 * 1024;
 const EXPLORER_RATE_WINDOW: Duration = Duration::from_secs(60);
 const EXPLORER_VERIFY_MAX_REQS: usize = 30;
+const EXPLORER_VERIFY_GLOBAL_MAX_REQS: usize = 50;
 const EXPLORER_LOOKUP_MAX_REQS: usize = 120;
 const EXPLORER_MAX_RATE_IPS: usize = 4_096;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(1);
+
+fn explorer_route_max_body_bytes(path: &str) -> usize {
+    match path {
+        "/api/verify_disclosure" => MAX_DISCLOSURE_BODY_BYTES,
+        _ => MAX_EXPLORER_GET_BODY_BYTES,
+    }
+}
 
 struct ExplorerIpLimiter {
     window: Duration,
@@ -89,18 +100,21 @@ fn explorer_requester_key(req: &http::HttpRequest) -> String {
         .unwrap_or_else(|| String::from("local"))
 }
 
+type CachedResult<T> = Mutex<Option<(Instant, Result<T, String>)>>;
+
 /// TTL-cached read-only proxy state backed by an upstream `veylith-node`.
 pub struct ExplorerProxy {
     client: RpcClient,
     cache_ttl: Duration,
-    state_cache: Mutex<Option<(Instant, NodeStateResponse)>>,
-    notes_cache: Mutex<Option<(Instant, NotesResponse)>>,
-    health_cache: Mutex<Option<(Instant, HealthResponse)>>,
+    state_cache: CachedResult<NodeStateResponse>,
+    notes_cache: CachedResult<NotesResponse>,
+    health_cache: CachedResult<HealthResponse>,
     state_refresh_lock: Mutex<()>,
     notes_refresh_lock: Mutex<()>,
     health_refresh_lock: Mutex<()>,
     lookup_limiter: Mutex<ExplorerIpLimiter>,
     verify_limiter: Mutex<ExplorerIpLimiter>,
+    global_verify_limiter: Mutex<(Instant, usize)>,
 }
 
 impl ExplorerProxy {
@@ -128,6 +142,7 @@ impl ExplorerProxy {
                 EXPLORER_RATE_WINDOW,
                 EXPLORER_VERIFY_MAX_REQS,
             )),
+            global_verify_limiter: Mutex::new((Instant::now(), 0)),
         }
     }
 
@@ -140,6 +155,23 @@ impl ExplorerProxy {
     }
 
     fn check_verify_rate(&self, ip: &str) -> Result<(), u64> {
+        {
+            let mut global = match self.global_verify_limiter.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if global.0.elapsed() >= EXPLORER_RATE_WINDOW {
+                *global = (Instant::now(), 0);
+            }
+            if global.1 >= EXPLORER_VERIFY_GLOBAL_MAX_REQS {
+                let wait = EXPLORER_RATE_WINDOW
+                    .saturating_sub(global.0.elapsed())
+                    .as_secs()
+                    .max(1);
+                return Err(wait);
+            }
+            global.1 = global.1.saturating_add(1);
+        }
         let mut guard = match self.verify_limiter.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -148,7 +180,7 @@ impl ExplorerProxy {
     }
 
     fn cached_fetch<T: Clone>(
-        cache: &Mutex<Option<(Instant, T)>>,
+        cache: &CachedResult<T>,
         refresh_lock: &Mutex<()>,
         ttl: Duration,
         fetch: impl FnOnce() -> Result<T, String>,
@@ -156,15 +188,20 @@ impl ExplorerProxy {
         if ttl.is_zero() {
             return fetch();
         }
+        let err_ttl = ttl.min(NEGATIVE_CACHE_TTL);
+        let check_cached =
+            |guard: &Option<(Instant, Result<T, String>)>| -> Option<Result<T, String>> {
+                let (ts, res) = guard.as_ref()?;
+                let limit = if res.is_ok() { ttl } else { err_ttl };
+                (ts.elapsed() < limit).then(|| res.clone())
+            };
         {
             let guard = match cache.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if let Some((ts, ref val)) = *guard {
-                if ts.elapsed() < ttl {
-                    return Ok(val.clone());
-                }
+            if let Some(cached) = check_cached(&guard) {
+                return cached;
             }
         }
         // Single-flight refresh lock prevents thundering-herd upstream stampedes on TTL expiry.
@@ -177,19 +214,17 @@ impl ExplorerProxy {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if let Some((ts, ref val)) = *guard {
-                if ts.elapsed() < ttl {
-                    return Ok(val.clone());
-                }
+            if let Some(cached) = check_cached(&guard) {
+                return cached;
             }
         }
-        let fresh = fetch()?;
+        let fresh = fetch();
         let mut guard = match cache.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = Some((Instant::now(), fresh.clone()));
-        Ok(fresh)
+        fresh
     }
 
     /// Returns cached or fresh `GET /api/state` from the upstream node.
@@ -212,16 +247,42 @@ impl ExplorerProxy {
         )
     }
 
-    /// Proxies one bounded `GET /api/notes?from_leaf=...&limit=...` page without populating full-chain cache.
+    /// Returns one bounded `GET /api/notes?from_leaf=...&limit=...` page, slicing from the
+    /// TTL-cached `notes_cache` when it covers the requested window.
     pub fn fetch_notes_page(
         &self,
         from_leaf: usize,
         limit: usize,
     ) -> Result<NotesResponse, String> {
-        self.client.fetch_notes_page(
-            from_leaf,
-            limit.clamp(1, veylith_node::MAX_NOTES_PAGE_LIMIT),
-        )
+        let cap = limit.clamp(1, veylith_node::MAX_NOTES_PAGE_LIMIT);
+        if !self.cache_ttl.is_zero() {
+            let cached = self.fetch_notes()?;
+            let cached_end = cached.from_leaf.saturating_add(cached.outputs.len());
+            let want_end = from_leaf.saturating_add(cap).min(cached.total_outputs);
+            if from_leaf >= cached.from_leaf
+                && (want_end <= cached_end || cached_end >= cached.total_outputs)
+            {
+                let rel_start = from_leaf
+                    .saturating_sub(cached.from_leaf)
+                    .min(cached.outputs.len());
+                let rel_end = want_end
+                    .saturating_sub(cached.from_leaf)
+                    .min(cached.outputs.len());
+                let outputs = cached.outputs[rel_start..rel_end].to_vec();
+                let next_leaf = from_leaf
+                    .min(cached.total_outputs)
+                    .saturating_add(outputs.len());
+                return Ok(NotesResponse {
+                    anchor_root: cached.anchor_root,
+                    spent_nullifiers: cached.spent_nullifiers,
+                    outputs,
+                    from_leaf: from_leaf.min(cached.total_outputs),
+                    total_outputs: cached.total_outputs,
+                    has_more: next_leaf < cached.total_outputs,
+                });
+            }
+        }
+        self.client.fetch_notes_page(from_leaf, cap)
     }
 
     /// Returns cached or fresh `GET /api/health` from the upstream node.
@@ -384,7 +445,6 @@ fn handle_explorer_request(
             }
         }
         ("POST", "/api/verify_disclosure") => {
-            const MAX_DISCLOSURE_BODY_BYTES: usize = 32 * 1024;
             if req.body.len() > MAX_DISCLOSURE_BODY_BYTES {
                 return http::json_err(
                     stream,
@@ -404,6 +464,7 @@ fn handle_explorer_request(
             };
             match proxy.verify_disclosure(&vreq) {
                 Ok(resp) => http::json_ok(stream, &resp),
+                Err(e) if e.contains("429") => http::json_err(stream, "429 Too Many Requests", &e),
                 Err(e) => http::json_err(stream, "400 Bad Request", &e),
             }
         }
@@ -414,9 +475,12 @@ fn handle_explorer_request(
 /// Runs the blocking read-only hosted explorer HTTP/HTTPS server on `bind_addr` with custom `options`.
 pub fn run_explorer_server_with_options(
     bind_addr: &str,
-    options: http::HttpServerOptions,
+    mut options: http::HttpServerOptions,
     proxy: Arc<ExplorerProxy>,
 ) -> std::io::Result<()> {
+    if options.route_body_limit.is_none() {
+        options.route_body_limit = Some(explorer_route_max_body_bytes);
+    }
     let listener = TcpListener::bind(bind_addr)?;
     let allowed = options.allowed_hosts.clone();
     http::serve_http_with_options(
@@ -430,9 +494,12 @@ pub fn run_explorer_server_with_options(
 /// Spawns the read-only hosted explorer server with custom `options` on a background thread.
 pub fn spawn_explorer_server_with_options(
     bind_addr: &str,
-    options: http::HttpServerOptions,
+    mut options: http::HttpServerOptions,
     proxy: Arc<ExplorerProxy>,
 ) -> std::io::Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+    if options.route_body_limit.is_none() {
+        options.route_body_limit = Some(explorer_route_max_body_bytes);
+    }
     let allowed = options.allowed_hosts.clone();
     http::spawn_http_with_options(
         bind_addr,
@@ -534,7 +601,7 @@ mod tests {
 
         let proxy = Arc::new(ExplorerProxy::new(
             node_addr.to_string(),
-            Duration::from_millis(500),
+            Duration::from_millis(50),
         ));
         let (exp_addr, _eh) = spawn_explorer_server("127.0.0.1:0", proxy).expect("bind explorer");
 
@@ -550,10 +617,11 @@ mod tests {
         assert_eq!(s_notes, 200);
         assert!(notes_resp.contains("commitment_hash"));
 
-        // Verify paginated /api/notes proxy forwarding and input validation.
+        // Verify paginated /api/notes respects TTL cache and refreshes after expiry.
         client
             .request_faucet(&alice_addr, 10)
             .expect("second claim");
+        std::thread::sleep(Duration::from_millis(65));
         let (s_page, page_resp) = http_raw(exp_addr, "GET", "/api/notes?from_leaf=0&limit=1", None);
         assert_eq!(s_page, 200);
         let page_body = page_resp
@@ -747,5 +815,37 @@ mod tests {
         }
         assert!(proxy.check_lookup_rate("2001:db8:1:2::").is_err());
         assert!(proxy.check_lookup_rate("2001:db8:1:3::").is_ok());
+
+        // Global verify_disclosure cap across distinct IPs prevents distributed upstream exhaustion.
+        let global_proxy = ExplorerProxy::new("127.0.0.1:9", Duration::from_secs(1));
+        for i in 0..EXPLORER_VERIFY_GLOBAL_MAX_REQS {
+            assert!(global_proxy
+                .check_verify_rate(&format!("198.51.100.{}", i % 250))
+                .is_ok());
+        }
+        assert!(
+            global_proxy.check_verify_rate("203.0.113.99").is_err(),
+            "global verify cap must throttle even fresh source IPs"
+        );
+
+        // Negative TTL cache prevents repeated upstream dial attempts while upstream is down.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let cache: CachedResult<u64> = Mutex::new(None);
+        let lock = Mutex::new(());
+        let r1 = ExplorerProxy::cached_fetch(&cache, &lock, Duration::from_secs(5), || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(String::from("upstream down"))
+        });
+        let r2 = ExplorerProxy::cached_fetch(&cache, &lock, Duration::from_secs(5), || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(42)
+        });
+        assert!(r1.is_err());
+        assert!(r2.is_err());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "negative TTL cache must short-circuit second fetch within 1s"
+        );
     }
 }
