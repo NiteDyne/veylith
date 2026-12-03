@@ -24,7 +24,7 @@ pub(crate) const MAX_CONSENSUS_STATE_BYTES: usize = 64 * 1024 * 1024;
 const REDB_HEADER_VERSION: u32 = 3;
 pub(crate) const REDB_HEADER_VERSION_V2: u32 = 2;
 pub(crate) const REDB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const REDB_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("outputs");
+pub(crate) const REDB_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("outputs");
 pub(crate) const REDB_NULLIFIERS: TableDefinition<&[u8], u8> = TableDefinition::new("nullifiers");
 pub(crate) const REDB_VALID_ROOTS: TableDefinition<&[u8], u8> = TableDefinition::new("valid_roots");
 pub(crate) const REDB_ANTI_EQUIVOCATION: TableDefinition<&[u8], &[u8]> =
@@ -81,6 +81,32 @@ impl From<RestitutionVaultV2> for RestitutionVault {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConfidentialStakeV2 {
+    pub(crate) epoch: u64,
+    pub(crate) epoch_rounds: u64,
+    pub(crate) burn_commitment: [u8; 32],
+    pub(crate) epoch_slope_root: [u8; 32],
+    pub(crate) staked_motes: u64,
+    pub(crate) slashed: bool,
+}
+
+impl From<ConfidentialStakeV2> for ConfidentialStake {
+    fn from(v2: ConfidentialStakeV2) -> Self {
+        Self {
+            epoch: v2.epoch,
+            epoch_rounds: v2.epoch_rounds,
+            burn_commitment: v2.burn_commitment,
+            epoch_slope_root: v2.epoch_slope_root,
+            staked_motes: v2.staked_motes,
+            slashed: v2.slashed,
+            retired: false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RedbHeaderBodyV2 {
     pub(crate) version: u32,
     pub(crate) genesis: GenesisAllocationV2,
@@ -89,7 +115,7 @@ pub(crate) struct RedbHeaderBodyV2 {
     pub(crate) shielded_pool_motes: u64,
     pub(crate) burned_fees_motes: u64,
     pub(crate) shielded_asset_pools: Vec<(AssetId, u64)>,
-    pub(crate) stakes: Vec<ConfidentialStake>,
+    pub(crate) stakes: Vec<ConfidentialStakeV2>,
     pub(crate) total_slashed_motes: u64,
     pub(crate) accumulator_root: [u8; 32],
     pub(crate) poseidon2_root: [u8; 32],
@@ -101,12 +127,14 @@ pub(crate) struct RedbHeaderBodyV2 {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RedbSignedHeaderV2 {
     pub(crate) body: RedbHeaderBodyV2,
     pub(crate) mac: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RedbHeaderBody {
     version: u32,
     genesis: GenesisAllocation,
@@ -143,7 +171,7 @@ pub(crate) struct RedbHeaderBody {
     ecosystem_infra_vested_released_motes: u64,
     #[serde(default)]
     pool_freeze: PoolFreezeState,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired_burn_commitments: Vec<[u8; 32]>,
     accumulator_root: [u8; 32],
     poseidon2_root: [u8; 32],
@@ -157,6 +185,7 @@ pub(crate) struct RedbHeaderBody {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RedbSignedHeader {
     pub(crate) body: RedbHeaderBody,
     pub(crate) mac: [u8; 32],
@@ -279,6 +308,11 @@ fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError>
         if !ct_eq_32(&expected_mac, &signed.mac) {
             return Err(StorageError::ChecksumMismatch);
         }
+        let canonical =
+            serde_json::to_vec(&signed).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        if canonical != raw {
+            return Err(StorageError::ChecksumMismatch);
+        }
         return Ok(signed.body);
     }
     if signed.body.version == REDB_HEADER_VERSION_V2 {
@@ -303,7 +337,7 @@ fn verify_signed_redb_header(raw: &[u8]) -> Result<RedbHeaderBody, StorageError>
             shielded_pool_motes: v2.body.shielded_pool_motes,
             burned_fees_motes: v2.body.burned_fees_motes,
             shielded_asset_pools: v2.body.shielded_asset_pools,
-            stakes: v2.body.stakes,
+            stakes: v2.body.stakes.into_iter().map(Into::into).collect(),
             total_slashed_motes: v2.body.total_slashed_motes,
             slash_burned_motes,
             slash_bounty_motes,
@@ -581,7 +615,7 @@ impl LedgerStore for RedbLedgerStore {
                     "non-contiguous leaf_index in redb outputs table",
                 )));
             }
-            let output = ShieldedOutput::decode_binary(v_guard.value())
+            let output = ShieldedOutput::decode_binary_compat(v_guard.value())
                 .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
             committed_outputs.push(IndexedOutput {
                 leaf_index: idx,

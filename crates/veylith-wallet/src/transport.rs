@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rand_core::{OsRng, RngCore};
 use rustls::pki_types::ServerName;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use veylith_crypto::onion::{build_onion_packet, OnionHop};
+use veylith_crypto::onion::{build_onion_packet, build_pq_onion_packet, OnionHop, PqOnionHop};
 use veylith_crypto::{
     decode_hex32, encode_hex, format_transparent_address, parse_transparent_address,
 };
@@ -1237,6 +1237,22 @@ impl RpcClient {
         let wire = pkt
             .encode_bytes()
             .map_err(|e| format!("failed encoding Sphinx onion packet: {e}"))?;
+        self.post_binary("/api/onion", &wire)
+    }
+
+    /// Wraps `tx` in a constant-size hybrid PQ (`X25519 + ML-KEM-768`) Sphinx v2 `OnionPacket`
+    /// over `route` (`1..=4` hops) and submits it as binary to `POST /api/onion`.
+    pub fn submit_tx_via_pq_onion(
+        &self,
+        route: &[PqOnionHop],
+        tx: &VeyTx,
+    ) -> Result<OnionSubmitResponse, String> {
+        let tx_bytes = tx.encode_binary();
+        let pkt = build_pq_onion_packet(&mut OsRng, route, &tx_bytes)
+            .map_err(|e| format!("failed building hybrid PQ Sphinx onion packet: {e}"))?;
+        let wire = pkt
+            .encode_bytes()
+            .map_err(|e| format!("failed encoding hybrid PQ Sphinx onion packet: {e}"))?;
         self.post_binary("/api/onion", &wire)
     }
 

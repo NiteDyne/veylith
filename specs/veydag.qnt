@@ -109,8 +109,17 @@ module veydag {
     view.forall(h => h.parents.subseteq(view_ids))
   }
 
-  // Returns true iff `target_id` is in the 3-round causal cone of `later_anchor_id` inside `pool`
-  // with >= QUORUM distinct-author voters at `prev_round + 1` referencing `target_id`.
+  // Computes all header IDs in the transitive causal cone of `start_id` inside `pool`.
+  def causal_cone_ids(pool: Set[Header], start_id: HeaderId): Set[HeaderId] = {
+    0.to(MAX_ROUND).foldl(Set(start_id), (acc, _step) =>
+      acc.union(pool.filter(h => acc.contains(h.id)).map(h => h.parents).flatten())
+    )
+  }
+
+  // Returns true iff `prev_anchor_id` at wave round `prev_round` has >= QUORUM distinct-author
+  // voters at `prev_round + 1` inside the transitive causal cone of a directly committed later
+  // wave anchor `later_anchor_id` at `later_round > prev_round` (supporting multi-wave skips,
+  // matching `VeyDag::collect_indirect_anchors`).
   def has_indirect_wave_commit(
     pool: Set[Header],
     prev_round: int,
@@ -118,12 +127,15 @@ module veydag {
     later_round: int,
     later_anchor_id: HeaderId,
   ): bool = {
-    val later_hdrs = pool.filter(h => h.id == later_anchor_id and h.round == later_round)
-    val r_minus_1 = pool.filter(h => later_hdrs.exists(lh => lh.parents.contains(h.id)))
-    val r_minus_2 = pool.filter(h => r_minus_1.exists(mh => mh.parents.contains(h.id)))
-    val voter_headers = r_minus_2.filter(h => h.round == prev_round + 1 and h.parents.contains(prev_anchor_id))
+    val cone = causal_cone_ids(pool, later_anchor_id)
+    val voter_headers = pool.filter(h =>
+      cone.contains(h.id) and h.round == prev_round + 1 and h.parents.contains(prev_anchor_id)
+    )
     val voter_authors = voter_headers.map(h => h.author)
-    later_round == prev_round + WAVE_ROUNDS and
+    prev_round >= 0 and
+    prev_round % WAVE_ROUNDS == 0 and
+    later_round > prev_round and
+    later_round % WAVE_ROUNDS == 0 and
     has_direct_wave_commit(pool, later_round, later_anchor_id) and
     voter_authors.size() >= QUORUM
   }
@@ -131,14 +143,12 @@ module veydag {
   // Independent node commit rule for wave anchor at target_round (target_round % WAVE_ROUNDS == 0).
   // Models asynchronous partial views by checking direct wave quorum support over an arbitrary
   // causally-closed view subset, while prohibiting omission of any uncommitted prior wave anchor
-  // that is indirectly committable inside `view`.
+  // (across one or more skipped waves) that is indirectly committable inside `view`.
   action commit_anchor_for(is_node_a: bool, target_round: int, view: Set[Header]): bool = {
     val leader = wave_leader(target_round)
     val anchors = view.filter(h => h.round == target_round and h.author == leader)
     val cur_committed = if (is_node_a) committed_a else committed_b
-    val prev_round = target_round - WAVE_ROUNDS
-    val prev_leader = wave_leader(prev_round)
-    val prev_anchors = view.filter(h => h.round == prev_round and h.author == prev_leader)
+    val prior_wave_rounds = 0.to(target_round - 1).filter(r => r % WAVE_ROUNDS == 0)
     if (anchors.size() == 0) {
       all {
         committed_a' = committed_a,
@@ -150,10 +160,12 @@ module veydag {
     } else {
       nondet anchor = anchors.oneOf()
       val next_committed = cur_committed.put(target_round, anchor.id)
-      val skipped_indirect =
-        prev_round >= 0 and
-        not(cur_committed.keys().contains(prev_round)) and
-        prev_anchors.exists(pa => has_indirect_wave_commit(view, prev_round, pa.id, target_round, anchor.id))
+      val skipped_indirect = prior_wave_rounds.exists(pr => {
+        val pl = wave_leader(pr)
+        val pas = view.filter(h => h.round == pr and h.author == pl)
+        not(cur_committed.keys().contains(pr)) and
+        pas.exists(pa => has_indirect_wave_commit(view, pr, pa.id, target_round, anchor.id))
+      })
       all {
         view.subseteq(headers),
         is_causally_closed(view),
@@ -173,14 +185,22 @@ module veydag {
   }
 
   // Indirect commit action matching VeyDag::collect_indirect_anchors: commits a skipped prior wave
-  // anchor at `target_round - WAVE_ROUNDS` alongside a directly committed wave at `target_round`.
-  action commit_indirect_and_direct_for(is_node_a: bool, target_round: int, view: Set[Header]): bool = {
-    val prev_round = target_round - WAVE_ROUNDS
+  // anchor at any wave-aligned `prev_round < target_round` (including multi-wave skips) alongside
+  // a directly committed wave at `target_round`, forbidding omission of any other indirectly
+  // committable intermediate wave.
+  action commit_indirect_and_direct_for(
+    is_node_a: bool,
+    prev_round: int,
+    target_round: int,
+    view: Set[Header],
+  ): bool = {
     val leader = wave_leader(target_round)
     val prev_leader = wave_leader(prev_round)
     val anchors = view.filter(h => h.round == target_round and h.author == leader)
     val prev_anchors = view.filter(h => h.round == prev_round and h.author == prev_leader)
     val cur_committed = if (is_node_a) committed_a else committed_b
+    val other_prior_waves =
+      0.to(target_round - 1).filter(r => r % WAVE_ROUNDS == 0 and r != prev_round)
     if (anchors.size() == 0 or prev_anchors.size() == 0) {
       all {
         committed_a' = committed_a,
@@ -193,15 +213,24 @@ module veydag {
       nondet anchor = anchors.oneOf()
       nondet prev_anchor = prev_anchors.oneOf()
       val next_committed = cur_committed.put(prev_round, prev_anchor.id).put(target_round, anchor.id)
+      val skipped_other_indirect = other_prior_waves.exists(or => {
+        val ol = wave_leader(or)
+        val oas = view.filter(h => h.round == or and h.author == ol)
+        not(cur_committed.keys().contains(or)) and
+        oas.exists(oa => has_indirect_wave_commit(view, or, oa.id, target_round, anchor.id))
+      })
       all {
         view.subseteq(headers),
         is_causally_closed(view),
         prev_round >= 0,
+        prev_round % WAVE_ROUNDS == 0,
+        target_round > prev_round,
         target_round % WAVE_ROUNDS == 0,
         target_round + 2 <= MAX_ROUND,
         not(cur_committed.keys().contains(prev_round)),
         not(cur_committed.keys().contains(target_round)),
         cur_committed.keys().forall(cr => cr < prev_round),
+        not(skipped_other_indirect),
         has_indirect_wave_commit(view, prev_round, prev_anchor.id, target_round, anchor.id),
         committed_a' = if (is_node_a) next_committed else committed_a,
         committed_b' = if (is_node_a) committed_b else next_committed,
@@ -225,9 +254,10 @@ module veydag {
     commit_anchor_for(is_a, tr, view),
 
     nondet is_a = Set(true, false).oneOf()
+    nondet pr = Set(0, 3).oneOf()
     nondet tr = Set(3, 6).oneOf()
     nondet view = headers.powerset().oneOf()
-    commit_indirect_and_direct_for(is_a, tr, view),
+    commit_indirect_and_direct_for(is_a, pr, tr, view),
   }
 
   // Invariant 1: Any two quorums intersect in at least one honest validator.
@@ -262,8 +292,9 @@ module veydag {
     val aid = committed_map.get(r)
     r % WAVE_ROUNDS == 0 and (
       has_direct_wave_commit(headers, r, aid) or
-      (committed_map.keys().contains(r + WAVE_ROUNDS) and
-        has_indirect_wave_commit(headers, r, aid, r + WAVE_ROUNDS, committed_map.get(r + WAVE_ROUNDS)))
+      committed_map.keys().exists(lr =>
+        lr > r and has_indirect_wave_commit(headers, r, aid, lr, committed_map.get(lr))
+      )
     )
   }
 

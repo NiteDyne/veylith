@@ -353,11 +353,11 @@ impl std::fmt::Debug for FcmpSpendWitness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FcmpSpendWitness")
             .field("spend_sk", &"<redacted>")
-            .field("value", &self.value)
-            .field("asset_tag", &self.asset_tag)
+            .field("value", &"<redacted>")
+            .field("asset_tag", &"<redacted>")
             .field("rho", &"<redacted>")
             .field("rcm", &"<redacted>")
-            .field("leaf_index", &self.path.leaf_index)
+            .field("leaf_index", &"<redacted>")
             .finish()
     }
 }
@@ -367,9 +367,42 @@ impl Drop for FcmpSpendWitness {
         use zeroize::Zeroize;
         self.spend_sk.zeroize();
         self.value.zeroize();
+        self.asset_tag.zeroize();
         self.rho.zeroize();
         self.rcm.zeroize();
+        self.path.leaf_index.zeroize();
+        for sib in &mut self.path.siblings {
+            sib.zeroize();
+        }
     }
+}
+
+fn deserialize_bounded_fcmp_nullifiers<'de, D>(deserializer: D) -> Result<Vec<FcmpDigest>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedNullifiersVisitor;
+    impl<'de> serde::de::Visitor<'de> for BoundedNullifiersVisitor {
+        type Value = Vec<FcmpDigest>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_FCMP_BATCH_SPENDS} FCMP nullifiers")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_FCMP_BATCH_SPENDS);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(nf) = seq.next_element::<FcmpDigest>()? {
+                if out.len() >= MAX_FCMP_BATCH_SPENDS {
+                    return Err(serde::de::Error::invalid_length(out.len() + 1, &self));
+                }
+                out.push(nf);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedNullifiersVisitor)
 }
 
 /// Public statement proved by a `FcmpBatchProof`.
@@ -386,7 +419,9 @@ pub struct FcmpPublicInputs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FcmpBatchProof {
     pub public_inputs: FcmpPublicInputs,
+    #[serde(deserialize_with = "deserialize_bounded_fcmp_nullifiers")]
     pub nullifiers: Vec<FcmpDigest>,
+    #[serde(deserialize_with = "crate::deserialize_bounded_proof_json")]
     pub proof_json: Vec<u8>,
 }
 
@@ -1350,5 +1385,37 @@ mod tests {
         assert_eq!(crate::FRI_LOG_BLOWUP, 2);
         assert_eq!(crate::FRI_NUM_QUERIES, 56);
         assert_eq!(crate::FRI_QUERY_POW_BITS, 16);
+    }
+
+    #[test]
+    fn fcmp_witness_debug_redacts_all_secrets_and_batch_proof_bounds_deserialization() {
+        let w = FcmpSpendWitness {
+            spend_sk: [11, 22, 33, 44],
+            value: 987_654_321,
+            asset_tag: 555_666,
+            rho: 777_888,
+            rcm: 999_111,
+            path: FcmpMerklePath {
+                leaf_index: 424_242,
+                siblings: [[0u64; 4]; FCMP_TREE_DEPTH],
+            },
+        };
+        let dbg = format!("{w:?}");
+        assert!(!dbg.contains("987654321"));
+        assert!(!dbg.contains("555666"));
+        assert!(!dbg.contains("424242"));
+
+        let over_nf = serde_json::json!({
+            "public_inputs": {
+                "fcmp_root": [0, 0, 0, 0],
+                "init_nf_digest": [0, 0, 0, 0],
+                "final_nf_digest": [0, 0, 0, 0],
+                "spend_count": 0,
+                "trace_rows": 128,
+            },
+            "nullifiers": vec![[1u64, 2, 3, 4]; MAX_FCMP_BATCH_SPENDS + 1],
+            "proof_json": [],
+        });
+        assert!(serde_json::from_value::<FcmpBatchProof>(over_nf).is_err());
     }
 }

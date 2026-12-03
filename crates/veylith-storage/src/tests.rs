@@ -1729,3 +1729,136 @@ fn redb_legacy_v2_reconstructs_chronological_valid_roots_and_file_promotes_conse
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redb_compat_loads_pre_pq_outputs_and_legacy_v2_stakes_without_retired() {
+    use veylith_crypto::{
+        derive_stealth_output, encrypt_note_memo, prove_blinding_excess, random_nonzero_scalar,
+        DeterministicRng, RangeProof64, StealthKeypair, TrapdoorValidatorKey,
+    };
+    use veylith_ledger::{compute_tx_binding, ShieldedOutput, VeyTx, MOTES_PER_VYLT};
+
+    let dir = temp_store_dir("redb-pre-pq-and-v2-stakes");
+    let redb = RedbLedgerStore::open(&dir).unwrap();
+    let mut rng = DeterministicRng::from_seed(8804);
+    let alice = StealthKeypair::generate(&mut rng);
+    let val = TrapdoorValidatorKey::generate(&mut rng);
+    let sched = val.prepare_epoch(1, 16).unwrap();
+
+    let mut ledger = LedgerState::bootstrap(1_000_000, [2u8; 32]).unwrap();
+    ledger
+        .register_stake(
+            1,
+            16,
+            val.burn_commitment,
+            sched.epoch_slope_root,
+            50 * MOTES_PER_VYLT,
+        )
+        .unwrap();
+    let amt = 5 * MOTES_PER_VYLT;
+    let fee = 10_000u64;
+    let (st, sh) =
+        derive_stealth_output(&alice.address(), random_nonzero_scalar(&mut rng), 0).unwrap();
+    let blind = random_nonzero_scalar(&mut rng);
+    let (vc, rp) = RangeProof64::prove(&mut rng, amt, blind);
+    let out = ShieldedOutput::new(st, vc, rp, encrypt_note_memo(sh, &st, amt, blind, "pre-pq"));
+    let anchor = ledger.accumulator.root();
+    let bind = compute_tx_binding(1, anchor, amt + fee, 0, fee, &[], &[out.commitment_hash]);
+    ledger
+        .apply_tx(&VeyTx::Mixed {
+            anchor_root: anchor,
+            shielded_inputs: vec![],
+            shielded_outputs: vec![out.clone()],
+            transparent_in_motes: amt + fee,
+            transparent_out_motes: 0,
+            fee_motes: fee,
+            excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+        })
+        .unwrap();
+    redb.save_ledger(&ledger).unwrap();
+
+    // Overwrite REDB_OUTPUTS[0] with raw pre-PQ binary layout (omitting `has_pq_kem` byte)
+    // AND overwrite REDB_META with a signed V2 header carrying legacy stake JSON (no `retired` field).
+    let v2_out_bytes = out.encode_binary();
+    let mut pre_pq_out_bytes = Vec::with_capacity(v2_out_bytes.len() - 1);
+    pre_pq_out_bytes.extend_from_slice(&v2_out_bytes[..v2_out_bytes.len() - 33]);
+    pre_pq_out_bytes.extend_from_slice(&v2_out_bytes[v2_out_bytes.len() - 32..]);
+
+    let v2_body = crate::redb::RedbHeaderBodyV2 {
+        version: 2,
+        genesis: crate::redb::GenesisAllocationV2 {
+            total_motes: ledger.genesis.total_motes - ledger.genesis.ecosystem_infra_motes,
+            victim_vault_motes: ledger.genesis.victim_vault_motes,
+            post_mainnet_bootstrap_motes: ledger.genesis.post_mainnet_bootstrap_motes,
+            dev_stream_motes: ledger.genesis.dev_stream_motes,
+            ops_gas_float_motes: ledger.genesis.ops_gas_float_motes,
+            security_audit_vault_motes: ledger.genesis.security_audit_vault_motes,
+        },
+        restitution: crate::redb::RestitutionVaultV2 {
+            merkle_root: ledger.restitution.merkle_root,
+            remaining_motes: ledger.restitution.remaining_motes,
+            claimed_motes: ledger.restitution.claimed_motes,
+            burned_motes: ledger.restitution.burned_motes,
+            closed: ledger.restitution.closed,
+            claimed_leaves: std::collections::HashSet::new(),
+        },
+        transparent_pool_motes: ledger.transparent_pool_motes,
+        shielded_pool_motes: ledger.shielded_pool_motes,
+        burned_fees_motes: ledger.burned_fees_motes,
+        shielded_asset_pools: Vec::new(),
+        stakes: vec![crate::redb::ConfidentialStakeV2 {
+            epoch: 1,
+            epoch_rounds: 16,
+            burn_commitment: val.burn_commitment,
+            epoch_slope_root: sched.epoch_slope_root,
+            staked_motes: 50 * MOTES_PER_VYLT,
+            slashed: false,
+        }],
+        total_slashed_motes: 0,
+        accumulator_root: ledger.accumulator.root(),
+        poseidon2_root: ledger.poseidon2_accumulator.root(),
+        output_count: 1,
+        nullifier_count: 0,
+        root_count: ledger.valid_roots.len() as u64,
+        nullifiers_hash: crate::redb::hash_sorted_hashes(
+            b"veylith.storage.redb.nullifiers.v1",
+            &ledger.spent_nullifiers,
+        ),
+        valid_roots_hash: crate::redb::hash_sorted_hashes(
+            b"veylith.storage.redb.valid_roots.v1",
+            &ledger.valid_roots,
+        ),
+    };
+    let v2_mac = crate::redb::compute_redb_header_mac_v2(&v2_body).unwrap();
+    let v2_signed = crate::redb::RedbSignedHeaderV2 {
+        body: v2_body,
+        mac: v2_mac,
+    };
+    let v2_hdr_bytes = serde_json::to_vec(&v2_signed).unwrap();
+    assert!(!String::from_utf8_lossy(&v2_hdr_bytes).contains("\"retired\""));
+
+    {
+        let wtxn = redb.db.begin_write().unwrap();
+        {
+            let mut out_tbl = wtxn.open_table(crate::redb::REDB_OUTPUTS).unwrap();
+            out_tbl.insert(0u64, pre_pq_out_bytes.as_slice()).unwrap();
+            let mut meta = wtxn.open_table(REDB_META).unwrap();
+            meta.insert(REDB_HEADER_KEY, v2_hdr_bytes.as_slice())
+                .unwrap();
+            meta.remove(crate::redb::REDB_VALID_ROOTS_ORDER_KEY)
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    let loaded = redb
+        .load_ledger()
+        .expect("pre-PQ outputs and legacy V2 stakes must load")
+        .expect("ledger present");
+    assert_eq!(loaded.committed_outputs.len(), 1);
+    assert_eq!(loaded.committed_outputs[0].output, out);
+    assert_eq!(loaded.stakes.len(), 1);
+    assert!(!loaded.stakes[0].retired);
+
+    let _ = fs::remove_dir_all(&dir);
+}

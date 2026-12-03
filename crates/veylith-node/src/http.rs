@@ -914,22 +914,28 @@ pub fn validate_post_security_with_hosts(
     if !req.method.eq_ignore_ascii_case("POST") {
         return Ok(());
     }
-    let allow_binary =
-        req.path == "/api/tx" || req.path == "/api/tx/batch" || req.path == "/api/onion";
+    let binary_only = req.path == "/api/onion";
+    let allow_binary = req.path == "/api/tx" || req.path == "/api/tx/batch" || binary_only;
     let ct_ok = req
         .header("content-type")
         .and_then(|v| v.split(';').next())
         .map(|media| {
             let m = media.trim();
-            m.eq_ignore_ascii_case("application/json")
-                || (allow_binary && m.eq_ignore_ascii_case("application/octet-stream"))
+            if binary_only {
+                m.eq_ignore_ascii_case("application/octet-stream")
+            } else {
+                m.eq_ignore_ascii_case("application/json")
+                    || (allow_binary && m.eq_ignore_ascii_case("application/octet-stream"))
+            }
         })
         .unwrap_or(false);
     if !ct_ok {
-        return Err((
-            "415 Unsupported Media Type",
-            "POST requests require Content-Type: application/json",
-        ));
+        let msg = if binary_only {
+            "POST /api/onion requires Content-Type: application/octet-stream"
+        } else {
+            "POST requests require Content-Type: application/json"
+        };
+        return Err(("415 Unsupported Media Type", msg));
     }
     check_origin_and_fetch_site(req, allowed_hosts)
 }

@@ -33,6 +33,8 @@ pub struct WalletEntry {
     pub name: String,
     pub view_sk_hex: String,
     pub spend_sk_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kem_seed_hex: Option<String>,
     #[zeroize(skip)]
     pub view_pk_hex: String,
     #[zeroize(skip)]
@@ -40,7 +42,8 @@ pub struct WalletEntry {
 }
 
 impl WalletEntry {
-    /// Reconstructs and authenticates the `StealthKeypair` from stored private scalar hex.
+    /// Reconstructs and authenticates the `StealthKeypair` from stored private scalar hex and
+    /// optional independent post-quantum KEM seed.
     pub fn to_keypair(&self) -> Result<StealthKeypair, String> {
         let mut view_bytes =
             decode_hex32(&self.view_sk_hex).ok_or_else(|| String::from("invalid view_sk hex"))?;
@@ -55,7 +58,15 @@ impl WalletEntry {
         if view_sk == Scalar::ZERO || spend_sk == Scalar::ZERO {
             return Err(String::from("wallet keypair contains zero secret scalar"));
         }
-        let kp = StealthKeypair::from_secrets(view_sk, spend_sk);
+        let kp = if let Some(ref seed_hex) = self.pq_kem_seed_hex {
+            let mut kem_seed = decode_hex32(seed_hex)
+                .ok_or_else(|| String::from("invalid pq_kem_seed hex in wallet entry"))?;
+            let res = StealthKeypair::from_secrets_with_kem_seed(view_sk, spend_sk, kem_seed);
+            kem_seed.zeroize();
+            res.ok_or_else(|| String::from("wallet entry contains all-zero pq_kem_seed"))?
+        } else {
+            StealthKeypair::from_secrets(view_sk, spend_sk)
+        };
         let addr = kp.address();
         let expected_view_pk = decode_hex32(&self.view_pk_hex)
             .ok_or_else(|| String::from("invalid view_pk hex in wallet entry"))?;
@@ -563,6 +574,7 @@ impl WalletStore {
             name: name.to_owned(),
             view_sk_hex: encode_hex(&kp.view_sk.to_bytes()),
             spend_sk_hex: encode_hex(&kp.spend_sk.to_bytes()),
+            pq_kem_seed_hex: kp.kem_seed().map(|s| encode_hex(&*s)),
             view_pk_hex: encode_hex(&addr.view_pk),
             spend_pk_hex: encode_hex(&addr.spend_pk),
         });

@@ -4,12 +4,13 @@ use std::collections::HashSet;
 
 use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
+use veylith_crypto::pq_kem::{derive_hybrid_stealth_secret, HybridKemPublicKey};
 use veylith_crypto::{
     decode_hex32, derive_key_image, derive_stealth_output, encrypt_note_memo,
     prove_asset_payment_disclosure_as_recipient, prove_blinding_excess, prove_spend_auth,
-    random_scalar, AssetId, MerkleAccumulator, MerkleProof, PaymentDisclosureProof, RangeProof64,
-    RingMember, RingSpendProof, StealthAddress, StealthKeypair, TransparentKeypair,
-    ValueCommitment,
+    random_nonzero_scalar, random_scalar, AssetId, MerkleAccumulator, MerkleProof,
+    PaymentDisclosureProof, RangeProof64, RingMember, RingSpendProof, StealthAddress,
+    StealthKeypair, TransparentKeypair, ValueCommitment,
 };
 use veylith_ledger::{
     compute_ring_inputs_binding, compute_shield_tx_binding, compute_transparent_tx_binding,
@@ -19,12 +20,13 @@ use veylith_ledger::{
 };
 use veylith_node::{
     NotesResponse, SubmitTxResponse, VerifyDisclosureRequest, VerifyDisclosureResponse,
-    DEFAULT_FEE_MOTES,
 };
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::scanner::{build_local_accumulator, format_vylt, scan_notes, ScannedNote};
+use crate::scanner::{
+    build_local_accumulator, format_vylt, recover_output_with_pq, scan_notes, ScannedNote,
+};
 use crate::transport::RpcClient;
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -125,6 +127,40 @@ fn build_stealth_note_output(
     ))
 }
 
+fn build_hybrid_stealth_note_output(
+    rng: &mut impl CryptoRngCore,
+    recipient: &StealthAddress,
+    recipient_kem_pk: &HybridKemPublicKey,
+    amount_motes: u64,
+    memo_text: &str,
+    output_index: u32,
+    err_msg: &str,
+) -> Result<(ShieldedOutput, Scalar), String> {
+    let tx_sk = random_nonzero_scalar(rng);
+    let derived =
+        derive_hybrid_stealth_secret(rng, recipient, recipient_kem_pk, tx_sk, output_index)
+            .map_err(|_| String::from(err_msg))?;
+    let blind = random_scalar(rng);
+    let (commit, range_proof) = RangeProof64::prove(rng, amount_motes, blind);
+    let memo = encrypt_note_memo(
+        derived.shared_scalar(),
+        &derived.output,
+        amount_motes,
+        blind,
+        memo_text,
+    );
+    Ok((
+        ShieldedOutput::new_hybrid(
+            derived.output,
+            commit,
+            range_proof,
+            memo,
+            derived.kem_ciphertext.clone(),
+        ),
+        blind,
+    ))
+}
+
 pub fn build_canonical_two_outputs(
     rng: &mut impl CryptoRngCore,
     sender: &StealthKeypair,
@@ -133,21 +169,51 @@ pub fn build_canonical_two_outputs(
     change_motes: u64,
     memo_text: &str,
 ) -> Result<(Vec<ShieldedOutput>, Scalar), String> {
-    // Randomly permute output slot ordering (0 vs 1) while keeping `stealth.output_index`
-    // equal to the final slot so recipient and change/dummy positions stay indistinguishable.
+    build_canonical_two_outputs_with_pq(
+        rng,
+        sender,
+        recipient,
+        None,
+        amount_motes,
+        change_motes,
+        memo_text,
+    )
+}
+
+/// Builds canonical 2-slot shuffled outputs (`recipient` + `change/dummy`).
+///
+/// Enforces all-or-nothing PQ symmetry: when `recipient_kem_pk` is `Some`, BOTH slots carry
+/// `X25519 + ML-KEM-768` (`pq_kem_ct: Some(...)`) so change and recipient remain indistinguishable.
+pub fn build_canonical_two_outputs_with_pq(
+    rng: &mut impl CryptoRngCore,
+    sender: &StealthKeypair,
+    recipient: &StealthAddress,
+    recipient_kem_pk: Option<&HybridKemPublicKey>,
+    amount_motes: u64,
+    change_motes: u64,
+    memo_text: &str,
+) -> Result<(Vec<ShieldedOutput>, Scalar), String> {
     let sender_addr = sender.address();
+    let sender_kem_pk = match recipient_kem_pk {
+        Some(_) => Some(sender.hybrid_kem_public_key().ok_or_else(|| {
+            String::from("sender wallet lacks independent PQ KEM seed for hybrid PQ send")
+        })?),
+        None => None,
+    };
     let chg_label = if change_motes > 0 { "change" } else { "dummy" };
     let change_first = (rng.next_u32() & 1) == 1;
     let specs = if change_first {
         [
             (
                 &sender_addr,
+                sender_kem_pk.as_ref(),
                 change_motes,
                 chg_label,
                 "failed deriving change stealth address",
             ),
             (
                 recipient,
+                recipient_kem_pk,
                 amount_motes,
                 memo_text,
                 "invalid recipient stealth address",
@@ -157,12 +223,14 @@ pub fn build_canonical_two_outputs(
         [
             (
                 recipient,
+                recipient_kem_pk,
                 amount_motes,
                 memo_text,
                 "invalid recipient stealth address",
             ),
             (
                 &sender_addr,
+                sender_kem_pk.as_ref(),
                 change_motes,
                 chg_label,
                 "failed deriving change stealth address",
@@ -171,8 +239,12 @@ pub fn build_canonical_two_outputs(
     };
     let mut outputs = Vec::with_capacity(2);
     let mut blind_sum = Scalar::ZERO;
-    for (idx, (addr, motes, label, err_msg)) in specs.into_iter().enumerate() {
-        let (out, blind) = build_stealth_note_output(rng, addr, motes, label, idx as u32, err_msg)?;
+    for (idx, (addr, kem_opt, motes, label, err_msg)) in specs.into_iter().enumerate() {
+        let (out, blind) = if let Some(kem_pk) = kem_opt {
+            build_hybrid_stealth_note_output(rng, addr, kem_pk, motes, label, idx as u32, err_msg)?
+        } else {
+            build_stealth_note_output(rng, addr, motes, label, idx as u32, err_msg)?
+        };
         blind_sum += blind;
         outputs.push(out);
     }
@@ -188,8 +260,7 @@ fn prepare_merkle_spends(
     let mut spend_pairs = Vec::with_capacity(selected.len());
     let mut spends = Vec::with_capacity(selected.len());
     for note in selected {
-        let (spend_sk, _) = sender
-            .recover_output(&note.output.stealth)
+        let (spend_sk, _) = recover_output_with_pq(sender, &note.output)
             .ok_or_else(|| String::from("failed recovering spend scalar"))?;
         let membership_proof = local_acc
             .prove(note.leaf_index)
@@ -221,7 +292,7 @@ fn finalize_merkle_spends(
             asset_id: note.output.asset_id,
             stealth: note.output.stealth,
             value_commit: note.output.value_commit,
-            memo_digest: note.output.memo.digest(),
+            memo_digest: note.output.effective_memo_digest(),
             nullifier: nf,
             membership_proof,
             spend_auth,
@@ -375,8 +446,7 @@ fn prepare_ring_inputs(
     let mut prepared = Vec::with_capacity(selected.len());
     let mut pseudo_blind_sum = Scalar::ZERO;
     for note in selected {
-        let (spend_sk, _) = sender
-            .recover_output(&note.output.stealth)
+        let (spend_sk, _) = recover_output_with_pq(sender, &note.output)
             .ok_or_else(|| String::from("failed recovering spend scalar"))?;
         let pseudo_blinding = random_scalar(rng);
         pseudo_blind_sum += pseudo_blinding;
@@ -438,6 +508,7 @@ fn build_ring_shielded_send_tx_with_notes(
     notes: &NotesResponse,
     sender: &StealthKeypair,
     recipient: &StealthAddress,
+    recipient_kem_pk: Option<&HybridKemPublicKey>,
     amount_motes: u64,
     needed: u64,
     fee_motes: u64,
@@ -457,10 +528,11 @@ fn build_ring_shielded_send_tx_with_notes(
     let (selected, total_in) = select_unspent_vylt_notes(sender, notes, needed, "balance")?;
     let ring_size = select_ring_size_for_selected(notes, &selected, target_ring_size)?;
     let change_motes = total_in - needed;
-    let (outputs, out_blind_sum) = build_canonical_two_outputs(
+    let (outputs, out_blind_sum) = build_canonical_two_outputs_with_pq(
         rng,
         sender,
         recipient,
+        recipient_kem_pk,
         amount_motes,
         change_motes,
         memo_text,
@@ -507,6 +579,7 @@ pub fn build_ring_shielded_send_tx(
         &notes,
         sender,
         recipient,
+        None,
         amount_motes,
         needed,
         fee_motes,
@@ -561,6 +634,7 @@ fn build_shielded_send_tx_with_notes(
     notes: &NotesResponse,
     sender: &StealthKeypair,
     recipient: &StealthAddress,
+    recipient_kem_pk: Option<&HybridKemPublicKey>,
     amount_motes: u64,
     needed: u64,
     fee_motes: u64,
@@ -572,10 +646,11 @@ fn build_shielded_send_tx_with_notes(
 
     let (selected, total_in) = select_unspent_vylt_notes(sender, notes, needed, "balance")?;
     let change_motes = total_in - needed;
-    let (outputs, out_blind_sum) = build_canonical_two_outputs(
+    let (outputs, out_blind_sum) = build_canonical_two_outputs_with_pq(
         rng,
         sender,
         recipient,
+        recipient_kem_pk,
         amount_motes,
         change_motes,
         memo_text,
@@ -622,6 +697,7 @@ pub fn build_shielded_send_tx(
         &notes,
         sender,
         recipient,
+        None,
         amount_motes,
         needed,
         fee_motes,
@@ -640,6 +716,31 @@ pub fn build_preferred_private_send_tx(
     fee_motes: u64,
     memo_text: &str,
 ) -> Result<VeyTx, String> {
+    build_preferred_private_send_tx_with_pq(
+        rng,
+        client,
+        sender,
+        recipient,
+        None,
+        amount_motes,
+        fee_motes,
+        memo_text,
+    )
+}
+
+/// Builds a private transfer with optional hybrid PQ (`X25519 + ML-KEM-768`) encapsulation on both
+/// recipient and change/dummy outputs, preferring `VeyTx::RingShielded` when `outputs >= MIN_RING_SIZE`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_preferred_private_send_tx_with_pq(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    sender: &StealthKeypair,
+    recipient: &StealthAddress,
+    recipient_kem_pk: Option<&HybridKemPublicKey>,
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_text: &str,
+) -> Result<VeyTx, String> {
     let needed = validate_amount_and_needed(amount_motes, fee_motes)?;
     let notes = client.fetch_notes()?;
     if notes.outputs.len() >= MIN_RING_SIZE {
@@ -648,6 +749,7 @@ pub fn build_preferred_private_send_tx(
             &notes,
             sender,
             recipient,
+            recipient_kem_pk,
             amount_motes,
             needed,
             fee_motes,
@@ -660,6 +762,7 @@ pub fn build_preferred_private_send_tx(
             &notes,
             sender,
             recipient,
+            recipient_kem_pk,
             amount_motes,
             needed,
             fee_motes,
@@ -733,14 +836,26 @@ pub fn build_unshield_tx(
     // Always emit a canonical 1-output shielded change note (real change or 0-mote dummy)
     // to eliminate exact-unshield vs split-unshield output-arity fingerprinting.
     let chg_label = if change_motes > 0 { "change" } else { "dummy" };
-    let (chg_out, out_blind_sum) = build_stealth_note_output(
-        rng,
-        &sender.address(),
-        change_motes,
-        chg_label,
-        0,
-        "failed deriving change stealth address",
-    )?;
+    let (chg_out, out_blind_sum) = if let Some(sender_kem_pk) = sender.hybrid_kem_public_key() {
+        build_hybrid_stealth_note_output(
+            rng,
+            &sender.address(),
+            &sender_kem_pk,
+            change_motes,
+            chg_label,
+            0,
+            "failed deriving hybrid PQ change stealth address",
+        )?
+    } else {
+        build_stealth_note_output(
+            rng,
+            &sender.address(),
+            change_motes,
+            chg_label,
+            0,
+            "failed deriving change stealth address",
+        )?
+    };
     let shielded_change = vec![chg_out];
 
     let transparent_outputs = vec![TransparentOutput {
@@ -882,6 +997,11 @@ pub fn create_disclosure(
         .into_iter()
         .find(|n| n.leaf_index == leaf_index)
         .ok_or_else(|| format!("wallet does not own committed leaf {leaf_index}"))?;
+    if matched.output.pq_kem_ct.is_some() {
+        return Err(String::from(
+            "classical DLEQ payment disclosure is not supported for hybrid ML-KEM-768 outputs",
+        ));
+    }
 
     prove_asset_payment_disclosure_as_recipient(
         rng,
@@ -913,7 +1033,7 @@ pub fn verify_disclosure_via_node(
     )
 }
 
-/// Shields exact `amount_motes` to `recipient` via `client` using `DEFAULT_FEE_MOTES`.
+/// Shields exact `amount_motes` to `recipient` via `client` using the node's recommended base fee.
 pub fn shield_to_address_motes(
     rng: &mut impl CryptoRngCore,
     client: &RpcClient,
@@ -921,17 +1041,11 @@ pub fn shield_to_address_motes(
     amount_motes: u64,
     memo: &str,
 ) -> Result<SubmitTxResponse, String> {
+    let fee_motes = client.recommended_fee_motes()?;
     let notes = client.fetch_notes()?;
     let anchor_root = decode_hex32(&notes.anchor_root)
         .ok_or_else(|| String::from("node returned invalid anchor_root hex"))?;
-    let tx = build_shield_tx(
-        rng,
-        anchor_root,
-        recipient,
-        amount_motes,
-        DEFAULT_FEE_MOTES,
-        memo,
-    )?;
+    let tx = build_shield_tx(rng, anchor_root, recipient, amount_motes, fee_motes, memo)?;
     client.submit_tx(&tx)
 }
 

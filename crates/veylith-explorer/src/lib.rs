@@ -156,27 +156,28 @@ impl ExplorerProxy {
 
     fn check_verify_rate(&self, ip: &str) -> Result<(), u64> {
         {
-            let mut global = match self.global_verify_limiter.lock() {
+            let mut guard = match self.verify_limiter.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if global.0.elapsed() >= EXPLORER_RATE_WINDOW {
-                *global = (Instant::now(), 0);
-            }
-            if global.1 >= EXPLORER_VERIFY_GLOBAL_MAX_REQS {
-                let wait = EXPLORER_RATE_WINDOW
-                    .saturating_sub(global.0.elapsed())
-                    .as_secs()
-                    .max(1);
-                return Err(wait);
-            }
-            global.1 = global.1.saturating_add(1);
+            guard.check_and_record(ip)?;
         }
-        let mut guard = match self.verify_limiter.lock() {
+        let mut global = match self.global_verify_limiter.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.check_and_record(ip)
+        if global.0.elapsed() >= EXPLORER_RATE_WINDOW {
+            *global = (Instant::now(), 0);
+        }
+        if global.1 >= EXPLORER_VERIFY_GLOBAL_MAX_REQS {
+            let wait = EXPLORER_RATE_WINDOW
+                .saturating_sub(global.0.elapsed())
+                .as_secs()
+                .max(1);
+            return Err(wait);
+        }
+        global.1 = global.1.saturating_add(1);
+        Ok(())
     }
 
     fn cached_fetch<T: Clone>(
@@ -846,6 +847,21 @@ mod tests {
             calls.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "negative TTL cache must short-circuit second fetch within 1s"
+        );
+
+        // Single abusive IP exceeding per-IP verify cap must NOT burn global slots for other IPs.
+        let iso_proxy = ExplorerProxy::new("127.0.0.1:9", Duration::from_secs(1));
+        for i in 0..EXPLORER_VERIFY_GLOBAL_MAX_REQS {
+            let res = iso_proxy.check_verify_rate("198.51.100.1");
+            if i < EXPLORER_VERIFY_MAX_REQS {
+                assert!(res.is_ok());
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        assert!(
+            iso_proxy.check_verify_rate("198.51.100.2").is_ok(),
+            "per-IP rejected requests must not exhaust global verify allowance for other IPs"
         );
     }
 }

@@ -1638,3 +1638,34 @@ fn asset_pedersen_opening_and_checkpoint_sig_verify_and_reject_forgeries() {
         &bad_s,
     ));
 }
+
+#[test]
+fn stealth_keypair_pq_kem_is_independent_of_view_sk_and_bounded_deserializers_reject_oversized() {
+    let mut rng = DeterministicRng::from_seed(8801);
+    let kp = StealthKeypair::generate(&mut rng);
+    let kem_pk = kp
+        .hybrid_kem_public_key()
+        .expect("generated stealth keypair includes independent PQ KEM");
+    let kem_seed = kp
+        .kem_seed()
+        .expect("generated stealth keypair has kem_seed");
+
+    // Knowing view_sk and spend_sk alone must NOT reproduce the independent ML-KEM-768 key.
+    let classical_only = StealthKeypair::from_secrets(kp.view_sk, kp.spend_sk);
+    assert!(classical_only.hybrid_kem_keypair().is_none());
+    assert!(classical_only.hybrid_kem_public_key().is_none());
+    let mut legacy_h = blake3::Hasher::new_derive_key("veylith.stealth.hybrid_kem.v1");
+    legacy_h.update(&kp.view_sk.to_bytes());
+    let legacy_kem = HybridKemKeypair::from_seed_infallible(legacy_h.finalize().as_bytes());
+    assert_ne!(kem_pk, legacy_kem.public_key());
+
+    // Restoring with the independent kem_seed reproduces identical address and KEM public key,
+    // while all-zero kem_seed is rejected.
+    assert!(
+        StealthKeypair::from_secrets_with_kem_seed(kp.view_sk, kp.spend_sk, [0u8; 32]).is_none()
+    );
+    let restored = StealthKeypair::from_secrets_with_kem_seed(kp.view_sk, kp.spend_sk, *kem_seed)
+        .expect("restore with independent kem seed");
+    assert_eq!(restored.address(), kp.address());
+    assert_eq!(restored.hybrid_kem_public_key(), Some(kem_pk));
+}

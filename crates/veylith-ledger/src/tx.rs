@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use veylith_crypto::pq_kem::HybridKemCiphertext;
 use veylith_crypto::{
     hash32, is_valid_non_identity_point, AssetId, DomainHasher, EncryptedMemo, ExcessSchnorrProof,
     MerkleProof, OneTimeOutput, RangeProof64, RingSpendProof, RoundTrapdoorSig, SpendAuthProof,
@@ -9,7 +10,8 @@ use crate::{codec, LedgerError};
 
 /// Shielded MASP output stored in the global accumulator.
 ///
-/// Enforces asset-bound `RangeProof64` commitments and homomorphic multi-asset balance conservation.
+/// Enforces asset-bound `RangeProof64` commitments, homomorphic multi-asset balance conservation,
+/// and optional post-quantum `X25519 + ML-KEM-768` (`pq_kem_ct`) HNDL-resistant encapsulation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedOutput {
     pub asset_id: AssetId,
@@ -17,11 +19,36 @@ pub struct ShieldedOutput {
     pub value_commit: ValueCommitment,
     pub range_proof: RangeProof64,
     pub memo: EncryptedMemo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kem_ct: Option<HybridKemCiphertext>,
     pub commitment_hash: [u8; 32],
 }
 
 impl ShieldedOutput {
-    /// Computes the canonical BLAKE3 note commitment from a precomputed memo digest.
+    /// Computes the effective memo digest binding `memo` and optional `pq_kem_ct` under domain separation.
+    ///
+    /// When `pq_kem_ct` is `None`, returns `memo.digest()` directly (preserving v3 commitments).
+    /// When `pq_kem_ct` is `Some(ct)`, hashes `(memo.digest(), ct)` under `veylith.note.memo_pq.v1`
+    /// so stripping or mutating `pq_kem_ct` invalidates `commitment_hash` while keeping `ShieldedSpend` 32B.
+    pub fn compute_effective_memo_digest(
+        memo: &EncryptedMemo,
+        pq_kem_ct: Option<&HybridKemCiphertext>,
+    ) -> [u8; 32] {
+        match pq_kem_ct {
+            None => memo.digest(),
+            Some(ct) => hash32(
+                b"veylith.note.memo_pq.v1",
+                &[&memo.digest(), &ct.to_byte_array()],
+            ),
+        }
+    }
+
+    /// Returns this output's effective memo digest (`memo.digest()` or PQ-bound digest).
+    pub fn effective_memo_digest(&self) -> [u8; 32] {
+        Self::compute_effective_memo_digest(&self.memo, self.pq_kem_ct.as_ref())
+    }
+
+    /// Computes the canonical BLAKE3 note commitment from a precomputed effective memo digest.
     pub fn compute_commitment_from_digest(
         asset_id: AssetId,
         stealth: &OneTimeOutput,
@@ -41,7 +68,7 @@ impl ShieldedOutput {
         )
     }
 
-    /// Computes the canonical BLAKE3 commitment leaf hash binding asset, stealth keys, value, and memo.
+    /// Computes the canonical BLAKE3 commitment leaf hash binding asset, stealth keys, value, and memo (classical v3).
     pub fn compute_commitment(
         asset_id: AssetId,
         stealth: &OneTimeOutput,
@@ -49,6 +76,16 @@ impl ShieldedOutput {
         memo: &EncryptedMemo,
     ) -> [u8; 32] {
         Self::compute_commitment_from_digest(asset_id, stealth, value_commit, &memo.digest())
+    }
+
+    /// Computes the canonical BLAKE3 commitment leaf hash for this output (including `pq_kem_ct` when present).
+    pub fn compute_commitment_for_output(&self) -> [u8; 32] {
+        Self::compute_commitment_from_digest(
+            self.asset_id,
+            &self.stealth,
+            &self.value_commit,
+            &self.effective_memo_digest(),
+        )
     }
 
     /// Constructs a MASP shielded output for `asset_id` with its canonical commitment hash.
@@ -66,6 +103,30 @@ impl ShieldedOutput {
             value_commit,
             range_proof,
             memo,
+            pq_kem_ct: None,
+            commitment_hash,
+        }
+    }
+
+    /// Constructs a hybrid PQ (`X25519 + ML-KEM-768`) MASP shielded output with `pq_kem_ct` bound into `commitment_hash`.
+    pub fn new_hybrid_asset(
+        asset_id: AssetId,
+        stealth: OneTimeOutput,
+        value_commit: ValueCommitment,
+        range_proof: RangeProof64,
+        memo: EncryptedMemo,
+        pq_kem_ct: HybridKemCiphertext,
+    ) -> Self {
+        let eff_memo = Self::compute_effective_memo_digest(&memo, Some(&pq_kem_ct));
+        let commitment_hash =
+            Self::compute_commitment_from_digest(asset_id, &stealth, &value_commit, &eff_memo);
+        Self {
+            asset_id,
+            stealth,
+            value_commit,
+            range_proof,
+            memo,
+            pq_kem_ct: Some(pq_kem_ct),
             commitment_hash,
         }
     }
@@ -86,6 +147,24 @@ impl ShieldedOutput {
         )
     }
 
+    /// Constructs a native VYLT hybrid PQ shielded output with `pq_kem_ct` bound into `commitment_hash`.
+    pub fn new_hybrid(
+        stealth: OneTimeOutput,
+        value_commit: ValueCommitment,
+        range_proof: RangeProof64,
+        memo: EncryptedMemo,
+        pq_kem_ct: HybridKemCiphertext,
+    ) -> Self {
+        Self::new_hybrid_asset(
+            AssetId::NATIVE_VYLT,
+            stealth,
+            value_commit,
+            range_proof,
+            memo,
+            pq_kem_ct,
+        )
+    }
+
     /// Verifies encrypted memo length, non-identity stealth keys, and commitment hash integrity without range verification.
     pub fn verify_integrity_without_range(&self) -> Result<(), LedgerError> {
         if self.memo.ciphertext.len() != MEMO_PLAINTEXT_LEN {
@@ -96,14 +175,7 @@ impl ShieldedOutput {
         {
             return Err(LedgerError::InvalidStealthKeys);
         }
-        if self.commitment_hash
-            != Self::compute_commitment(
-                self.asset_id,
-                &self.stealth,
-                &self.value_commit,
-                &self.memo,
-            )
-        {
+        if self.commitment_hash != self.compute_commitment_for_output() {
             return Err(LedgerError::InvalidNoteCommitment);
         }
         Ok(())
@@ -123,7 +195,7 @@ impl ShieldedOutput {
 
     /// Encodes this shielded output into canonical compact binary bytes.
     pub fn encode_binary(&self) -> Vec<u8> {
-        let mut w = codec::BinWriter::with_capacity(1_200);
+        let mut w = codec::BinWriter::with_capacity(2_200);
         codec::write_output(&mut w, self);
         w.into_vec()
     }
@@ -132,6 +204,15 @@ impl ShieldedOutput {
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, LedgerError> {
         let mut r = codec::BinReader::new(bytes);
         let out = codec::read_output(&mut r)?;
+        r.finish()?;
+        Ok(out)
+    }
+
+    /// Decodes a standalone stored `ShieldedOutput`, accepting both pre-PQ-Phase 1 (`32`B tail)
+    /// and current PQ-aware binary encodings unambiguously.
+    pub fn decode_binary_compat(bytes: &[u8]) -> Result<Self, LedgerError> {
+        let mut r = codec::BinReader::new(bytes);
+        let out = codec::read_output_compat(&mut r)?;
         r.finish()?;
         Ok(out)
     }

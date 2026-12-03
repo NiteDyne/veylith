@@ -155,6 +155,7 @@ pub(crate) struct NodeInner {
     pex_cooldown: HashMap<SocketAddr, Instant>,
     pex_last_from: HashMap<IpAddr, Instant>,
     peer_msg_rate: HashMap<IpAddr, (Instant, u32, u32)>,
+    consensus_peer_rate: HashMap<IpAddr, (Instant, u32)>,
     consensus_author_rate: HashMap<[u8; 32], (Instant, u32)>,
     committee_keys: HashSet<[u8; 32]>,
     bridge_keys: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
@@ -352,6 +353,32 @@ impl NodeInner {
             }
             entry.1 += 1;
         }
+        true
+    }
+
+    fn allow_consensus_peer_rate(&mut self, peer_addr: SocketAddr) -> bool {
+        const MAX_CONSENSUS_MSGS_PER_PEER_WINDOW: u32 = 256;
+        let ip = conn_rate_limit_ip(peer_addr.ip());
+        let now = Instant::now();
+        if !self.consensus_peer_rate.contains_key(&ip)
+            && self.consensus_peer_rate.len() >= MAX_PEX_COOLDOWN_ENTRIES
+        {
+            self.consensus_peer_rate
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < PEER_MSG_RATE_WINDOW);
+            if self.consensus_peer_rate.len() >= MAX_PEX_COOLDOWN_ENTRIES {
+                if let Some(evict) = self.consensus_peer_rate.keys().next().copied() {
+                    self.consensus_peer_rate.remove(&evict);
+                }
+            }
+        }
+        let entry = self.consensus_peer_rate.entry(ip).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= PEER_MSG_RATE_WINDOW {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_CONSENSUS_MSGS_PER_PEER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
         true
     }
 
@@ -572,7 +599,7 @@ pub(crate) fn penalize_identity_mismatch(
 #[derive(Clone)]
 pub(crate) enum OutboundSender {
     Tcp {
-        identity: OnionKeypair,
+        identity: Arc<OnionKeypair>,
         pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
         tofu_peers: Arc<Mutex<quic::TofuCache>>,
         inner: Arc<Mutex<NodeInner>>,
@@ -857,6 +884,7 @@ impl P2pNode {
             pex_cooldown: HashMap::new(),
             pex_last_from: HashMap::new(),
             peer_msg_rate: HashMap::new(),
+            consensus_peer_rate: HashMap::new(),
             consensus_author_rate: HashMap::new(),
             committee_keys: HashSet::new(),
             bridge_keys: Arc::clone(&bridge_keys),
@@ -886,7 +914,7 @@ impl P2pNode {
         let (local_addr, sender, quic, accept_handle) = match transport {
             P2pTransport::Tcp => {
                 let sender = OutboundSender::Tcp {
-                    identity: onion_key.clone(),
+                    identity: Arc::new(onion_key.clone()),
                     pinned_peers: Arc::clone(&tcp_pinned_peers),
                     tofu_peers: Arc::clone(&tcp_tofu_peers),
                     inner: Arc::clone(&inner),
@@ -1650,7 +1678,7 @@ pub(crate) fn dispatch_inbound_wire_message(
         WireMessage::DagHeaderBroadcast(hdr_box) => {
             let hdr = *hdr_box;
             let pre_digest = hdr.digest();
-            let (already_seen, committee_rejected, epoch_out_of_window, rate_ok) = inner
+            let (already_seen, committee_rejected, epoch_out_of_window, peer_rate_ok) = inner
                 .lock()
                 .map(|mut g| {
                     let seen = g.gate.has_seen(&pre_digest);
@@ -1660,7 +1688,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     let bad_epoch = has_committee
                         && (hdr.epoch < g.epoch || hdr.epoch > g.epoch.saturating_add(1));
                     let rate = if !seen && !bad_comm && !bad_epoch {
-                        g.allow_consensus_author_rate(hdr.author_burn_commitment)
+                        g.allow_consensus_peer_rate(peer_addr)
                     } else {
                         true
                     };
@@ -1671,7 +1699,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return false;
             }
-            if already_seen || epoch_out_of_window || !rate_ok {
+            if already_seen || epoch_out_of_window || !peer_rate_ok {
                 return false;
             }
             let Ok(digest) = PreVerifyGate::preverify_header(&hdr) else {
@@ -1682,7 +1710,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let Ok(mut guard) = inner.lock() else {
                     return false;
                 };
-                if !guard.gate.record_seen(digest) {
+                if !guard.gate.record_seen(digest)
+                    || !guard.allow_consensus_author_rate(hdr.author_burn_commitment)
+                {
                     None
                 } else {
                     guard.push_header(hdr.clone());
@@ -1853,7 +1883,7 @@ pub(crate) fn dispatch_inbound_wire_message(
         }
         WireMessage::CheckpointAttest(att) => {
             let pre_key = PreVerifyGate::checkpoint_attestation_key(&att);
-            let (already_seen, committee_rejected, epoch_out_of_window, rate_ok) = inner
+            let (already_seen, committee_rejected, epoch_out_of_window, peer_rate_ok) = inner
                 .lock()
                 .map(|mut g| {
                     let seen = g.gate.has_seen(&pre_key);
@@ -1863,7 +1893,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     let bad_epoch = has_committee
                         && (att.epoch < g.epoch || att.epoch > g.epoch.saturating_add(1));
                     let rate = if !seen && !bad_comm && !bad_epoch {
-                        g.allow_consensus_author_rate(att.validator_burn_commitment)
+                        g.allow_consensus_peer_rate(peer_addr)
                     } else {
                         true
                     };
@@ -1874,7 +1904,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                 penalize_peer(inner, peer_addr, PENALTY_INVALID_PAYLOAD);
                 return false;
             }
-            if already_seen || epoch_out_of_window || !rate_ok {
+            if already_seen || epoch_out_of_window || !peer_rate_ok {
                 return false;
             }
             let Ok(key) = PreVerifyGate::preverify_checkpoint_attestation(&att) else {
@@ -1885,7 +1915,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let Ok(mut guard) = inner.lock() else {
                     return false;
                 };
-                if !guard.gate.record_seen(key) {
+                if !guard.gate.record_seen(key)
+                    || !guard.allow_consensus_author_rate(att.validator_burn_commitment)
+                {
                     None
                 } else {
                     guard.push_attestation(att);

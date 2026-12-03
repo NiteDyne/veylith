@@ -424,6 +424,8 @@ async fn write_quic_payload(conn: &quinn::Connection, payload: &[u8]) -> Result<
 
 /// Maximum concurrent non-blocking outbound QUIC relay tasks reserved for configured/pinned peers.
 const QUIC_MAX_INFLIGHT_OUTBOUND: usize = 64;
+/// Dedicated unstarvable outbound QUIC permit pool reserved for consensus (`DagHeaderBroadcast`, `CheckpointAttest`).
+const QUIC_CONSENSUS_RESERVED_OUTBOUND: usize = 16;
 /// Separate smaller outbound QUIC permit pool for unauthenticated PEX peers.
 const QUIC_PEX_MAX_INFLIGHT_OUTBOUND: usize = 16;
 /// Separate smaller outbound QUIC permit pool for `OnionRelay` forwarding so onion ingress cannot starve consensus relays.
@@ -431,18 +433,41 @@ const QUIC_ONION_MAX_INFLIGHT_OUTBOUND: usize = 16;
 /// Maximum consecutive stream-level I/O failures on an open QUIC connection before closing & penalizing.
 const QUIC_MAX_CONSECUTIVE_STREAM_IO_ERRS: u8 = 4;
 
+#[derive(Clone, Debug)]
+enum CoalescedDialOutcome {
+    Pending,
+    Connected,
+    Timeout,
+    Failed(String),
+}
+
 struct DialGuard<'a> {
-    map: &'a Mutex<HashMap<SocketAddr, Arc<tokio::sync::Notify>>>,
+    map: &'a Mutex<HashMap<SocketAddr, tokio::sync::watch::Receiver<CoalescedDialOutcome>>>,
     key: SocketAddr,
-    notify: Arc<tokio::sync::Notify>,
+    tx: tokio::sync::watch::Sender<CoalescedDialOutcome>,
+    finished: bool,
+}
+
+impl DialGuard<'_> {
+    fn finish(mut self, outcome: CoalescedDialOutcome) {
+        if let Ok(mut g) = self.map.lock() {
+            g.remove(&self.key);
+        }
+        let _ = self.tx.send(outcome);
+        self.finished = true;
+    }
 }
 
 impl Drop for DialGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.map.lock() {
-            g.remove(&self.key);
+        if !self.finished {
+            if let Ok(mut g) = self.map.lock() {
+                g.remove(&self.key);
+            }
+            let _ = self.tx.send(CoalescedDialOutcome::Failed(String::from(
+                "coalesced QUIC dial aborted",
+            )));
         }
-        self.notify.notify_waiters();
     }
 }
 
@@ -455,8 +480,9 @@ pub struct QuicTransport {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     endpoint: quinn::Endpoint,
     conns: Mutex<HashMap<SocketAddr, quinn::Connection>>,
-    dialing_peers: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Notify>>>,
+    dialing_peers: Mutex<HashMap<SocketAddr, tokio::sync::watch::Receiver<CoalescedDialOutcome>>>,
     outbound_permits: Arc<tokio::sync::Semaphore>,
+    consensus_outbound_permits: Arc<tokio::sync::Semaphore>,
     pex_outbound_permits: Arc<tokio::sync::Semaphore>,
     onion_outbound_permits: Arc<tokio::sync::Semaphore>,
     worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -542,6 +568,9 @@ impl QuicTransport {
             conns: Mutex::new(HashMap::new()),
             dialing_peers: Mutex::new(HashMap::new()),
             outbound_permits: Arc::new(tokio::sync::Semaphore::new(QUIC_MAX_INFLIGHT_OUTBOUND)),
+            consensus_outbound_permits: Arc::new(tokio::sync::Semaphore::new(
+                QUIC_CONSENSUS_RESERVED_OUTBOUND,
+            )),
             pex_outbound_permits: Arc::new(tokio::sync::Semaphore::new(
                 QUIC_PEX_MAX_INFLIGHT_OUTBOUND,
             )),
@@ -812,8 +841,11 @@ impl QuicTransport {
             return;
         }
         let norm = canonical_sock_addr(target);
-        let pool = if matches!(msg, WireMessage::OnionRelay(_)) {
-            &self.onion_outbound_permits
+        let permit = if matches!(msg, WireMessage::OnionRelay(_)) {
+            let Ok(p) = Arc::clone(&self.onion_outbound_permits).try_acquire_owned() else {
+                return;
+            };
+            p
         } else {
             let is_protected = self.is_pinned_peer(&norm)
                 || self
@@ -821,14 +853,31 @@ impl QuicTransport {
                     .lock()
                     .map(|g| g.configured_peers.contains(&norm))
                     .unwrap_or(false);
-            if is_protected {
-                &self.outbound_permits
+            let is_consensus = matches!(
+                msg,
+                WireMessage::DagHeaderBroadcast(_) | WireMessage::CheckpointAttest(_)
+            );
+            if is_protected && is_consensus {
+                match Arc::clone(&self.consensus_outbound_permits).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let Ok(p) = Arc::clone(&self.outbound_permits).try_acquire_owned() else {
+                            return;
+                        };
+                        p
+                    }
+                }
+            } else if is_protected {
+                let Ok(p) = Arc::clone(&self.outbound_permits).try_acquire_owned() else {
+                    return;
+                };
+                p
             } else {
-                &self.pex_outbound_permits
+                let Ok(p) = Arc::clone(&self.pex_outbound_permits).try_acquire_owned() else {
+                    return;
+                };
+                p
             }
-        };
-        let Ok(permit) = Arc::clone(pool).try_acquire_owned() else {
-            return;
         };
         let handle = {
             let Ok(rt_guard) = self.runtime.lock() else {
@@ -898,30 +947,50 @@ impl QuicTransport {
             }
         }
 
-        // Coalesce concurrent dials to the same peer so bursts do not stampede remote per-IP caps.
-        let dial_guard = loop {
-            let waiter = {
-                let Ok(mut map) = self.dialing_peers.lock() else {
-                    return Err(NetError::Io(String::from("QUIC dial table poisoned")));
-                };
-                if let Some(existing) = map.get(&cache_key) {
-                    Some(Arc::clone(existing))
-                } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(cache_key, Arc::clone(&notify));
-                    break DialGuard {
-                        map: &self.dialing_peers,
-                        key: cache_key,
-                        notify,
-                    };
-                }
+        // Coalesce concurrent dials to the same peer using a watch channel subscribed before
+        // releasing the mutex so waiters never suffer lost wakeups or re-dial serially on failure.
+        let role = {
+            let Ok(mut map) = self.dialing_peers.lock() else {
+                return Err(NetError::Io(String::from("QUIC dial table poisoned")));
             };
-            if let Some(notify) = waiter {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(QUIC_CONNECT_TIMEOUT_MS),
-                    notify.notified(),
-                )
-                .await;
+            if let Some(existing_rx) = map.get(&cache_key) {
+                Err(existing_rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(CoalescedDialOutcome::Pending);
+                map.insert(cache_key, rx);
+                Ok(DialGuard {
+                    map: &self.dialing_peers,
+                    key: cache_key,
+                    tx,
+                    finished: false,
+                })
+            }
+        };
+
+        match role {
+            Ok(dial_guard) => {
+                self.dial_and_send_as_leader(target, cache_key, payload, dial_guard)
+                    .await
+            }
+            Err(mut rx) => {
+                let dial_res: Result<(), NetError> = {
+                    let outcome = tokio::time::timeout(
+                        Duration::from_millis(QUIC_CONNECT_TIMEOUT_MS),
+                        rx.wait_for(|v| !matches!(v, CoalescedDialOutcome::Pending)),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(Ok(guard)) => match &*guard {
+                            CoalescedDialOutcome::Connected => Ok(()),
+                            CoalescedDialOutcome::Timeout | CoalescedDialOutcome::Pending => {
+                                Err(NetError::Timeout)
+                            }
+                            CoalescedDialOutcome::Failed(msg) => Err(NetError::Io(msg.clone())),
+                        },
+                        Ok(Err(_)) | Err(_) => Err(NetError::Timeout),
+                    }
+                };
+                dial_res?;
                 let now_cached = self.conns.lock().ok().and_then(|mut map| {
                     let conn = map.get(&cache_key).cloned()?;
                     if conn.close_reason().is_some() {
@@ -931,26 +1000,41 @@ impl QuicTransport {
                         Some(conn)
                     }
                 });
-                if let Some(conn) = now_cached {
-                    let res = write_quic_payload(&conn, payload).await;
-                    if matches!(res, Err(NetError::Timeout)) {
-                        conn.close(0u32.into(), b"write_timeout");
-                        if let Ok(mut map) = self.conns.lock() {
-                            map.remove(&cache_key);
-                        }
+                let Some(conn) = now_cached else {
+                    return Err(NetError::Io(String::from(
+                        "coalesced QUIC connection unavailable",
+                    )));
+                };
+                let res = write_quic_payload(&conn, payload).await;
+                if matches!(res, Err(NetError::Timeout)) {
+                    conn.close(0u32.into(), b"write_timeout");
+                    if let Ok(mut map) = self.conns.lock() {
+                        map.remove(&cache_key);
                     }
-                    if let Ok(mut g) = self.inner.lock() {
-                        g.record_dial_result(cache_key, res.is_ok());
-                    }
-                    return res;
                 }
+                if let Ok(mut g) = self.inner.lock() {
+                    g.record_dial_result(cache_key, res.is_ok());
+                }
+                res
+            }
+        }
+    }
+
+    async fn dial_and_send_as_leader(
+        &self,
+        target: SocketAddr,
+        cache_key: SocketAddr,
+        payload: &[u8],
+        dial_guard: DialGuard<'_>,
+    ) -> Result<(), NetError> {
+        let connecting = match self.endpoint.connect(target, "localhost") {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = e.to_string();
+                dial_guard.finish(CoalescedDialOutcome::Failed(msg.clone()));
+                return Err(NetError::Io(msg));
             }
         };
-
-        let connecting = self
-            .endpoint
-            .connect(target, "localhost")
-            .map_err(|e| NetError::Io(e.to_string()))?;
         let conn =
             match tokio::time::timeout(Duration::from_millis(QUIC_CONNECT_TIMEOUT_MS), connecting)
                 .await
@@ -960,12 +1044,15 @@ impl QuicTransport {
                     if let Ok(mut g) = self.inner.lock() {
                         g.record_dial_result(cache_key, false);
                     }
-                    return Err(NetError::Io(e.to_string()));
+                    let msg = e.to_string();
+                    dial_guard.finish(CoalescedDialOutcome::Failed(msg.clone()));
+                    return Err(NetError::Io(msg));
                 }
                 Err(_) => {
                     if let Ok(mut g) = self.inner.lock() {
                         g.record_dial_result(cache_key, false);
                     }
+                    dial_guard.finish(CoalescedDialOutcome::Timeout);
                     return Err(NetError::Timeout);
                 }
             };
@@ -978,6 +1065,7 @@ impl QuicTransport {
             if let Ok(mut g) = self.inner.lock() {
                 g.record_dial_result(cache_key, false);
             }
+            dial_guard.finish(CoalescedDialOutcome::Failed(err.to_string()));
             return Err(err);
         }
 
@@ -993,7 +1081,7 @@ impl QuicTransport {
                 prev.close(0u32.into(), b"replaced");
             }
         }
-        drop(dial_guard);
+        dial_guard.finish(CoalescedDialOutcome::Connected);
 
         let res = write_quic_payload(&conn, payload).await;
         if matches!(res, Err(NetError::Timeout)) {

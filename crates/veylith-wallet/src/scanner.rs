@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use curve25519_dalek::scalar::Scalar;
+use veylith_crypto::pq_kem::recover_hybrid_stealth_secret;
 use veylith_crypto::{
     decode_hex32, decrypt_note_memo, derive_key_image_nullifier, encode_hex, AssetId,
     MerkleAccumulator, StealthAddress, StealthKeypair, ValueCommitment,
@@ -110,6 +111,21 @@ pub struct ScannedNote {
     pub spent: bool,
 }
 
+/// Recovers `(one_time_spend_sk, shared_scalar)` for a classical or hybrid PQ (`ML-KEM-768`) `ShieldedOutput`.
+pub fn recover_output_with_pq(
+    keypair: &StealthKeypair,
+    output: &ShieldedOutput,
+) -> Option<(Scalar, Scalar)> {
+    if let Some(ref kem_ct) = output.pq_kem_ct {
+        let kem_kp = keypair.hybrid_kem_keypair()?;
+        recover_hybrid_stealth_secret(keypair, kem_kp, &output.stealth, kem_ct)
+            .ok()
+            .map(|r| (r.one_time_spend_sk(), r.shared_scalar()))
+    } else {
+        keypair.recover_output(&output.stealth)
+    }
+}
+
 /// Scans `outputs` with `keypair`'s view/spend keys, verifying commitment and memo consistency.
 pub fn scan_outputs(
     keypair: &StealthKeypair,
@@ -119,16 +135,10 @@ pub fn scan_outputs(
     let spent_set: HashSet<&str> = spent_nullifiers.iter().map(String::as_str).collect();
     let mut found = Vec::new();
     for item in outputs {
-        let expected_cm = ShieldedOutput::compute_commitment(
-            item.output.asset_id,
-            &item.output.stealth,
-            &item.output.value_commit,
-            &item.output.memo,
-        );
-        if expected_cm != item.output.commitment_hash {
+        if item.output.compute_commitment_for_output() != item.output.commitment_hash {
             continue;
         }
-        let Some((spend_sk, shared)) = keypair.recover_output(&item.output.stealth) else {
+        let Some((spend_sk, shared)) = recover_output_with_pq(keypair, &item.output) else {
             continue;
         };
         let Some(plain) = decrypt_note_memo(shared, &item.output.stealth, &item.output.memo) else {
@@ -243,13 +253,7 @@ impl NoteSyncState {
                     item.leaf_index
                 ));
             }
-            let expected_cm = ShieldedOutput::compute_commitment(
-                item.output.asset_id,
-                &item.output.stealth,
-                &item.output.value_commit,
-                &item.output.memo,
-            );
-            if expected_cm != item.output.commitment_hash {
+            if item.output.compute_commitment_for_output() != item.output.commitment_hash {
                 return Err(format!(
                     "corrupted commitment hash at leaf_index {}",
                     item.leaf_index
@@ -364,13 +368,7 @@ pub fn build_local_accumulator(notes: &NotesResponse) -> Result<MerkleAccumulato
                 item.leaf_index
             ));
         }
-        let expected_cm = ShieldedOutput::compute_commitment(
-            item.output.asset_id,
-            &item.output.stealth,
-            &item.output.value_commit,
-            &item.output.memo,
-        );
-        if expected_cm != item.output.commitment_hash {
+        if item.output.compute_commitment_for_output() != item.output.commitment_hash {
             return Err(format!(
                 "corrupted commitment hash at leaf_index {}",
                 item.leaf_index

@@ -17,6 +17,7 @@ use veylith_consensus::{
     DAG_HEADER_SUITE_V1_TRAPDOOR, MAX_BATCH_TX_DIGESTS, MAX_HEADERS_PER_AUTHOR_ROUND,
 };
 use veylith_crypto::onion::OnionKeypair;
+use veylith_crypto::pq_kem::recover_hybrid_stealth_secret;
 use veylith_crypto::{
     decode_hex32, decrypt_note_memo, derive_key_image_nullifier, derive_stealth_output, encode_hex,
     encrypt_note_memo, format_stealth_address, format_transparent_address, hash32, hash_to_scalar,
@@ -665,15 +666,15 @@ pub fn load_or_generate_onion_key(data_dir: Option<&Path>) -> Result<OnionKeypai
                 decode_hex32(raw.trim())
                     .ok_or_else(|| String::from("invalid hex in onion_key.secret.hex"))?,
             );
-            return OnionKeypair::from_secret_bytes(&bytes)
-                .map_err(|e| format!("invalid scalar in onion_key.secret.hex: {e}"));
+            return OnionKeypair::from_master_seed(&bytes)
+                .map_err(|e| format!("invalid master seed in onion_key.secret.hex: {e}"));
         }
     }
 
     let key = OnionKeypair::generate(&mut OsRng);
     if let Some(dir) = data_dir {
-        let secret_bytes = key.to_secret_bytes();
-        let secret_hex = Zeroizing::new(encode_hex(&*secret_bytes));
+        let master_seed = key.to_master_seed();
+        let secret_hex = Zeroizing::new(encode_hex(&*master_seed));
         write_secret_file_0600(dir, "onion_key.secret.hex", secret_hex.as_bytes())?;
     }
     Ok(key)
@@ -698,6 +699,7 @@ pub struct NodeEngine {
     faucet_key: Option<TransparentKeypair>,
     faucet_next_nonce: u64,
     faucet_inflight_nonces: HashMap<u64, Instant>,
+    faucet_inflight_requesters: HashMap<String, Instant>,
     pub ledger: LedgerState,
     pub dag: VeyDag,
     pub epoch: u64,
@@ -729,7 +731,7 @@ pub struct NodeEngine {
     mempool_set: HashSet<[u8; 32]>,
     executed_headers: HashSet<[u8; 32]>,
     pub(crate) executed_anchor_rounds: BTreeSet<u64>,
-    executed_anchor_count: usize,
+    pub(crate) executed_anchor_count: usize,
     last_wave_cert: Option<WaveCertSummary>,
     onion_key: OnionKeypair,
     onion_tag_order: VecDeque<[u8; 32]>,
@@ -755,6 +757,7 @@ pub struct NodeEngine {
 
 /// Pre-validated inputs for constructing and proving a faucet shield transaction outside `RwLock<NodeEngine>`.
 pub(crate) struct PreparedFaucetShield {
+    requester_key: String,
     mode: NodeMode,
     recipient: StealthAddress,
     amount_motes: u64,
@@ -986,6 +989,7 @@ impl NodeEngine {
             faucet_key,
             faucet_next_nonce: 0,
             faucet_inflight_nonces: HashMap::new(),
+            faucet_inflight_requesters: HashMap::new(),
             ledger: chain.ledger,
             dag: chain.dag,
             epoch: chain.epoch,
@@ -1634,8 +1638,9 @@ impl NodeEngine {
         }
         if bundle.summary.epoch < self.epoch
             || (bundle.summary.epoch == self.epoch
-                && bundle.summary.next_round <= self.next_round
-                && bundle.summary.executed_anchor_count <= self.executed_anchor_count)
+                && (bundle.summary.next_round < self.next_round
+                    || (bundle.summary.next_round == self.next_round
+                        && bundle.summary.executed_anchor_count <= self.executed_anchor_count)))
         {
             return Err(format!(
                 "checkpoint epoch/round ({}, {}) precedes local ({}, {})",
@@ -1867,6 +1872,7 @@ impl NodeEngine {
             .map(|a| a.nonce)
             .unwrap_or(0);
         self.faucet_inflight_nonces.clear();
+        self.faucet_inflight_requesters.clear();
         self.ledger = verified_ledger;
         self.dag = dag;
         self.epoch = bundle.summary.epoch;
@@ -2800,7 +2806,13 @@ impl NodeEngine {
         })
     }
 
-    fn execute_committed_anchors(&mut self) -> Result<usize, String> {
+    pub(crate) fn execute_committed_anchors(&mut self) -> Result<usize, String> {
+        let seal_min = self.epoch_seal_min_round();
+        if self.validator_slots.is_some()
+            && self.executed_anchor_rounds.iter().any(|&r| r >= seal_min)
+        {
+            return Ok(0);
+        }
         let mut executed_tx_total = 0usize;
         let anchors = self.dag.committed_anchors.clone();
         for anchor in anchors {
@@ -3037,6 +3049,9 @@ impl NodeEngine {
             self.executed_anchor_rounds.insert(anchor.round);
             self.executed_anchor_count = self.executed_anchor_rounds.len();
             self.checkpoint_cache = None;
+            if self.validator_slots.is_some() && anchor.round >= seal_min {
+                break;
+            }
         }
         if self.validator_slots.is_some() && !self.pending_verified_txs.is_empty() {
             let recent_cutoff = self.next_round.saturating_sub(4);
@@ -3247,6 +3262,27 @@ impl NodeEngine {
         buf.push_back(hdr);
     }
 
+    /// Deterministic minimum wave anchor round that seals the current epoch in multi-operator mode.
+    ///
+    /// Leaves at least `f + 1` trailing wave anchors before `epoch_rounds` so at least one honest
+    /// leader is guaranteed to commit a sealing anchor under `f < n / 3` Byzantine faults, and all
+    /// honest validators agree on the exact same sealing anchor prefix via DAG-BFT total order.
+    pub fn epoch_seal_min_round(&self) -> u64 {
+        let wave = veylith_consensus::WAVE_ROUNDS;
+        let last_committable_wave = if self.epoch_rounds >= wave {
+            ((self.epoch_rounds - wave) / wave) * wave
+        } else {
+            0
+        };
+        let f = self.dag.committee.len().saturating_sub(1) / 3;
+        last_committable_wave.saturating_sub((f as u64).saturating_mul(wave))
+    }
+
+    fn is_epoch_sealed(&self) -> bool {
+        let seal_min = self.epoch_seal_min_round();
+        self.executed_anchor_rounds.iter().any(|&r| r >= seal_min)
+    }
+
     fn can_rollover_epoch(&self) -> bool {
         if self.validator_slots.is_none() {
             return self.next_round >= self.epoch_rounds;
@@ -3255,8 +3291,8 @@ impl NodeEngine {
         let local_done =
             self.local_signer_indices().is_empty() || self.next_round >= self.epoch_rounds;
         local_done
+            && self.is_epoch_sealed()
             && self.round_parent_digests(final_round).len() >= self.dag.quorum()
-            && self.executed_anchor_count == self.dag.committed_anchors.len()
     }
 
     fn advance_epoch_on_restart(&mut self) -> Result<(), String> {
@@ -3307,7 +3343,9 @@ impl NodeEngine {
         }
 
         let round = self.next_round;
-        let effective_batch: &[[u8; 32]] = if round >= self.epoch_rounds.saturating_sub(2) {
+        let effective_batch: &[[u8; 32]] = if round >= self.epoch_rounds.saturating_sub(2)
+            || (self.validator_slots.is_some() && self.is_epoch_sealed())
+        {
             &[]
         } else {
             batch_tx_digests
@@ -4250,6 +4288,14 @@ impl NodeEngine {
                 ),
             ));
         }
+        self.faucet_inflight_requesters
+            .retain(|_, ts| ts.elapsed() < FAUCET_INFLIGHT_NONCE_TTL);
+        if self.faucet_inflight_requesters.contains_key(requester_key) {
+            return Err((
+                "429 Too Many Requests",
+                String::from("faucet request already in progress for this client"),
+            ));
+        }
         let cooldown = self.faucet_cooldown_secs;
         if cooldown > 0 {
             self.faucet_last_claim
@@ -4340,22 +4386,26 @@ impl NodeEngine {
                         _ => {}
                     }
                 }
-                let mut nonce = acct.nonce;
-                while occupied_nonces.contains(&nonce) {
-                    nonce = nonce.checked_add(1).ok_or_else(|| {
-                        (
-                            "500 Internal Server Error",
-                            String::from("faucet nonce overflow"),
-                        )
-                    })?;
+                if occupied_nonces.contains(&acct.nonce) {
+                    return Err((
+                        "503 Service Unavailable",
+                        String::from(
+                            "testnet faucet transaction already pending finality; retry shortly",
+                        ),
+                    ));
                 }
+                let nonce = acct.nonce;
                 self.faucet_next_nonce = nonce;
                 self.faucet_inflight_nonces.insert(nonce, Instant::now());
                 (Some(faucet_key), Some(nonce))
             }
         };
 
+        self.faucet_inflight_requesters
+            .insert(requester_key.to_owned(), Instant::now());
+
         Ok(PreparedFaucetShield {
+            requester_key: requester_key.to_owned(),
             mode: self.mode,
             recipient,
             amount_motes,
@@ -4442,6 +4492,7 @@ impl NodeEngine {
     }
 
     pub(crate) fn abort_faucet_shield(&mut self, job: &PreparedFaucetShield) {
+        self.faucet_inflight_requesters.remove(&job.requester_key);
         if let Some(n) = job.used_nonce {
             self.faucet_inflight_nonces.remove(&n);
         }
@@ -4453,6 +4504,7 @@ impl NodeEngine {
         job: &PreparedFaucetShield,
         vtx: VerifiedCryptoTx,
     ) -> DeferredHttpTxOutcome {
+        self.faucet_inflight_requesters.remove(&job.requester_key);
         if let Some(n) = job.used_nonce {
             self.faucet_inflight_nonces.remove(&n);
         }
@@ -4532,6 +4584,9 @@ impl NodeEngine {
             p2p_peers: self.p2p_peer_count(),
             faucet_enabled: self.faucet_enabled,
             onion_pubkey: Some(encode_hex(&self.onion_pubkey())),
+            onion_kem_pubkey: Some(encode_hex(
+                &self.active_onion_keypair().kem_public().to_byte_array(),
+            )),
             epoch_rounds: self.epoch_rounds,
             p2p_sync_gaps: self.p2p_sync_gaps,
             needs_state_sync: self.needs_state_sync,
@@ -4555,16 +4610,19 @@ impl NodeEngine {
             if item.output.asset_id != AssetId::NATIVE_VYLT {
                 continue;
             }
-            let expected_cm = ShieldedOutput::compute_commitment(
-                item.output.asset_id,
-                &item.output.stealth,
-                &item.output.value_commit,
-                &item.output.memo,
-            );
-            if expected_cm != item.output.commitment_hash {
+            if item.output.compute_commitment_for_output() != item.output.commitment_hash {
                 continue;
             }
-            let Some((spend_sk, shared)) = kp.recover_output(&item.output.stealth) else {
+            let recovered = if let Some(ref kem_ct) = item.output.pq_kem_ct {
+                kp.hybrid_kem_keypair().and_then(|kem_kp| {
+                    recover_hybrid_stealth_secret(kp, kem_kp, &item.output.stealth, kem_ct)
+                        .ok()
+                        .map(|r| (r.one_time_spend_sk(), r.shared_scalar()))
+                })
+            } else {
+                kp.recover_output(&item.output.stealth)
+            };
+            let Some((spend_sk, shared)) = recovered else {
                 continue;
             };
             let nf = derive_key_image_nullifier(spend_sk, &item.output.commitment_hash);
@@ -4737,9 +4795,17 @@ impl NodeEngine {
         let mut spend_secrets = Vec::with_capacity(selected.len());
 
         for (leaf_idx, out, _, in_blind, _) in &selected {
-            let (spend_sk, _) = sender_kp
-                .recover_output(&out.stealth)
-                .ok_or_else(|| String::from("failed recovering owned spend key"))?;
+            let recovered = if let Some(ref kem_ct) = out.pq_kem_ct {
+                sender_kp.hybrid_kem_keypair().and_then(|kem_kp| {
+                    recover_hybrid_stealth_secret(&sender_kp, kem_kp, &out.stealth, kem_ct)
+                        .ok()
+                        .map(|r| (r.one_time_spend_sk(), r.shared_scalar()))
+                })
+            } else {
+                sender_kp.recover_output(&out.stealth)
+            };
+            let (spend_sk, _) =
+                recovered.ok_or_else(|| String::from("failed recovering owned spend key"))?;
             let nf = derive_key_image_nullifier(spend_sk, &out.commitment_hash);
             let mem_proof = self
                 .ledger
@@ -4765,7 +4831,7 @@ impl NodeEngine {
                 asset_id: out.asset_id,
                 stealth: out.stealth,
                 value_commit: out.value_commit,
-                memo_digest: out.memo.digest(),
+                memo_digest: out.effective_memo_digest(),
                 nullifier: nf,
                 membership_proof: mem_proof,
                 spend_auth,
@@ -5111,7 +5177,21 @@ impl NodeEngine {
 
                 if self.mode == NodeMode::Demo && !self.demo_wallets.is_empty() {
                     for (name, kp) in &self.demo_wallets {
-                        if let Some((spend_sk, shared)) = kp.recover_output(&item.output.stealth) {
+                        let recovered = if let Some(ref kem_ct) = item.output.pq_kem_ct {
+                            kp.hybrid_kem_keypair().and_then(|kem_kp| {
+                                recover_hybrid_stealth_secret(
+                                    kp,
+                                    kem_kp,
+                                    &item.output.stealth,
+                                    kem_ct,
+                                )
+                                .ok()
+                                .map(|r| (r.one_time_spend_sk(), r.shared_scalar()))
+                            })
+                        } else {
+                            kp.recover_output(&item.output.stealth)
+                        };
+                        if let Some((spend_sk, shared)) = recovered {
                             let nf =
                                 derive_key_image_nullifier(spend_sk, &item.output.commitment_hash);
                             spent = self.ledger.spent_nullifiers.contains(&nf);
@@ -5121,12 +5201,7 @@ impl NodeEngine {
                                 let valid_commit = plain.asset_id == AssetId::NATIVE_VYLT
                                     && item.output.asset_id == AssetId::NATIVE_VYLT
                                     && item.output.commitment_hash
-                                        == ShieldedOutput::compute_commitment(
-                                            item.output.asset_id,
-                                            &item.output.stealth,
-                                            &item.output.value_commit,
-                                            &item.output.memo,
-                                        )
+                                        == item.output.compute_commitment_for_output()
                                     && ValueCommitment::commit_asset(
                                         plain.asset_id,
                                         plain.value_motes,

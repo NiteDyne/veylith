@@ -333,13 +333,13 @@ fn encrypted_wire_capture_hides_plaintext_tokens_and_rejects_bit_flip() {
     let tamper_thread = std::thread::spawn(move || {
         let (mut inbound, _) = tamper_listener.accept().unwrap();
         let mut outbound = TcpStream::connect(bad_addr).unwrap();
-        let mut h1 = [0u8; 64];
+        let mut h1 = vec![0u8; crate::wire::TCP_HANDSHAKE_MSG1_LEN];
         inbound.read_exact(&mut h1).unwrap();
         outbound.write_all(&h1).unwrap();
-        let mut h2 = [0u8; 128];
+        let mut h2 = vec![0u8; crate::wire::TCP_HANDSHAKE_MSG2_LEN];
         outbound.read_exact(&mut h2).unwrap();
         inbound.write_all(&h2).unwrap();
-        let mut h3 = [0u8; 64];
+        let mut h3 = [0u8; crate::wire::TCP_HANDSHAKE_MSG3_LEN];
         inbound.read_exact(&mut h3).unwrap();
         outbound.write_all(&h3).unwrap();
         let mut frame = Vec::new();
@@ -1688,6 +1688,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         pex_cooldown: HashMap::new(),
         pex_last_from: HashMap::new(),
         peer_msg_rate: HashMap::new(),
+        consensus_peer_rate: HashMap::new(),
         consensus_author_rate: HashMap::new(),
         committee_keys: HashSet::new(),
         bridge_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -1713,7 +1714,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
     let srv_inner = Arc::clone(&inner);
     let srv_shutdown = Arc::clone(&shutdown);
     let srv_sender = OutboundSender::Tcp {
-        identity: OnionKeypair::from_seed(1),
+        identity: Arc::new(OnionKeypair::from_seed(1)),
         pinned_peers: Arc::new(Mutex::new(HashMap::new())),
         tofu_peers: Arc::new(Mutex::new(quic::TofuCache::default())),
         inner: Arc::clone(&inner),
@@ -1778,53 +1779,65 @@ fn obfs_bridge_rejects_mitm_server_hello_without_static_secret() {
     // MITM knows victim_pk (public) but NOT victim_key's secret scalar.
     let mitm_thread = std::thread::spawn(move || {
         let (mut sock, _) = mitm_listener.accept().unwrap();
-        let mut client_hdr = [0u8; 65];
+        let mut client_hdr = vec![0u8; crate::obfs::OBFS_CLIENT_HDR_LEN];
         sock.read_exact(&mut client_hdr).unwrap();
         let mut client_nonce = [0u8; 16];
         client_nonce.copy_from_slice(&client_hdr[0..16]);
 
+        let km_len = 32 + veylith_crypto::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN;
         let mut h = blake3::Hasher::new_keyed(&victim_pk);
-        h.update(b"veylith.obfs.client_mask.v1");
+        h.update(b"veylith.obfs.client_mask.v2");
         h.update(&client_nonce);
-        let mut mask_out = [0u8; 33];
+        let mut mask_out = vec![0u8; km_len + 1];
         h.finalize_xof().fill(&mut mask_out);
         let mut e_pub = [0u8; 32];
         for i in 0..32 {
             e_pub[i] = client_hdr[16 + i] ^ mask_out[i];
         }
-        let pad_len = usize::from(client_hdr[64] ^ mask_out[32]);
+        let mut client_kem_pk = [0u8; veylith_crypto::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN];
+        for i in 0..client_kem_pk.len() {
+            client_kem_pk[i] = client_hdr[16 + 32 + i] ^ mask_out[32 + i];
+        }
+        let pad_len = usize::from(client_hdr[16 + km_len + 16] ^ mask_out[km_len]);
         if pad_len > 0 {
             let mut drain = vec![0u8; pad_len];
             sock.read_exact(&mut drain).unwrap();
         }
 
-        // Forge server hello with a tag keyed on public victim_pk (old v2 behavior) instead of shared_static.
+        // Forge server hello with a tag keyed on public victim_pk instead of shared_static.
         let srv_nonce = [0x42u8; 16];
         let fake_srv_kp = BridgeKeypair::from_seed(8882);
         let s_pub = fake_srv_kp.public();
+        let fake_ct = [0x11u8; veylith_crypto::pq_kem::HYBRID_KEM_CIPHERTEXT_LEN];
+        let srv_km_len = 32 + fake_ct.len();
         let mut sh = blake3::Hasher::new_keyed(&victim_pk);
-        sh.update(b"veylith.obfs.srv_mask.v1");
+        sh.update(b"veylith.obfs.srv_mask.v2");
         sh.update(&srv_nonce);
-        let mut srv_mask = [0u8; 33];
+        let mut srv_mask = vec![0u8; srv_km_len + 1];
         sh.finalize_xof().fill(&mut srv_mask);
-        let mut masked_s = [0u8; 32];
+        let mut masked_srv = vec![0u8; srv_km_len];
         for i in 0..32 {
-            masked_s[i] = s_pub[i] ^ srv_mask[i];
+            masked_srv[i] = s_pub[i] ^ srv_mask[i];
         }
-        let masked_pad_len = srv_mask[32];
+        for i in 0..fake_ct.len() {
+            masked_srv[32 + i] = fake_ct[i] ^ srv_mask[32 + i];
+        }
+        let masked_pad_len = srv_mask[srv_km_len];
 
         let mut th = blake3::Hasher::new_keyed(&victim_pk);
-        th.update(b"veylith.obfs.srv_auth.v3");
+        th.update(b"veylith.obfs.srv_auth.v4");
         th.update(&client_nonce);
         th.update(&e_pub);
+        th.update(&client_kem_pk);
         th.update(&srv_nonce);
         th.update(&s_pub);
+        th.update(&fake_ct);
         th.update(&[masked_pad_len]);
         let forged_tag = th.finalize();
 
-        let mut reply = Vec::with_capacity(65);
+        let mut reply = Vec::with_capacity(crate::obfs::OBFS_SERVER_HDR_LEN);
         reply.extend_from_slice(&srv_nonce);
-        reply.extend_from_slice(&masked_s);
+        reply.extend_from_slice(&masked_srv);
         reply.extend_from_slice(&forged_tag.as_bytes()[..16]);
         reply.push(masked_pad_len);
         let _ = sock.write_all(&reply);
@@ -2207,6 +2220,62 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         penalize_identity_mismatch(&node.inner, &node.tcp_pinned_peers, spoof_v6);
     }
     assert!(!node.is_banned(&cfg_v6));
+
+    // 7. Forged consensus frames from attacker IPs must NOT consume an honest committee validator's author rate budget.
+    let honest_val = TrapdoorValidatorKey::generate(&mut rng);
+    node.set_committee_keys(HashSet::from([honest_val.burn_commitment]));
+    let forged_att = P2pCheckpointAttestation {
+        epoch: 1,
+        next_round: 3,
+        bundle_digest: [0x77; 32],
+        validator_burn_commitment: honest_val.burn_commitment,
+        sig_r: [0x11; 32],
+        sig_s: [0x22; 32],
+    };
+    for ip_idx in 1..=50u8 {
+        let atk_peer: SocketAddr = format!("203.0.113.{ip_idx}:9001").parse().unwrap();
+        for _ in 0..3 {
+            assert!(!dispatch_inbound_wire_message(
+                WireMessage::CheckpointAttest(forged_att),
+                atk_peer,
+                &node.inner,
+                &node.sender,
+            ));
+        }
+    }
+    let (hon_r, hon_s) = honest_val.sign_checkpoint(&mut rng, &[0x88; 32]);
+    let valid_att = P2pCheckpointAttestation {
+        epoch: 1,
+        next_round: 3,
+        bundle_digest: [0x88; 32],
+        validator_burn_commitment: honest_val.burn_commitment,
+        sig_r: hon_r,
+        sig_s: hon_s,
+    };
+    let honest_peer: SocketAddr = "198.51.100.77:9001".parse().unwrap();
+    assert!(
+        dispatch_inbound_wire_message(
+            WireMessage::CheckpointAttest(valid_att),
+            honest_peer,
+            &node.inner,
+            &node.sender,
+        ),
+        "honest validator attestation must still pass after forged flood from attacker IPs"
+    );
+
+    // 8. Discovery SSRF filter rejects NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), and Teredo (2001:0::/32).
+    for blocked in [
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::1",
+        "2002:7f00:1::1",
+        "2001:0::1",
+    ] {
+        let ip: std::net::IpAddr = blocked.parse().unwrap();
+        assert!(
+            discovery::is_private_or_internal_ip(&ip),
+            "expected {blocked} to be rejected by discovery SSRF filter"
+        );
+    }
 
     node.shutdown();
 }

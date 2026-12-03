@@ -565,21 +565,21 @@ fn handle_post_onion(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) 
         (guard.active_onion_keypair(), guard.p2p_node())
     };
 
-    let packet = if is_binary_content_type(req) {
-        match OnionPacket::decode_bytes(&req.body) {
-            Ok(pkt) => pkt,
-            Err(e) => {
-                return RpcReply::json_err(
-                    400,
-                    "400 Bad Request",
-                    &format!("invalid binary onion packet: {e}"),
-                );
-            }
-        }
-    } else {
-        match serde_json::from_slice::<OnionPacket>(&req.body) {
-            Ok(pkt) => pkt,
-            Err(_) => return RpcReply::json_err(400, "400 Bad Request", "invalid onion JSON"),
+    if !is_binary_content_type(req) {
+        return RpcReply::json_err(
+            415,
+            "415 Unsupported Media Type",
+            "POST /api/onion requires Content-Type: application/octet-stream",
+        );
+    }
+    let packet = match OnionPacket::decode_bytes(&req.body) {
+        Ok(pkt) => pkt,
+        Err(e) => {
+            return RpcReply::json_err(
+                400,
+                "400 Bad Request",
+                &format!("invalid binary onion packet: {e}"),
+            );
         }
     };
 

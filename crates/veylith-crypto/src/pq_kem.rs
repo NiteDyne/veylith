@@ -507,6 +507,26 @@ impl HybridKemKeypair {
         })
     }
 
+    /// Deterministically derives a valid `HybridKemKeypair` from `seed`, advancing a domain-separated
+    /// counter if the derived X25519 scalar ever hits an all-zero edge case.
+    #[must_use]
+    pub fn from_seed_infallible(seed: &[u8; 32]) -> Self {
+        if let Ok(kp) = Self::from_seed(seed) {
+            return kp;
+        }
+        let mut ctr = 1u32;
+        loop {
+            let mut h = blake3::Hasher::new_derive_key("veylith.pq0.hybrid-kem.seed_retry.v1");
+            h.update(seed);
+            h.update(&ctr.to_le_bytes());
+            let next_seed = Zeroizing::new(*h.finalize().as_bytes());
+            if let Ok(kp) = Self::from_seed(&next_seed) {
+                return kp;
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+    }
+
     /// Returns the validated public key corresponding to this keypair.
     #[must_use]
     pub fn public_key(&self) -> HybridKemPublicKey {

@@ -156,10 +156,48 @@ pub struct BatchPublicInputs {
     pub trace_rows: usize,
 }
 
+/// Maximum serialized STARK proof payload accepted during deserialization (`4 MiB`).
+pub const MAX_STARK_PROOF_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn deserialize_bounded_proof_json<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedProofJsonVisitor;
+    impl<'de> serde::de::Visitor<'de> for BoundedProofJsonVisitor {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX_STARK_PROOF_JSON_BYTES} STARK proof bytes")
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            if v.len() > MAX_STARK_PROOF_JSON_BYTES {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            Ok(v.to_vec())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_STARK_PROOF_JSON_BYTES);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(b) = seq.next_element::<u8>()? {
+                if out.len() >= MAX_STARK_PROOF_JSON_BYTES {
+                    return Err(serde::de::Error::invalid_length(out.len() + 1, &self));
+                }
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedProofJsonVisitor)
+}
+
 /// Self-contained serialized Plonky3 FRI-STARK batch transition proof.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeyBatchProof {
     pub public_inputs: BatchPublicInputs,
+    #[serde(deserialize_with = "deserialize_bounded_proof_json")]
     pub proof_json: Vec<u8>,
 }
 

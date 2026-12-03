@@ -806,7 +806,7 @@ impl VeylithApp {
                     ui.add_space(8.0);
                 }
                 ui.label(
-                    RichText::new("Fee: 0.00001 VYLT")
+                    RichText::new("Fee: node base fee")
                         .size(12.5)
                         .color(pal.muted),
                 );

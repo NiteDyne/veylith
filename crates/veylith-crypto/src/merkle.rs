@@ -12,10 +12,42 @@ fn empty_merkle_node() -> [u8; 32] {
     *EMPTY_MERKLE_NODE.get_or_init(|| hash32(b"veylith.merkle.empty.v1", &[]))
 }
 
+/// Maximum binary Merkle path depth supported by `MerkleProof` (`2^63` leaves).
+pub const MAX_MERKLE_PROOF_DEPTH: usize = 63;
+
+fn deserialize_bounded_siblings<'de, D>(deserializer: D) -> Result<Vec<([u8; 32], bool)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedSiblingsVisitor;
+    impl<'de> serde::de::Visitor<'de> for BoundedSiblingsVisitor {
+        type Value = Vec<([u8; 32], bool)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_MERKLE_PROOF_DEPTH} Merkle proof siblings")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_MERKLE_PROOF_DEPTH);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<([u8; 32], bool)>()? {
+                if out.len() >= MAX_MERKLE_PROOF_DEPTH {
+                    return Err(serde::de::Error::invalid_length(out.len() + 1, &self));
+                }
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedSiblingsVisitor)
+}
+
 /// Cryptographic Merkle proof for membership in the global note accumulator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MerkleProof {
     pub leaf_index: usize,
+    #[serde(deserialize_with = "deserialize_bounded_siblings")]
     pub siblings: Vec<([u8; 32], bool)>,
 }
 

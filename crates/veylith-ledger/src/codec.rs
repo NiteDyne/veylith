@@ -1,6 +1,7 @@
 //! Bounded canonical binary encoding helpers reused across `veylith-ledger`, `veylith-consensus`, and `veylith-net`.
 
 use crate::*;
+use veylith_crypto::pq_kem::{HybridKemCiphertext, HYBRID_KEM_CIPHERTEXT_LEN};
 use veylith_crypto::{
     AssetId, EncryptedMemo, ExcessSchnorrProof, MerkleProof, OneTimeOutput, RangeProof64,
     RingSpendProof, RoundTrapdoorSig, SpendAuthProof, ValueCommitment,
@@ -271,6 +272,14 @@ pub fn write_output(w: &mut BinWriter, out: &ShieldedOutput) {
     w.write_bytes32(&rp.b_final);
     w.write_bytes(&out.memo.ciphertext);
     w.write_bytes32(&out.memo.tag);
+    match &out.pq_kem_ct {
+        None => w.write_bool(false),
+        Some(ct) => {
+            w.write_bool(true);
+            let raw = ct.to_byte_array();
+            w.write_bytes(&raw);
+        }
+    }
     w.write_bytes32(&out.commitment_hash);
 }
 
@@ -297,6 +306,15 @@ pub fn read_output(r: &mut BinReader<'_>) -> Result<ShieldedOutput, LedgerError>
     let b_final = r.read_bytes32()?;
     let ciphertext = r.read_bytes(MAX_BINARY_MEMO_BYTES)?;
     let tag = r.read_bytes32()?;
+    let has_pq_kem = r.read_bool()?;
+    let pq_kem_ct = if has_pq_kem {
+        let ct_bytes = r.read_bytes(HYBRID_KEM_CIPHERTEXT_LEN)?;
+        let ct = HybridKemCiphertext::from_bytes(&ct_bytes)
+            .map_err(|_| LedgerError::CorruptSnapshot("invalid hybrid PQ KEM ciphertext"))?;
+        Some(ct)
+    } else {
+        None
+    };
     let commitment_hash = r.read_bytes32()?;
     Ok(ShieldedOutput {
         asset_id,
@@ -316,6 +334,86 @@ pub fn read_output(r: &mut BinReader<'_>) -> Result<ShieldedOutput, LedgerError>
             b_final,
         },
         memo: EncryptedMemo { ciphertext, tag },
+        pq_kem_ct,
+        commitment_hash,
+    })
+}
+
+/// Decodes a standalone `ShieldedOutput` record supporting both pre-PQ-Phase 1 (`32`-byte tail)
+/// and PQ-aware (`33`-byte classical or `1,157`-byte hybrid) storage layouts unambiguously.
+pub fn read_output_compat(r: &mut BinReader<'_>) -> Result<ShieldedOutput, LedgerError> {
+    let asset_id = AssetId(r.read_bytes32()?);
+    let stealth = read_one_time_output(r)?;
+    let value_commit = ValueCommitment(r.read_bytes32()?);
+    let a_commit = r.read_bytes32()?;
+    let s_commit = r.read_bytes32()?;
+    let t1_commit = r.read_bytes32()?;
+    let t2_commit = r.read_bytes32()?;
+    let tau_x = r.read_bytes32()?;
+    let mu = r.read_bytes32()?;
+    let t_hat = r.read_bytes32()?;
+    let mut l_vec = [[0u8; 32]; veylith_crypto::bulletproof::LOG_BITS];
+    for slot in &mut l_vec {
+        *slot = r.read_bytes32()?;
+    }
+    let mut r_vec = [[0u8; 32]; veylith_crypto::bulletproof::LOG_BITS];
+    for slot in &mut r_vec {
+        *slot = r.read_bytes32()?;
+    }
+    let a_final = r.read_bytes32()?;
+    let b_final = r.read_bytes32()?;
+    let ciphertext = r.read_bytes(MAX_BINARY_MEMO_BYTES)?;
+    let tag = r.read_bytes32()?;
+    const LEGACY_TAIL_LEN: usize = 32;
+    const CLASSICAL_V2_TAIL_LEN: usize = 1 + 32;
+    const HYBRID_V2_TAIL_LEN: usize = 1 + 4 + HYBRID_KEM_CIPHERTEXT_LEN + 32;
+    let pq_kem_ct = match r.remaining() {
+        LEGACY_TAIL_LEN => None,
+        CLASSICAL_V2_TAIL_LEN => {
+            if r.read_bool()? {
+                return Err(LedgerError::CorruptSnapshot(
+                    "unexpected PQ KEM flag in classical output record",
+                ));
+            }
+            None
+        }
+        HYBRID_V2_TAIL_LEN => {
+            if !r.read_bool()? {
+                return Err(LedgerError::CorruptSnapshot(
+                    "missing PQ KEM flag in hybrid output record",
+                ));
+            }
+            let ct_bytes = r.read_bytes(HYBRID_KEM_CIPHERTEXT_LEN)?;
+            let ct = HybridKemCiphertext::from_bytes(&ct_bytes)
+                .map_err(|_| LedgerError::CorruptSnapshot("invalid hybrid PQ KEM ciphertext"))?;
+            Some(ct)
+        }
+        _ => {
+            return Err(LedgerError::CorruptSnapshot(
+                "unexpected shielded output binary tail length",
+            ));
+        }
+    };
+    let commitment_hash = r.read_bytes32()?;
+    Ok(ShieldedOutput {
+        asset_id,
+        stealth,
+        value_commit,
+        range_proof: RangeProof64 {
+            a_commit,
+            s_commit,
+            t1_commit,
+            t2_commit,
+            tau_x,
+            mu,
+            t_hat,
+            l_vec,
+            r_vec,
+            a_final,
+            b_final,
+        },
+        memo: EncryptedMemo { ciphertext, tag },
+        pq_kem_ct,
         commitment_hash,
     })
 }

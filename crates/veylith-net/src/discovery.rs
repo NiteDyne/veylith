@@ -99,10 +99,18 @@ pub(crate) fn is_private_or_internal_ip(ip: &IpAddr) -> bool {
                     return is_private_or_internal_ip(&IpAddr::V4(v4));
                 }
             }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            is_ula || is_link_local
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            // RFC 6052 well-known NAT64 (`64:ff9b::/96`) and RFC 8215 local-use NAT64 (`64:ff9b:1::/48`).
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                    || segs[2] == 0x0001);
+            // RFC 3056 / RFC 7526 6to4 (`2002::/16`) and RFC 4380 Teredo (`2001:0::/32`).
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            is_ula || is_link_local || is_nat64 || is_6to4 || is_teredo
         }
     }
 }

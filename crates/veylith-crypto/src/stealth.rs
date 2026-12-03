@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    commitment::AssetId, ct_eq_bytes, decompress_non_identity, hash32, hash_to_scalar,
+    commitment::AssetId,
+    ct_eq_bytes, decompress_non_identity, hash32, hash_to_scalar,
+    pq_kem::{HybridKemKeypair, HybridKemPublicKey},
     random_nonzero_scalar,
 };
 
@@ -15,13 +17,16 @@ pub const MAX_MEMO_TEXT_LEN: usize = 64;
 /// Fixed padded memo plaintext size (`asset_id[32] || value_motes[8] || blinding[32] || len[1] || text[64]`).
 pub const MEMO_PLAINTEXT_LEN: usize = 32 + 8 + 32 + 1 + MAX_MEMO_TEXT_LEN;
 
-/// DKSAP-v2 stealth private/public key material (zeroized on drop).
+/// DKSAP-v2 stealth private/public key material with an optional independent post-quantum
+/// `X25519 + ML-KEM-768` keypair (never derived from `view_sk`, all secret material zeroized on drop).
 #[derive(Clone)]
 pub struct StealthKeypair {
     pub view_sk: Scalar,
     pub view_pk: RistrettoPoint,
     pub spend_sk: Scalar,
     pub spend_pk: RistrettoPoint,
+    kem_seed: Option<[u8; 32]>,
+    kem: Option<HybridKemKeypair>,
 }
 
 impl std::fmt::Debug for StealthKeypair {
@@ -31,6 +36,7 @@ impl std::fmt::Debug for StealthKeypair {
             .field("spend_pk", &self.spend_pk.compress().to_bytes())
             .field("view_sk", &"<redacted>")
             .field("spend_sk", &"<redacted>")
+            .field("has_pq_kem", &self.kem.is_some())
             .finish()
     }
 }
@@ -39,6 +45,10 @@ impl Drop for StealthKeypair {
     fn drop(&mut self) {
         self.view_sk.zeroize();
         self.spend_sk.zeroize();
+        if let Some(ref mut seed) = self.kem_seed {
+            seed.zeroize();
+        }
+        self.kem_seed = None;
     }
 }
 
@@ -58,21 +68,61 @@ pub struct OneTimeOutput {
 }
 
 impl StealthKeypair {
-    /// Generates a fresh dual-key stealth identity with non-zero secrets.
+    /// Generates a fresh dual-key stealth identity with non-zero classical scalars and an
+    /// independent CSPRNG 32-byte seed for its cached `X25519 + ML-KEM-768` keypair.
     pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
         let view_sk = random_nonzero_scalar(rng);
         let spend_sk = random_nonzero_scalar(rng);
-        Self::from_secrets(view_sk, spend_sk)
+        let mut kem_seed = Zeroizing::new([0u8; 32]);
+        loop {
+            rng.fill_bytes(&mut *kem_seed);
+            if *kem_seed != [0u8; 32] {
+                break;
+            }
+        }
+        let kem = HybridKemKeypair::from_seed_infallible(&kem_seed);
+        Self {
+            view_sk,
+            view_pk: RistrettoPoint::mul_base(&view_sk),
+            spend_sk,
+            spend_pk: RistrettoPoint::mul_base(&spend_sk),
+            kem_seed: Some(*kem_seed),
+            kem: Some(kem),
+        }
     }
 
-    /// Reconstructs a dual-key stealth identity from existing private scalars.
+    /// Reconstructs a classical-only stealth identity from existing private scalars without
+    /// deriving a post-quantum KEM key from `view_sk`.
     pub fn from_secrets(view_sk: Scalar, spend_sk: Scalar) -> Self {
         Self {
             view_sk,
             view_pk: RistrettoPoint::mul_base(&view_sk),
             spend_sk,
             spend_pk: RistrettoPoint::mul_base(&spend_sk),
+            kem_seed: None,
+            kem: None,
         }
+    }
+
+    /// Reconstructs a dual-key stealth identity paired with an independent non-zero 32-byte
+    /// post-quantum `X25519 + ML-KEM-768` seed.
+    pub fn from_secrets_with_kem_seed(
+        view_sk: Scalar,
+        spend_sk: Scalar,
+        kem_seed: [u8; 32],
+    ) -> Option<Self> {
+        if view_sk == Scalar::ZERO || spend_sk == Scalar::ZERO || kem_seed == [0u8; 32] {
+            return None;
+        }
+        let kem = HybridKemKeypair::from_seed_infallible(&kem_seed);
+        Some(Self {
+            view_sk,
+            view_pk: RistrettoPoint::mul_base(&view_sk),
+            spend_sk,
+            spend_pk: RistrettoPoint::mul_base(&spend_sk),
+            kem_seed: Some(kem_seed),
+            kem: Some(kem),
+        })
     }
 
     /// Returns the compact compressed stealth address.
@@ -81,6 +131,24 @@ impl StealthKeypair {
             view_pk: self.view_pk.compress().to_bytes(),
             spend_pk: self.spend_pk.compress().to_bytes(),
         }
+    }
+
+    /// Exports this account's independent 32-byte post-quantum KEM seed if present.
+    #[must_use]
+    pub fn kem_seed(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.kem_seed.map(Zeroizing::new)
+    }
+
+    /// Returns a cached reference to this account's independent `X25519 + ML-KEM-768` keypair.
+    #[must_use]
+    pub fn hybrid_kem_keypair(&self) -> Option<&HybridKemKeypair> {
+        self.kem.as_ref()
+    }
+
+    /// Returns this account's independent `HybridKemPublicKey` (`1,216` bytes) if configured.
+    #[must_use]
+    pub fn hybrid_kem_public_key(&self) -> Option<HybridKemPublicKey> {
+        self.kem.as_ref().map(HybridKemKeypair::public_key)
     }
 
     /// Scans an on-chain output; returns `(one_time_spend_sk, shared_secret)` if owned.
@@ -175,9 +243,44 @@ impl Drop for NoteMemoPlaintext {
     }
 }
 
+fn deserialize_bounded_memo_ciphertext<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedMemoVisitor;
+    impl<'de> serde::de::Visitor<'de> for BoundedMemoVisitor {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MEMO_PLAINTEXT_LEN} encrypted memo bytes")
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            if v.len() > MEMO_PLAINTEXT_LEN {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            Ok(v.to_vec())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MEMO_PLAINTEXT_LEN);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(b) = seq.next_element::<u8>()? {
+                if out.len() >= MEMO_PLAINTEXT_LEN {
+                    return Err(serde::de::Error::invalid_length(out.len() + 1, &self));
+                }
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedMemoVisitor)
+}
+
 /// Fixed-length authenticated encrypted memo payload stored inside a `ShieldedOutput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedMemo {
+    #[serde(deserialize_with = "deserialize_bounded_memo_ciphertext")]
     pub ciphertext: Vec<u8>,
     pub tag: [u8; 32],
 }

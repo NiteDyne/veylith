@@ -1575,3 +1575,121 @@ fn is_transport_encrypted_requires_tls_or_onion_service() {
     );
     assert!(local_proxy.is_loopback());
 }
+
+#[test]
+fn pq_phase1_hybrid_mlkem_stealth_output_roundtrip_spend_and_pq_sphinx_onion_e2e() {
+    use veylith_crypto::onion::PqOnionHop;
+    use veylith_crypto::pq_kem::HybridKemPublicKey;
+    use veylith_ledger::ShieldedOutput;
+
+    let engine = Arc::new(RwLock::new(NodeEngine::new(8801).expect("boot node")));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    // 1. Health endpoint advertises paired ML-KEM-768 onion_kem_pubkey.
+    let health = client.fetch_health().expect("health");
+    let kem_hex = health
+        .onion_kem_pubkey
+        .as_deref()
+        .expect("health must expose onion_kem_pubkey");
+    let kem_bytes = veylith_crypto::decode_hex(kem_hex).expect("valid kem hex");
+    let node_kem_pk = HybridKemPublicKey::from_bytes(&kem_bytes).expect("valid node kem pk");
+    let node_onion_pk =
+        decode_hex32(health.onion_pubkey.as_deref().expect("onion_pubkey")).expect("onion pk");
+
+    let mut rng = DeterministicRng::from_seed(8802);
+    let alice = StealthKeypair::generate(&mut rng);
+    let bob = StealthKeypair::generate(&mut rng);
+    let charlie = StealthKeypair::generate(&mut rng);
+    let alice_addr = format!(
+        "{}:{}",
+        encode_hex(&alice.address().view_pk),
+        encode_hex(&alice.address().spend_pk)
+    );
+    client.request_faucet(&alice_addr, 100).expect("faucet 100");
+
+    // 2. Hybrid PQ send (Alice -> Bob): BOTH slots carry pq_kem_ct (zero change-slot leak),
+    // and binary codec roundtrips + tamper/strip detection hold.
+    let bob_kem_pk = bob.hybrid_kem_public_key().expect("bob independent pq kem");
+    let tx_pq = build_preferred_private_send_tx_with_pq(
+        &mut rng,
+        &client,
+        &alice,
+        &bob.address(),
+        Some(&bob_kem_pk),
+        40 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "pq-hndl-note",
+    )
+    .expect("build hybrid PQ send");
+    let pq_outputs = match &tx_pq {
+        VeyTx::Shielded { outputs, .. } | VeyTx::RingShielded { outputs, .. } => outputs,
+        _ => panic!("expected shielded tx"),
+    };
+    assert_eq!(pq_outputs.len(), 2);
+    assert!(
+        pq_outputs.iter().all(|o| o.pq_kem_ct.is_some()),
+        "both recipient and change slots must carry pq_kem_ct to avoid slot fingerprinting"
+    );
+    for out in pq_outputs {
+        let bin = out.encode_binary();
+        let decoded = ShieldedOutput::decode_binary(&bin).expect("decode hybrid PQ output");
+        assert_eq!(&decoded, out);
+        assert!(
+            bob.recover_output(&out.stealth).is_none(),
+            "classical view_sk alone must NOT recover hybrid PQ stealth output"
+        );
+        // Stripping pq_kem_ct must invalidate commitment_hash.
+        let mut stripped = out.clone();
+        stripped.pq_kem_ct = None;
+        assert!(stripped.verify_integrity_without_range().is_err());
+    }
+
+    // 3. Submit the hybrid PQ tx wrapped inside a v2 hybrid PQ Sphinx onion (`ONION_VERSION_PQ`) via binary /api/onion.
+    let onion_resp = client
+        .submit_tx_via_pq_onion(
+            &[PqOnionHop {
+                node_pubkey: node_onion_pk,
+                kem_pubkey: node_kem_pk,
+                next_addr: None,
+            }],
+            &tx_pq,
+        )
+        .expect("submit v2 PQ Sphinx onion over binary HTTP");
+    assert!(matches!(
+        onion_resp,
+        veylith_node::OnionSubmitResponse::Committed(_)
+    ));
+
+    // 4. Bob scans his hybrid PQ note and spends it via RingShielded to Charlie with hybrid PQ!
+    let notes_after = client.fetch_notes().expect("notes after PQ send");
+    let bob_notes = scan_notes(&bob, &notes_after);
+    assert_eq!(bob_notes.len(), 1);
+    assert_eq!(bob_notes[0].value_motes, 40 * MOTES_PER_VYLT);
+    assert_eq!(bob_notes[0].memo_text, "pq-hndl-note");
+
+    let charlie_kem_pk = charlie
+        .hybrid_kem_public_key()
+        .expect("charlie independent pq kem");
+    let tx_bob_ring = build_preferred_private_send_tx_with_pq(
+        &mut rng,
+        &client,
+        &bob,
+        &charlie.address(),
+        Some(&charlie_kem_pk),
+        15 * MOTES_PER_VYLT,
+        DEFAULT_FEE_MOTES,
+        "pq-ring-spend",
+    )
+    .expect("Bob spends hybrid PQ note via RingShielded");
+    assert!(matches!(tx_bob_ring, VeyTx::RingShielded { .. }));
+    client
+        .submit_tx(&tx_bob_ring)
+        .expect("submit Bob PQ ring spend");
+
+    let notes_final = client.fetch_notes().expect("notes final");
+    let charlie_notes = scan_notes(&charlie, &notes_final);
+    assert_eq!(charlie_notes.len(), 1);
+    assert_eq!(charlie_notes[0].value_motes, 15 * MOTES_PER_VYLT);
+    assert_eq!(charlie_notes[0].memo_text, "pq-ring-spend");
+}

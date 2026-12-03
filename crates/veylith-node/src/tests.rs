@@ -4740,3 +4740,291 @@ fn pass7_rollover_gating_next_epoch_author_cap_and_checkpoint_replay_guard() {
         "expected equal-round replay rejection, got: {replay_err}"
     );
 }
+
+#[test]
+fn pass8_epoch_sealing_prevents_final_wave_fork_and_blocks_checkpoint_rollback_and_faucet_overlap()
+{
+    use veylith_crypto::{encode_hex, DeterministicRng, StealthKeypair, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(9801);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+
+    // 1. Multi-operator epoch_rounds = 16 (n=4, f=1 => seal_min_round = 9, waves 9 and 12).
+    // Node A and Node B both execute sealing anchor round 9. At final wave 12, Node B receives
+    // all 4 round-14 headers (committing wave 12 in its DAG) while Node A only receives 3
+    // round-14 headers (2 certifiers + 1 non-certifier -> wave 12 NOT committed in Node A's DAG).
+    // Both nodes MUST stop executing at sealing anchor round 9 and roll over to epoch 2 with
+    // identical ledger root, executed_headers, rewards, and committee.
+    let mut nodes: Vec<NodeEngine> = (0..4)
+        .map(|slot| {
+            let cfg = NodeConfig {
+                seed: 9802,
+                mode: NodeMode::Testnet,
+                enable_faucet: false,
+                faucet_cooldown_secs: 60,
+                max_faucet_vylt: 100,
+                validator_slots: Some(vec![slot]),
+                epoch_rounds: Some(16),
+            };
+            NodeEngine::new_with_store(cfg, None, vals.clone()).expect("boot slot node")
+        })
+        .collect();
+    assert_eq!(nodes[0].epoch_seal_min_round(), 9);
+
+    let mut r0_hdrs = Vec::new();
+    for node in &nodes {
+        r0_hdrs.extend(node.dag.all_headers().cloned());
+    }
+    for node in &mut nodes {
+        let _ = node.apply_remote_headers(r0_hdrs.clone());
+    }
+    // Advance all 4 nodes through round 11 (wave 9 commits at round 11 and seals epoch).
+    for round in 1..=11u64 {
+        let mut round_hdrs = Vec::new();
+        for node in &mut nodes {
+            if node.next_round == round {
+                let (r, hdrs) = node.advance_round_collect_headers(&[]).expect("advance");
+                assert_eq!(r, round);
+                round_hdrs.extend(hdrs);
+            }
+        }
+        for node in &mut nodes {
+            for h in &round_hdrs {
+                if h.round == round {
+                    let _ = node.dag.insert_header(h.clone());
+                }
+            }
+            let _ = node.execute_committed_anchors();
+        }
+    }
+    assert!(nodes[0].executed_anchor_rounds.contains(&9));
+    assert!(nodes[1].executed_anchor_rounds.contains(&9));
+
+    // Construct the exact final-wave (round 12) disagreement scenario:
+    // - Pick a non-leader validator `non_voter_idx` to NOT receive wave-12 leader's header at round 12
+    //   and to receive only 2 voters + its own non-voter at round 13, so its round-14 header is NOT
+    //   a certifier of A_12, while the other 3 validators ARE certifiers of A_12.
+    let leader12_burn = nodes[0].dag.round_leader(12).expect("leader 12");
+    let leader12_idx = vals
+        .iter()
+        .position(|v| v.burn_commitment == leader12_burn)
+        .expect("leader12 idx");
+    let non_voter_idx = (leader12_idx + 3) % 4;
+    let voters: Vec<usize> = (0..4).filter(|&i| i != non_voter_idx).collect();
+    let withheld_cert_idx = voters[2];
+    let kept_certs = [voters[0], voters[1]];
+
+    // Round 12: all 4 propose. `non_voter_idx` omits `leader12_idx` (receives the other 3).
+    let mut r12_hdrs = Vec::new();
+    for node in &mut nodes {
+        let (r, hdrs) = node.advance_round_collect_headers(&[]).expect("r12");
+        assert_eq!(r, 12);
+        r12_hdrs.push(hdrs[0].clone());
+    }
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        for (h_idx, h) in r12_hdrs.iter().enumerate() {
+            if idx == non_voter_idx && h_idx == leader12_idx {
+                continue;
+            }
+            let _ = node.dag.insert_header(h.clone());
+        }
+    }
+
+    // Round 13: `voters` vote for A_12; `non_voter_idx` cites 3 non-leader headers (not a voter).
+    // Deliver only `{kept_certs[0], kept_certs[1], non_voter_idx}` to `non_voter_idx` so its
+    // round-14 header cites only 2 voters (not a certifier).
+    let mut r13_hdrs = Vec::new();
+    for node in &mut nodes {
+        let (r, hdrs) = node.advance_round_collect_headers(&[]).expect("r13");
+        assert_eq!(r, 13);
+        r13_hdrs.push(hdrs[0].clone());
+    }
+    // Deliver `r12[leader12_idx]` to `non_voter_idx` AFTER round-13 proposal so it can accept
+    // `r13[kept_certs[0]]` and `r13[kept_certs[1]]` (which cite `A_12`), while omitting `withheld_cert_idx`
+    // so `r14[non_voter_idx]` cites only 2 voters (NOT a certifier of `A_12`).
+    let _ = nodes[non_voter_idx]
+        .dag
+        .insert_header(r12_hdrs[leader12_idx].clone());
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        for (h_idx, h) in r13_hdrs.iter().enumerate() {
+            if idx == non_voter_idx && h_idx == withheld_cert_idx {
+                continue;
+            }
+            let _ = node.dag.insert_header(h.clone());
+        }
+    }
+
+    // Round 14: `voters` produce 3 certifiers; `non_voter_idx` produces a valid non-certifier.
+    // Deliver `{kept_certs[0], kept_certs[1], non_voter_idx}` (omitting `withheld_cert_idx`)
+    // before round 15 so round-15 quorum headers do NOT cite `r14[withheld_cert_idx]`.
+    let mut r14_hdrs = Vec::new();
+    for node in &mut nodes {
+        let (r, hdrs) = node.advance_round_collect_headers(&[]).expect("r14");
+        assert_eq!(r, 14);
+        r14_hdrs.push(hdrs[0].clone());
+    }
+    let _ = nodes[non_voter_idx]
+        .dag
+        .insert_header(r13_hdrs[withheld_cert_idx].clone());
+    let node_a = kept_certs[0];
+    let node_b = kept_certs[1];
+    let r15_participants = [node_a, node_b, non_voter_idx];
+    for &n_idx in &r15_participants {
+        for &h_idx in &r15_participants {
+            let _ = nodes[n_idx].dag.insert_header(r14_hdrs[h_idx].clone());
+        }
+    }
+
+    // Round 15 (final round): participants propose citing `{r14[node_a], r14[node_b], r14[non_voter]}`.
+    let mut r15_quorum = Vec::new();
+    for &n_idx in &r15_participants {
+        let (r, hdrs) = nodes[n_idx]
+            .advance_round_collect_headers(&[])
+            .expect("r15");
+        assert_eq!(r, 15);
+        r15_quorum.extend(hdrs);
+    }
+
+    // Deliver the 3rd certifier `r14[withheld_cert_idx]` ONLY to Node B, causing Node B's DAG to
+    // commit final wave 12 while Node A's DAG has only 2 certifiers and does NOT commit wave 12.
+    let _ = nodes[node_b]
+        .dag
+        .insert_header(r14_hdrs[withheld_cert_idx].clone());
+    let _ = nodes[node_a].execute_committed_anchors();
+    let _ = nodes[node_b].execute_committed_anchors();
+    assert!(nodes[node_b].dag.committed_rounds.contains(&12));
+    assert!(!nodes[node_a].dag.committed_rounds.contains(&12));
+    assert!(!nodes[node_a].executed_anchor_rounds.contains(&12));
+    assert!(!nodes[node_b].executed_anchor_rounds.contains(&12));
+
+    // Deliver round-15 quorum -> BOTH Node A and Node B roll over to epoch 2 with IDENTICAL state!
+    let _ = nodes[node_a].apply_remote_headers(r15_quorum.clone());
+    let _ = nodes[node_b].apply_remote_headers(r15_quorum);
+    assert_eq!(nodes[node_a].epoch, 2);
+    assert_eq!(nodes[node_b].epoch, 2);
+    assert_eq!(
+        nodes[node_a].ledger.accumulator.root(),
+        nodes[node_b].ledger.accumulator.root()
+    );
+    assert_eq!(
+        nodes[node_a].ledger.validator_rewards_motes,
+        nodes[node_b].ledger.validator_rewards_motes
+    );
+    assert_eq!(
+        nodes[node_a].ledger.fee_market.base_fee_motes,
+        nodes[node_b].ledger.fee_market.base_fee_motes
+    );
+
+    // 2. Same-epoch checkpoint with strict next_round < local.next_round must be rejected even if
+    // executed_anchor_count is higher (prevents rollback behind anti-equivocation WAL).
+    let cfg_demo = NodeConfig {
+        seed: 9803,
+        mode: NodeMode::Demo,
+        epoch_rounds: Some(16),
+        ..NodeConfig::default()
+    };
+    let mut older_more_anchors = NodeEngine::new_with_config(cfg_demo.clone(), None).unwrap();
+    let mut newer_local = NodeEngine::new_with_config(cfg_demo, None).unwrap();
+    for _ in 0..4 {
+        older_more_anchors.advance_round(&[]).unwrap();
+    }
+    for _ in 0..6 {
+        newer_local.advance_round(&[]).unwrap();
+    }
+    // Simulate newer_local having fewer executed anchors (e.g. missing manifest) while at higher next_round.
+    newer_local.executed_anchor_count = 0;
+    let older_bundle = older_more_anchors.export_checkpoint_bundle().unwrap();
+    assert!(older_bundle.summary.next_round < newer_local.next_round);
+    assert!(older_bundle.summary.executed_anchor_count > newer_local.executed_anchor_count);
+    let rollback_err = newer_local
+        .import_verified_checkpoint(older_bundle)
+        .expect_err("strict next_round rollback in same epoch must be rejected");
+    assert!(rollback_err.contains("precedes local"));
+
+    // 3. Faucet per-IP in-flight reservation (429) and Testnet pending-finality rejection (503).
+    let mut faucet_node = NodeEngine::new_with_config(
+        NodeConfig {
+            seed: 9804,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            faucet_cooldown_secs: 60,
+            max_faucet_vylt: 100,
+            validator_slots: Some(vec![0]),
+            epoch_rounds: Some(16),
+        },
+        None,
+    )
+    .unwrap();
+    let user = StealthKeypair::generate(&mut rng);
+    let addr = format!(
+        "{}:{}",
+        encode_hex(&user.address().view_pk),
+        encode_hex(&user.address().spend_pk)
+    );
+    let job1 = faucet_node
+        .prepare_faucet_shield("198.51.100.10", &addr, 10)
+        .expect("first faucet prepare succeeds");
+    // Same IP concurrent prepare -> 429 before Bulletproof proving.
+    let dup_ip = faucet_node
+        .prepare_faucet_shield("198.51.100.10", &addr, 10)
+        .err()
+        .expect("same-IP concurrent faucet must fail");
+    assert_eq!(dup_ip.0, "429 Too Many Requests");
+    // Different IP while Testnet nonce is in flight -> 503 before Bulletproof proving.
+    let diff_ip = faucet_node
+        .prepare_faucet_shield("198.51.100.11", &addr, 10)
+        .err()
+        .expect("overlapping testnet faucet nonce must fail with 503");
+    assert_eq!(diff_ip.0, "503 Service Unavailable");
+    faucet_node.abort_faucet_shield(&job1);
+
+    // 4. POST /api/onion rejects application/json with 415 Unsupported Media Type.
+    let json_onion_req = http::HttpRequest {
+        method: String::from("POST"),
+        path: String::from("/api/onion"),
+        query: String::new(),
+        headers: vec![
+            (String::from("host"), String::from("127.0.0.1:8080")),
+            (
+                String::from("content-type"),
+                String::from("application/json"),
+            ),
+        ],
+        body: b"[]".to_vec(),
+        peer_addr: None,
+    };
+    let err = http::validate_post_security(&json_onion_req)
+        .expect_err("JSON POST /api/onion must return 415");
+    assert_eq!(err.0, "415 Unsupported Media Type");
+
+    // 5. Bounded JSON deserializers reject oversized crypto/prover vectors.
+    let z32 = [0u8; 32];
+    let over_memo = serde_json::json!({
+        "ciphertext": vec![0u8; veylith_crypto::MEMO_PLAINTEXT_LEN + 1],
+        "tag": z32,
+    });
+    assert!(serde_json::from_value::<veylith_crypto::EncryptedMemo>(over_memo).is_err());
+    let over_merkle = serde_json::json!({
+        "leaf_index": 0,
+        "siblings": vec![(z32, false); veylith_crypto::MAX_MERKLE_PROOF_DEPTH + 1],
+    });
+    assert!(serde_json::from_value::<veylith_crypto::MerkleProof>(over_merkle).is_err());
+    let over_ring = serde_json::json!({
+        "m": 6,
+        "a_commit": z32,
+        "b_commit": z32,
+        "c_commit": z32,
+        "d_commit": z32,
+        "x_commits": vec![z32; (veylith_crypto::triptych::MAX_RING_LOG2 as usize) + 1],
+        "y_commits": [],
+        "z_commits": [],
+        "f_scalars": [],
+        "z1": z32,
+        "z2": z32,
+        "z_a": z32,
+        "z_b": z32,
+    });
+    assert!(serde_json::from_value::<veylith_crypto::RingSpendProof>(over_ring).is_err());
+}

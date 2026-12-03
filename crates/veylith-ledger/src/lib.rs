@@ -139,7 +139,7 @@ impl PqRecoveryRegistrationProof {
                 asset_id: output.asset_id,
                 stealth: output.stealth,
                 value_commit: output.value_commit,
-                memo_digest: output.memo.digest(),
+                memo_digest: output.effective_memo_digest(),
                 nullifier,
                 membership_proof,
                 spend_auth,
@@ -1083,7 +1083,8 @@ impl LedgerState {
         }
         if proof.spend.stealth != committed.stealth
             || proof.spend.value_commit != committed.value_commit
-            || proof.spend.memo_digest != committed.memo.digest()
+            || proof.spend.memo_digest != committed.effective_memo_digest()
+            || proof.spend.commitment_hash() != committed.commitment_hash
         {
             return Err(LedgerError::InvalidMembershipProof);
         }

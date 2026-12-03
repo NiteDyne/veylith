@@ -4430,3 +4430,117 @@ fn from_snapshot_validates_vesting_claim_nullifiers_ecosystem_epochs_and_retired
         Err(LedgerError::CorruptSnapshot(_))
     ));
 }
+
+#[test]
+fn pq_hybrid_output_recovery_registration_and_legacy_binary_compat_decode() {
+    let mut rng = DeterministicRng::from_seed(8803);
+    let alice = StealthKeypair::generate(&mut rng);
+    let alice_t = veylith_crypto::TransparentKeypair::generate(&mut rng);
+    let alice_kem_pk = alice.hybrid_kem_public_key().expect("alice pq kem");
+    let mut ledger = LedgerState::bootstrap(1_000_000, [1u8; 32]).unwrap();
+
+    // Create a hybrid PQ shielded output via Mixed genesis shield.
+    let val = 10 * MOTES_PER_VYLT;
+    let fee = 10_000u64;
+    let tx_sk = veylith_crypto::random_nonzero_scalar(&mut rng);
+    let derived = veylith_crypto::derive_hybrid_stealth_secret(
+        &mut rng,
+        &alice.address(),
+        &alice_kem_pk,
+        tx_sk,
+        0,
+    )
+    .expect("hybrid stealth");
+    let blind = veylith_crypto::random_nonzero_scalar(&mut rng);
+    let (vc, rp) = RangeProof64::prove(&mut rng, val, blind);
+    let memo = encrypt_note_memo(
+        derived.shared_scalar(),
+        &derived.output,
+        val,
+        blind,
+        "pq-rec",
+    );
+    let out =
+        ShieldedOutput::new_hybrid(derived.output, vc, rp, memo, derived.kem_ciphertext.clone());
+    let anchor0 = ledger.accumulator.root();
+    let bind = compute_tx_binding(1, anchor0, val + fee, 0, fee, &[], &[out.commitment_hash]);
+    let tx = VeyTx::Mixed {
+        anchor_root: anchor0,
+        shielded_inputs: vec![],
+        shielded_outputs: vec![out.clone()],
+        transparent_in_motes: val + fee,
+        transparent_out_motes: 0,
+        fee_motes: fee,
+        excess_proof: prove_blinding_excess(&mut rng, blind, &bind),
+    };
+    ledger.apply_tx(&tx).expect("apply hybrid pq output");
+
+    // Register PQ recovery commitment using PqRecoveryRegistrationProof::prove (must use effective_memo_digest).
+    let rec = veylith_crypto::recover_hybrid_stealth_secret(
+        &alice,
+        alice.hybrid_kem_keypair().expect("alice kem"),
+        &out.stealth,
+        out.pq_kem_ct.as_ref().expect("ct"),
+    )
+    .expect("recover hybrid");
+    let leaf_index = 0usize;
+    let mem_proof = ledger.accumulator.prove(leaf_index).expect("merkle proof");
+    let anchor1 = ledger.accumulator.root();
+    let dest_pk = alice_t.public_key();
+    let salt = [0x55u8; 32];
+    let recovery_cm = compute_pq_recovery_commitment(&salt, &dest_pk, val);
+    let reg_proof = PqRecoveryRegistrationProof::prove(
+        &mut rng,
+        anchor1,
+        leaf_index,
+        &out,
+        rec.one_time_spend_sk(),
+        blind,
+        mem_proof,
+        recovery_cm,
+        val,
+    );
+    assert_eq!(reg_proof.spend.memo_digest, out.effective_memo_digest());
+    assert_eq!(reg_proof.spend.commitment_hash(), out.commitment_hash);
+    ledger
+        .register_pq_recovery_commitment(recovery_cm, val, &reg_proof)
+        .expect("register pq recovery for hybrid PQ output");
+
+    // Freeze shielded pool and redeem the registered hybrid PQ note.
+    ledger.freeze_shielded_pool(1).expect("freeze pool");
+    ledger
+        .recover_frozen_shielded_note(&salt, dest_pk, val)
+        .expect("recover frozen hybrid pq note");
+    assert_eq!(ledger.transparent_accounts[&dest_pk].balance_motes, val);
+
+    // Verify ShieldedOutput::decode_binary_compat decodes legacy pre-PQ (32B tail) bytes unambiguously.
+    let (cl_st, cl_sh) = derive_stealth_output(
+        &alice.address(),
+        veylith_crypto::random_nonzero_scalar(&mut rng),
+        0,
+    )
+    .expect("classical stealth");
+    let cl_blind = veylith_crypto::random_nonzero_scalar(&mut rng);
+    let (cl_vc, cl_rp) = RangeProof64::prove(&mut rng, val, cl_blind);
+    let cl_memo = encrypt_note_memo(cl_sh, &cl_st, val, cl_blind, "legacy-bin");
+    let cl_out = ShieldedOutput::new(cl_st, cl_vc, cl_rp, cl_memo);
+    let full_v2 = cl_out.encode_binary();
+    // Strip the single `has_pq_kem = 0u8` byte immediately before the 32-byte commitment_hash.
+    let mut legacy_v1 = Vec::with_capacity(full_v2.len() - 1);
+    legacy_v1.extend_from_slice(&full_v2[..full_v2.len() - 33]);
+    legacy_v1.extend_from_slice(&full_v2[full_v2.len() - 32..]);
+    assert!(ShieldedOutput::decode_binary(&legacy_v1).is_err());
+    assert_eq!(
+        ShieldedOutput::decode_binary_compat(&legacy_v1).expect("legacy compat decode"),
+        cl_out
+    );
+    assert_eq!(
+        ShieldedOutput::decode_binary_compat(&full_v2).expect("v2 classical compat decode"),
+        cl_out
+    );
+    assert_eq!(
+        ShieldedOutput::decode_binary_compat(&out.encode_binary())
+            .expect("v2 hybrid compat decode"),
+        out
+    );
+}

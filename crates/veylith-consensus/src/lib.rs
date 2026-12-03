@@ -514,6 +514,7 @@ pub struct VeyDag {
     author_round_digests: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
     parent_ref_counts: HashMap<[u8; 32], usize>,
     needed_parents_by_ref: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
+    known_equivocators: HashSet<[u8; 32]>,
     max_admitted_round: u64,
     pub committed_anchors: Vec<CommittedAnchor>,
     pub committed_rounds: Vec<u64>,
@@ -564,6 +565,7 @@ impl VeyDag {
             author_round_digests: BTreeMap::new(),
             parent_ref_counts: HashMap::new(),
             needed_parents_by_ref: BTreeMap::new(),
+            known_equivocators: HashSet::new(),
             max_admitted_round: 0,
             committed_anchors: Vec::new(),
             committed_rounds: Vec::new(),
@@ -748,11 +750,24 @@ impl VeyDag {
             }
             if missing_parent {
                 // Record missing parent digests only for frontier-adjacent rounds (<= max_admitted_round + 1)
-                // from the first verified committee-signed header per (round, author), bounding memory.
+                // from non-equivocating authors with no admitted header at (round, author), or when this
+                // header is itself transitively needed by a non-equivocating descendant. This blocks
+                // Byzantine multi-round self-cascades from exhausting equivocation headroom while
+                // preserving transitive liveness for honest descendants.
                 if header.round <= self.max_admitted_round.saturating_add(1) {
-                    self.needed_parents_by_ref
-                        .entry((header.round, header.author_burn_commitment))
-                        .or_insert_with(|| header.parents.clone());
+                    let is_fresh_non_equivocator = !self
+                        .known_equivocators
+                        .contains(&header.author_burn_commitment)
+                        && !self
+                            .headers
+                            .contains_key(&(header.round, header.author_burn_commitment));
+                    let is_needed_self =
+                        self.is_needed_parent(header.round, header.author_burn_commitment, &digest);
+                    if is_fresh_non_equivocator || is_needed_self {
+                        self.needed_parents_by_ref
+                            .entry((header.round, header.author_burn_commitment))
+                            .or_insert_with(|| header.parents.clone());
+                    }
                 }
                 return Err(ConsensusError::InvalidParent);
             }
@@ -769,6 +784,8 @@ impl VeyDag {
         if let Some(existing) = self.headers.get(&key).cloned() {
             let existing_digest = existing.digest();
             if existing_digest != digest {
+                self.known_equivocators
+                    .insert(header.author_burn_commitment);
                 let stored_len = self.author_round_digests.get(&key).map_or(1, Vec::len);
                 let is_needed =
                     self.is_needed_parent(header.round, header.author_burn_commitment, &digest);
@@ -2471,5 +2488,186 @@ mod tests {
         );
         assert!(v0.insert_header(h_real).unwrap().is_some());
         assert!(v0.insert_header(p1).unwrap().is_none());
+    }
+
+    #[test]
+    fn byzantine_multi_round_self_cascade_cannot_exhaust_equivocation_headroom() {
+        let mut rng = DeterministicRng::from_seed(8802);
+        let keys: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let scheds: Vec<EpochTrapdoorSchedule> = keys
+            .iter()
+            .map(|k| k.prepare_epoch(1, 32).expect("sched"))
+            .collect();
+        let committee: Vec<EpochValidator> = keys
+            .iter()
+            .zip(scheds.iter())
+            .map(|(k, s)| EpochValidator {
+                burn_commitment: k.burn_commitment,
+                epoch_slope_root: s.epoch_slope_root,
+            })
+            .collect();
+        let mut v0 = VeyDag::new(1, 32, committee).expect("dag");
+
+        let make_hdr = |idx: usize, round: u64, parents: Vec<[u8; 32]>, tag: u8| -> DagHeader {
+            let br = [tag; 32];
+            let d = DagHeader::compute_digest(
+                DAG_HEADER_SUITE_V1_TRAPDOOR,
+                1,
+                round,
+                &keys[idx].burn_commitment,
+                &parents,
+                &br,
+            );
+            let sig = keys[idx]
+                .sign_round_header(&scheds[idx], round, d)
+                .expect("sig");
+            DagHeader::new(1, round, keys[idx].burn_commitment, parents, br, sig)
+        };
+
+        // Admit honest round-0..5 headers for validators 0, 1, 2.
+        let mut honest_by_round: Vec<Vec<[u8; 32]>> = Vec::new();
+        for r in 0..=5u64 {
+            let parents = if r == 0 {
+                vec![]
+            } else {
+                honest_by_round[(r - 1) as usize].clone()
+            };
+            let mut digests = Vec::new();
+            for idx in 0..3usize {
+                let h = make_hdr(idx, r, parents.clone(), (r as u8) * 10 + (idx as u8) + 1);
+                digests.push(h.digest());
+                v0.insert_header(h).unwrap();
+            }
+            honest_by_round.push(digests);
+        }
+
+        // Byzantine validator 3 admits 4 chained equivocations at rounds 0..=5.
+        let mut byz_prev: Vec<[u8; 32]> = Vec::new();
+        for i in 0..4u8 {
+            let d0 = make_hdr(3, 0, vec![], 0x40 + i);
+            byz_prev.push(d0.digest());
+            let _ = v0.insert_header(d0).unwrap();
+        }
+        for r in 1..=5u64 {
+            let mut next_prev = Vec::new();
+            for (i, prev_d) in byz_prev.iter().enumerate().take(4) {
+                let parents = vec![
+                    honest_by_round[(r - 1) as usize][0],
+                    honest_by_round[(r - 1) as usize][1],
+                    *prev_d,
+                ];
+                let h = make_hdr(3, r, parents, 0x60 + (r as u8) * 8 + (i as u8));
+                next_prev.push(h.digest());
+                let _ = v0.insert_header(h).unwrap();
+            }
+            byz_prev = next_prev;
+        }
+
+        // Byzantine validator 3 attempts 4 top-down self-cascades (k = 5..=8) to fill cap 4 + 4 = 8.
+        for k in 0..4u8 {
+            let dk = make_hdr(3, 0, vec![], 0xA0 + k);
+            let mut chain = vec![dk];
+            for r in 1..=6u64 {
+                let parents = vec![
+                    honest_by_round[(r - 1) as usize][0],
+                    honest_by_round[(r - 1) as usize][1],
+                    chain[(r - 1) as usize].digest(),
+                ];
+                chain.push(make_hdr(3, r, parents, 0xB0 + k * 8 + (r as u8)));
+            }
+            for r in (1..=6usize).rev() {
+                let _ = v0.insert_header(chain[r].clone());
+            }
+            for h in &chain {
+                let _ = v0.insert_header(h.clone());
+            }
+        }
+
+        // Honest validator 1 submits a delayed round-1 header citing Byzantine's 9th round-0 header H_real.
+        let h_real = make_hdr(3, 0, vec![], 0xFE);
+        let p_v1 = make_hdr(
+            1,
+            1,
+            vec![
+                honest_by_round[0][0],
+                honest_by_round[0][1],
+                h_real.digest(),
+            ],
+            0xFD,
+        );
+        // p_v1 is from honest validator 1 (already has r=1 header, so test fresh honest v2 at r=6 citing a delayed chain or fresh honest round-1 without prior r=1):
+        let _ = p_v1;
+        // Build a fresh DAG where honest v1 has NOT yet submitted r=1, Byzantine runs self-cascade, then honest v1 submits P_v1 citing H_real.
+        let mut dag2 = VeyDag::new(
+            1,
+            32,
+            keys.iter()
+                .zip(scheds.iter())
+                .map(|(k, s)| EpochValidator {
+                    burn_commitment: k.burn_commitment,
+                    epoch_slope_root: s.epoch_slope_root,
+                })
+                .collect(),
+        )
+        .expect("dag2");
+        let r0_0 = make_hdr(0, 0, vec![], 1);
+        let r0_1 = make_hdr(1, 0, vec![], 2);
+        let r0_2 = make_hdr(2, 0, vec![], 3);
+        dag2.insert_header(r0_0.clone()).unwrap();
+        dag2.insert_header(r0_1.clone()).unwrap();
+        dag2.insert_header(r0_2.clone()).unwrap();
+        let mut b0s = Vec::new();
+        for i in 0..4u8 {
+            let d = make_hdr(3, 0, vec![], 0x40 + i);
+            b0s.push(d.digest());
+            let _ = dag2.insert_header(d).unwrap();
+        }
+        for (i, b0_d) in b0s.iter().enumerate().take(4) {
+            let h1 = make_hdr(
+                3,
+                1,
+                vec![r0_0.digest(), r0_1.digest(), *b0_d],
+                0x50 + i as u8,
+            );
+            let _ = dag2.insert_header(h1).unwrap();
+        }
+        // Known equivocator B tries top-down self-cascade at r=2..1 to admit 4 more r=0 decoys.
+        for k in 0..4u8 {
+            let dk = make_hdr(3, 0, vec![], 0x90 + k);
+            let h1k = make_hdr(
+                3,
+                1,
+                vec![r0_0.digest(), r0_1.digest(), dk.digest()],
+                0x98 + k,
+            );
+            assert_eq!(
+                dag2.insert_header(h1k.clone()),
+                Err(ConsensusError::InvalidParent)
+            );
+            let _ = dag2.insert_header(dk).unwrap();
+            let _ = dag2.insert_header(h1k);
+        }
+        // Only the initial 4 round-0 decoys are stored; self-cascade decoys were never admitted.
+        assert_eq!(
+            dag2.author_round_digests
+                .get(&(0, keys[3].burn_commitment))
+                .map_or(0, Vec::len),
+            4
+        );
+        // Honest v1 submits P_v1 citing H_real -> H_real and P_v1 must both admit.
+        let p_hon = make_hdr(
+            1,
+            1,
+            vec![r0_0.digest(), r0_2.digest(), h_real.digest()],
+            0xFC,
+        );
+        assert_eq!(
+            dag2.insert_header(p_hon.clone()),
+            Err(ConsensusError::InvalidParent)
+        );
+        assert!(dag2.insert_header(h_real).unwrap().is_some());
+        assert!(dag2.insert_header(p_hon).unwrap().is_none());
     }
 }

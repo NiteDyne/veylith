@@ -64,6 +64,35 @@ pub struct RingMember {
     pub value_commit: ValueCommitment,
 }
 
+fn deserialize_bounded_ring_vec<'de, D>(deserializer: D) -> Result<Vec<[u8; 32]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedRingVecVisitor;
+    impl<'de> serde::de::Visitor<'de> for BoundedRingVecVisitor {
+        type Value = Vec<[u8; 32]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_RING_LOG2} 32-byte ring proof elements")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let max_len = MAX_RING_LOG2 as usize;
+            let cap = seq.size_hint().unwrap_or(0).min(max_len);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<[u8; 32]>()? {
+                if out.len() >= max_len {
+                    return Err(serde::de::Error::invalid_length(out.len() + 1, &self));
+                }
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedRingVecVisitor)
+}
+
 /// Logarithmic 1-of-`2^m` Triptych linkable ring spend proof (1,025 B encoded for `N = 64`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RingSpendProof {
@@ -72,9 +101,13 @@ pub struct RingSpendProof {
     pub b_commit: [u8; 32],
     pub c_commit: [u8; 32],
     pub d_commit: [u8; 32],
+    #[serde(deserialize_with = "deserialize_bounded_ring_vec")]
     pub x_commits: Vec<[u8; 32]>,
+    #[serde(deserialize_with = "deserialize_bounded_ring_vec")]
     pub y_commits: Vec<[u8; 32]>,
+    #[serde(deserialize_with = "deserialize_bounded_ring_vec")]
     pub z_commits: Vec<[u8; 32]>,
+    #[serde(deserialize_with = "deserialize_bounded_ring_vec")]
     pub f_scalars: Vec<[u8; 32]>,
     pub z1: [u8; 32],
     pub z2: [u8; 32],
