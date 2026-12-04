@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use veylith_consensus::DagHeader;
 use veylith_crypto::{parse_stealth_address, MerkleProof, PaymentDisclosureProof, StealthAddress};
-use veylith_ledger::{IndexedPqOutput, LedgerSnapshot, ShieldedOutput};
+use veylith_ledger::{IndexedPqOutput, LedgerSnapshot, PqAddressRecord, ShieldedOutput};
 use veylith_net::BridgeTicket;
 /// Runtime mode controlling whether demo key-holding endpoints are exposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +311,19 @@ pub struct PqNotesResponse {
     pub from_leaf: usize,
     #[serde(default)]
     pub total_outputs: usize,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Paginated bulk response returned by `GET /api/pq_keys` for privacy-preserving local resolution
+/// of compact 66-char suite-v2 `VYLTZ...` PQ shielded addresses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqKeysResponse {
+    pub entries: Vec<PqAddressRecord>,
+    #[serde(default)]
+    pub from_index: usize,
+    #[serde(default)]
+    pub total_entries: usize,
     #[serde(default)]
     pub has_more: bool,
 }

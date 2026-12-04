@@ -183,7 +183,8 @@ impl PreVerifyGate {
             | VeyTx::PqShield { .. }
             | VeyTx::PqShielded { .. }
             | VeyTx::PqUnshield { .. }
-            | VeyTx::PqSlash { .. } => {
+            | VeyTx::PqSlash { .. }
+            | VeyTx::RegisterPqAddress { .. } => {
                 VerifiedCryptoTx::verify(tx.clone())
                     .map_err(|e| NetError::InvalidTransaction(e.to_string()))?;
                 Ok(digest)

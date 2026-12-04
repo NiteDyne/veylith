@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
-use veylith_crypto::pq_kem::HybridKemCiphertext;
+use veylith_crypto::pq_kem::{HybridKemCiphertext, HybridKemPublicKey};
 use veylith_crypto::pq_sig::{MlDsa65PublicKey, MlDsa65Signature};
 use veylith_crypto::{
     hash32, is_valid_non_identity_point, AssetId, DomainHasher, EncryptedMemo, ExcessSchnorrProof,
@@ -757,6 +757,68 @@ pub enum VeyTx {
         digest_b: [u8; 32],
         sig_b: Box<MlDsa65Signature>,
     },
+    /// Fee-gated on-chain registration of a 1,248-byte `(owner_pk, kem_pubkey)` bundle
+    /// enabling compact 66-char suite-v2 `VYLTZ...` PQ shielded addresses.
+    RegisterPqAddress {
+        from_pubkey: Box<MlDsa65PublicKey>,
+        nonce: u64,
+        owner_pk: FcmpDigest,
+        kem_pubkey: Box<HybridKemPublicKey>,
+        fee_motes: u64,
+        signature: Box<MlDsa65Signature>,
+    },
+}
+
+/// Maximum number of on-chain registered 66-char PQ private address bundles (`~80 MiB` bound).
+pub const MAX_PQ_ADDRESS_DIRECTORY_ENTRIES: usize = 65_536;
+/// Minimum fee (`0.1 VYLT`) required to permanently register a 1,248-byte PQ receive bundle on-chain.
+pub const PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES: u64 = 100_000_000;
+
+/// On-chain content-addressed `VeyNote v2` PQ private receive key bundle indexed by 32-byte `address_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqAddressRecord {
+    pub index: usize,
+    pub address_id: [u8; 32],
+    pub owner_pk: FcmpDigest,
+    pub kem_pubkey: HybridKemPublicKey,
+}
+
+/// Converts a 4-limb Goldilocks `owner_pk` digest into its canonical 32-byte little-endian encoding.
+pub fn owner_pk_to_bytes(owner_pk: &FcmpDigest) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, &limb) in owner_pk.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
+/// Validates that `owner_pk` consists of canonical Goldilocks limbs and is non-zero.
+pub fn validate_pq_owner_pk(owner_pk: &FcmpDigest) -> Result<(), LedgerError> {
+    if owner_pk.iter().any(|&limb| limb >= GOLDILOCKS_MODULUS) || *owner_pk == [0u64; 4] {
+        return Err(LedgerError::InvalidPqAddressBundle);
+    }
+    Ok(())
+}
+
+/// Computes the canonical binding digest signed by `VeyTx::RegisterPqAddress`.
+pub fn compute_register_pq_address_binding(
+    from_id: &[u8; 32],
+    nonce: u64,
+    owner_pk: &FcmpDigest,
+    kem_pubkey: &HybridKemPublicKey,
+    fee_motes: u64,
+) -> [u8; 32] {
+    let owner_bytes = owner_pk_to_bytes(owner_pk);
+    let kem_bytes = kem_pubkey.to_byte_array();
+    let nonce_le = nonce.to_le_bytes();
+    let fee_le = fee_motes.to_le_bytes();
+    let mut hasher = DomainHasher::new(b"veylith.tx.register_pq_address.binding.v1", 5);
+    hasher.update_part(from_id);
+    hasher.update_part(&nonce_le);
+    hasher.update_part(&owner_bytes);
+    hasher.update_part(&kem_bytes);
+    hasher.update_part(&fee_le);
+    hasher.finalize32()
 }
 
 impl VeyTx {
@@ -774,7 +836,8 @@ impl VeyTx {
             | Self::PqShield { .. }
             | Self::PqShielded { .. }
             | Self::PqUnshield { .. }
-            | Self::PqSlash { .. } => TX_CRYPTO_SUITE_V2_PQ,
+            | Self::PqSlash { .. }
+            | Self::RegisterPqAddress { .. } => TX_CRYPTO_SUITE_V2_PQ,
         }
     }
 
@@ -949,6 +1012,20 @@ impl VeyTx {
                 *fee_motes,
             )),
             Self::PqSlash { .. } => None,
+            Self::RegisterPqAddress {
+                from_pubkey,
+                nonce,
+                owner_pk,
+                kem_pubkey,
+                fee_motes,
+                ..
+            } => Some(compute_register_pq_address_binding(
+                &from_pubkey.account_id(),
+                *nonce,
+                owner_pk,
+                kem_pubkey,
+                *fee_motes,
+            )),
         }
     }
 

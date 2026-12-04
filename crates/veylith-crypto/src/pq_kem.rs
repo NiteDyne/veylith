@@ -298,7 +298,12 @@ impl HybridKemPublicKey {
 
 impl Serialize for HybridKemPublicKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_bytes().serialize(serializer)
+        let bytes = self.to_byte_array();
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&crate::encode_hex(&bytes))
+        } else {
+            serializer.serialize_bytes(&bytes)
+        }
     }
 }
 
@@ -310,7 +315,17 @@ fn deserialize_exact_bytes<'de, D: Deserializer<'de>, const N: usize>(
     impl<'de, const N: usize> serde::de::Visitor<'de> for ExactBytesVisitor<N> {
         type Value = [u8; N];
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "exact {N} bytes for {}", self.0)
+            write!(f, "exact {N} bytes (or {} hex chars) for {}", N * 2, self.0)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            if v.len() != N * 2 {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            let decoded = crate::decode_hex(v)
+                .ok_or_else(|| E::custom(format!("invalid hex for {}", self.0)))?;
+            decoded
+                .try_into()
+                .map_err(|_| E::invalid_length(v.len() / 2, &self))
         }
         fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
             v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
@@ -334,7 +349,7 @@ fn deserialize_exact_bytes<'de, D: Deserializer<'de>, const N: usize>(
             Ok(out)
         }
     }
-    deserializer.deserialize_seq(ExactBytesVisitor::<N>(label))
+    deserializer.deserialize_any(ExactBytesVisitor::<N>(label))
 }
 
 impl<'de> Deserialize<'de> for HybridKemPublicKey {
@@ -416,7 +431,12 @@ impl HybridKemCiphertext {
 
 impl Serialize for HybridKemCiphertext {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_bytes().serialize(serializer)
+        let bytes = self.to_byte_array();
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&crate::encode_hex(&bytes))
+        } else {
+            serializer.serialize_bytes(&bytes)
+        }
     }
 }
 

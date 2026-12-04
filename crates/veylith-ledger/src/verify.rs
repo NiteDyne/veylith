@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
+use veylith_crypto::pq_kem::HybridKemPublicKey;
 use veylith_crypto::pq_sig::{
     is_pq_id, is_valid_account_or_validator_id, MLDSA65_DAG_HEADER_DOMAIN,
-    MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
+    MLDSA65_REGISTER_PQ_ADDR_DOMAIN, MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
 };
 use veylith_crypto::{
     extract_burn_secret, is_valid_non_identity_point, slope_commitment_leaf,
@@ -218,7 +219,8 @@ fn tx_range_proofs(tx: &VeyTx) -> &[ShieldedOutput] {
         | VeyTx::PqShield { .. }
         | VeyTx::PqShielded { .. }
         | VeyTx::PqUnshield { .. }
-        | VeyTx::PqSlash { .. } => &[],
+        | VeyTx::PqSlash { .. }
+        | VeyTx::RegisterPqAddress { .. } => &[],
     }
 }
 
@@ -325,6 +327,7 @@ fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledg
         | VeyTx::PqShield { fee_motes, .. }
         | VeyTx::PqShielded { fee_motes, .. }
         | VeyTx::PqUnshield { fee_motes, .. }
+        | VeyTx::RegisterPqAddress { fee_motes, .. }
             if *fee_motes > MAX_BASE_FEE_MOTES =>
         {
             return Err(LedgerError::ArithmeticOverflow);
@@ -344,6 +347,7 @@ fn verify_tx_stateless_inner(tx: &VeyTx, verify_ranges: bool) -> Result<(), Ledg
         VeyTx::PqShielded { .. } => verify_pq_shielded_stateless(tx),
         VeyTx::PqUnshield { .. } => verify_pq_unshield_stateless(tx),
         VeyTx::PqSlash { .. } => verify_pq_slash_stateless(tx),
+        VeyTx::RegisterPqAddress { .. } => verify_register_pq_address_stateless(tx),
     }
 }
 
@@ -898,6 +902,34 @@ fn verify_pq_slash_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
         || !pq_pubkey.verify(MLDSA65_DAG_HEADER_DOMAIN, &payload_b, sig_b)
     {
         return Err(LedgerError::InvalidSlashProof);
+    }
+    Ok(())
+}
+
+fn verify_register_pq_address_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
+    let VeyTx::RegisterPqAddress {
+        from_pubkey,
+        owner_pk,
+        kem_pubkey,
+        signature,
+        ..
+    } = tx
+    else {
+        return Err(LedgerError::InvalidTransparentSignature);
+    };
+    let from_id = from_pubkey.account_id();
+    if !is_pq_id(&from_id) {
+        return Err(LedgerError::InvalidTransparentAddress);
+    }
+    crate::validate_pq_owner_pk(owner_pk)?;
+    if HybridKemPublicKey::from_bytes(&kem_pubkey.to_byte_array()).is_err() {
+        return Err(LedgerError::InvalidPqAddressBundle);
+    }
+    let binding = tx
+        .binding_digest()
+        .ok_or(LedgerError::InvalidTransparentSignature)?;
+    if !from_pubkey.verify(MLDSA65_REGISTER_PQ_ADDR_DOMAIN, &binding, signature) {
+        return Err(LedgerError::InvalidTransparentSignature);
     }
     Ok(())
 }

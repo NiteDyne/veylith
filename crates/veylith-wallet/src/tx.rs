@@ -9,7 +9,8 @@ use veylith_crypto::pq_kem::{
     decrypt_pq_note_memo, derive_hybrid_stealth_secret, encrypt_pq_note_memo, HybridKemPublicKey,
 };
 use veylith_crypto::pq_sig::{
-    MlDsa65Keypair, MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
+    MlDsa65Keypair, MLDSA65_REGISTER_PQ_ADDR_DOMAIN, MLDSA65_SHIELD_TX_DOMAIN,
+    MLDSA65_TRANSPARENT_TX_DOMAIN,
 };
 use veylith_crypto::{
     decode_hex32, derive_key_image, derive_stealth_output, encrypt_note_memo,
@@ -20,11 +21,11 @@ use veylith_crypto::{
 };
 use veylith_ledger::{
     compute_pq_shield_tx_binding, compute_pq_shielded_tx_binding,
-    compute_pq_transparent_tx_binding, compute_pq_unshield_tx_binding, compute_ring_inputs_binding,
-    compute_shield_tx_binding, compute_transparent_tx_binding, compute_tx_binding,
-    compute_unshield_inputs_binding, PqShieldedOutput, RingSpend, ShieldedOutput, ShieldedSpend,
-    TransparentOutput, VeyTx, MAX_RING_SIZE, MIN_RING_SIZE, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
-    TRANSPARENT_TX_SIG_DOMAIN,
+    compute_pq_transparent_tx_binding, compute_pq_unshield_tx_binding,
+    compute_register_pq_address_binding, compute_ring_inputs_binding, compute_shield_tx_binding,
+    compute_transparent_tx_binding, compute_tx_binding, compute_unshield_inputs_binding,
+    PqShieldedOutput, RingSpend, ShieldedOutput, ShieldedSpend, TransparentOutput, VeyTx,
+    MAX_RING_SIZE, MIN_RING_SIZE, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN, TRANSPARENT_TX_SIG_DOMAIN,
 };
 use veylith_node::{
     NotesResponse, PqNotesResponse, SubmitTxResponse, VerifyDisclosureRequest,
@@ -1492,5 +1493,55 @@ pub fn build_pq_unshield_tx(
         transparent_outputs,
         fee_motes,
         proof: Box::new(proof),
+    })
+}
+
+/// Builds a signed `VeyTx::RegisterPqAddress` publishing `entry`'s 1,248-byte `(owner_pk, kem_pubkey)`
+/// bundle on-chain so external senders can pay its compact 66-char suite-v2 `VYLTZ...` address.
+pub fn build_register_pq_address_tx(
+    rng: &mut impl CryptoRngCore,
+    client: &RpcClient,
+    entry: &crate::WalletEntry,
+    fee_motes: u64,
+) -> Result<VeyTx, String> {
+    let addr_id = entry.pq_short_private_address_id()?;
+    if client.is_pq_address_registered(&addr_id)? {
+        return Err(String::from(
+            "66-char PQ private address is already registered on-chain",
+        ));
+    }
+    let effective_fee = fee_motes.max(veylith_ledger::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES);
+    let sender = entry.pq_signing_keypair()?;
+    let sender_id = sender.account_id();
+    let acct = client.fetch_transparent_account(&format_transparent_address(&sender_id))?;
+    if acct.balance_motes < effective_fee {
+        return Err(format!(
+            "insufficient PQ public balance for registration fee: have {}, need {}",
+            format_vylt(acct.balance_motes),
+            format_vylt(effective_fee)
+        ));
+    }
+    let owner_pk = entry.pq_note_owner_pk()?;
+    let kem_pubkey = entry
+        .to_keypair()?
+        .hybrid_kem_public_key()
+        .ok_or_else(|| String::from("wallet entry is missing hybrid KEM keypair"))?;
+    let binding = compute_register_pq_address_binding(
+        &sender_id,
+        acct.nonce,
+        &owner_pk,
+        &kem_pubkey,
+        effective_fee,
+    );
+    let sig = sender
+        .sign(rng, MLDSA65_REGISTER_PQ_ADDR_DOMAIN, &binding)
+        .map_err(|e| format!("ML-DSA-65 signing failed: {e}"))?;
+    Ok(VeyTx::RegisterPqAddress {
+        from_pubkey: Box::new(sender.public_key()),
+        nonce: acct.nonce,
+        owner_pk,
+        kem_pubkey: Box::new(kem_pubkey),
+        fee_motes: effective_fee,
+        signature: Box::new(sig),
     })
 }

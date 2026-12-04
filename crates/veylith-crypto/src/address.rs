@@ -8,6 +8,10 @@ use crate::{ct_eq_bytes, decode_hex32, hash32, is_valid_non_identity_point, Stea
 pub const ADDR_SUITE_V1_RISTRETTO: u8 = 0x01;
 /// Cryptographic address suite byte for v2 post-quantum `ML-DSA-65` public account IDs (`VYLTP` / `VYTTP`).
 pub const ADDR_SUITE_V2_MLDSA65: u8 = 0x02;
+/// Cryptographic address suite byte for compact 66-char v2 PQ shielded address IDs (`VYLTZ` / `VYTZ`).
+pub const ADDR_SUITE_V2_PQ_SHIELDED: u8 = 0x02;
+/// Domain tag for deriving a 32-byte compact PQ shielded address ID from `(owner_pk_bytes, kem_pubkey_bytes)`.
+pub const PQ_SHIELDED_ADDR_ID_DOMAIN: &[u8] = b"veylith.pq_shielded_addr_id.v1";
 /// Native public / exchange address prefix on mainnet (`VYLTP...`, 66 chars total).
 pub const PUBLIC_ADDR_PREFIX_MAINNET: &str = "VYLTP";
 /// Native public / exchange address prefix on testnet (`VYTTP...`, 66 chars total).
@@ -63,6 +67,10 @@ pub enum ParsedAddress {
     Shielded {
         network: AddressNetwork,
         address: StealthAddress,
+    },
+    PqShielded {
+        network: AddressNetwork,
+        address_id: [u8; 32],
     },
 }
 
@@ -300,6 +308,81 @@ pub fn parse_transparent_address_for_network(
     }
 }
 
+/// Computes the 32-byte content-addressed compact PQ shielded address ID committing to
+/// `(owner_pk_bytes, kem_pubkey_bytes)` with bit 255 set (`is_pq_id == true`).
+pub fn compute_pq_shielded_address_id(
+    owner_pk_bytes: &[u8; 32],
+    kem_pubkey_bytes: &[u8; crate::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN],
+) -> [u8; 32] {
+    let mut id = hash32(
+        PQ_SHIELDED_ADDR_ID_DOMAIN,
+        &[owner_pk_bytes, kem_pubkey_bytes],
+    );
+    id[31] |= 0x80;
+    if !crate::is_pq_id(&id) {
+        id[0] = 1;
+    }
+    id
+}
+
+/// Formats a 32-byte compact PQ shielded address ID as a 66-char `VYLTZ...` (Mainnet) or
+/// 65-char `VYTZ...` (Testnet) Crockford Base32 + BLAKE3-40 address.
+pub fn format_pq_shielded_address_for_network(
+    address_id: &[u8; 32],
+    network: AddressNetwork,
+) -> String {
+    encode_native_address(
+        network.shielded_prefix(),
+        ADDR_SUITE_V2_PQ_SHIELDED,
+        address_id,
+    )
+}
+
+/// Formats a 32-byte compact PQ shielded address ID into the canonical 66-char `VYLTZ...` address.
+pub fn format_pq_shielded_address(address_id: &[u8; 32]) -> String {
+    format_pq_shielded_address_for_network(address_id, AddressNetwork::Mainnet)
+}
+
+/// Parses and checksum-validates a compact 66-char `VYLTZ...` / 65-char `VYTZ...` suite-v2 PQ shielded address.
+pub fn parse_pq_shielded_address_with_network(
+    raw: &str,
+) -> Result<(AddressNetwork, [u8; 32]), &'static str> {
+    let trimmed = raw.trim();
+    for network in [AddressNetwork::Mainnet, AddressNetwork::Testnet] {
+        let prefix = network.shielded_prefix();
+        if let Some(body) = strip_ascii_prefix_ignore_case(trimmed, prefix) {
+            let (suite, payload) = decode_native_address_with_suite(body, prefix, 32)?;
+            if suite != ADDR_SUITE_V2_PQ_SHIELDED {
+                return Err("compact PQ shielded address requires suite v2");
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&payload);
+            if !crate::is_pq_id(&id) {
+                return Err("compact PQ shielded address encodes a non-PQ identifier");
+            }
+            return Ok((network, id));
+        }
+    }
+    Err("compact PQ shielded address must start with 'VYLTZ' or 'VYTZ'")
+}
+
+/// Parses and checksum-validates a compact suite-v2 PQ shielded address (`VYLTZ...` / `VYTZ...`).
+pub fn parse_pq_shielded_address(raw: &str) -> Result<[u8; 32], &'static str> {
+    parse_pq_shielded_address_with_network(raw).map(|(_, id)| id)
+}
+
+/// Parses a compact suite-v2 PQ shielded address requiring `expected` network (`Mainnet` or `Testnet`).
+pub fn parse_pq_shielded_address_for_network(
+    raw: &str,
+    expected: AddressNetwork,
+) -> Result<[u8; 32], &'static str> {
+    let (actual, id) = parse_pq_shielded_address_with_network(raw)?;
+    if actual != expected {
+        return Err("compact PQ shielded address belongs to a different network");
+    }
+    Ok(id)
+}
+
 /// Formats a `StealthAddress` as `VYLTZ...` (Mainnet) or `VYTZ...` (Testnet).
 pub fn format_stealth_address_for_network(
     addr: &StealthAddress,
@@ -465,6 +548,22 @@ fn parse_strict_native_target(addr_str: &str) -> Result<ParsedAddress, &'static 
         }
         let sh_prefix = network.shielded_prefix();
         if let Some(body) = strip_ascii_prefix_ignore_case(addr_str, sh_prefix) {
+            let pq_body_chars = (PUBLIC_BINARY_LEN * 8).div_ceil(5);
+            if body.len() == pq_body_chars {
+                let (suite, payload) = decode_native_address_with_suite(body, sh_prefix, 32)?;
+                if suite != ADDR_SUITE_V2_PQ_SHIELDED {
+                    return Err("compact shielded address requires suite v2");
+                }
+                let mut address_id = [0u8; 32];
+                address_id.copy_from_slice(&payload);
+                if !crate::is_pq_id(&address_id) {
+                    return Err("compact PQ shielded address encodes a non-PQ identifier");
+                }
+                return Ok(ParsedAddress::PqShielded {
+                    network,
+                    address_id,
+                });
+            }
             let payload = decode_native_address(body, sh_prefix, 64)?;
             let mut view_pk = [0u8; 32];
             let mut spend_pk = [0u8; 32];
@@ -492,6 +591,10 @@ impl PaymentUri {
             ParsedAddress::Shielded { network, address } => {
                 format_stealth_address_for_network(&address, network)
             }
+            ParsedAddress::PqShielded {
+                network,
+                address_id,
+            } => format_pq_shielded_address_for_network(&address_id, network),
         };
         let mut out = format!("{PAYMENT_URI_SCHEME}{addr}");
         if let Some(amount_motes) = self.amount_motes {
@@ -629,5 +732,71 @@ mod pq_address_tests {
         );
         assert!(PaymentUri::parse(&format!("VYLT:{forged_v2}/1.5")).is_err());
         assert!(PaymentUri::parse(&format!("VYLT:{forged_v1}/1.5")).is_err());
+    }
+
+    #[test]
+    fn compact_66_char_pq_shielded_address_roundtrips_and_rejects_forgeries() {
+        let mut rng = DeterministicRng::from_seed(9002);
+        let kem = crate::pq_kem::HybridKemKeypair::generate(&mut rng).expect("kem");
+        let owner_bytes = [0x42u8; 32];
+        let kem_bytes = kem.public_key().to_byte_array();
+        let addr_id = compute_pq_shielded_address_id(&owner_bytes, &kem_bytes);
+        assert!(crate::is_pq_id(&addr_id));
+
+        let mainnet = format_pq_shielded_address(&addr_id);
+        assert!(mainnet.starts_with(SHIELDED_ADDR_PREFIX_MAINNET));
+        assert_eq!(mainnet.len(), 66);
+        assert!(is_qr_alphanumeric(&mainnet));
+        assert_eq!(
+            parse_pq_shielded_address_with_network(&mainnet).expect("parse pq shielded mainnet"),
+            (AddressNetwork::Mainnet, addr_id)
+        );
+        // Must NOT parse as classical stealth address or public address.
+        assert!(parse_stealth_address(&mainnet).is_err());
+        assert!(parse_transparent_address(&mainnet).is_err());
+
+        let testnet = format_pq_shielded_address_for_network(&addr_id, AddressNetwork::Testnet);
+        assert!(testnet.starts_with(SHIELDED_ADDR_PREFIX_TESTNET));
+        assert_eq!(testnet.len(), 65);
+        assert_eq!(
+            parse_pq_shielded_address_for_network(&testnet, AddressNetwork::Testnet)
+                .expect("parse pq shielded testnet"),
+            addr_id
+        );
+
+        // Non-PQ ID (bit 255 cleared) encoded under suite v2 must fail.
+        let mut non_pq = addr_id;
+        non_pq[31] &= 0x7F;
+        let forged_non_pq = encode_native_address(
+            SHIELDED_ADDR_PREFIX_MAINNET,
+            ADDR_SUITE_V2_PQ_SHIELDED,
+            &non_pq,
+        );
+        assert!(parse_pq_shielded_address(&forged_non_pq).is_err());
+
+        // Suite v1 over 32-byte payload under VYLTZ must fail.
+        let forged_v1 = encode_native_address(
+            SHIELDED_ADDR_PREFIX_MAINNET,
+            ADDR_SUITE_V1_RISTRETTO,
+            &addr_id,
+        );
+        assert!(parse_pq_shielded_address(&forged_v1).is_err());
+
+        // PaymentUri supports 66-char compact PQ shielded addresses.
+        let uri = PaymentUri {
+            target: ParsedAddress::PqShielded {
+                network: AddressNetwork::Mainnet,
+                address_id: addr_id,
+            },
+            amount_motes: Some(2_500_000_000),
+            memo_tag: None,
+        };
+        let encoded = uri.encode();
+        assert!(is_qr_alphanumeric(&encoded));
+        assert_eq!(
+            PaymentUri::parse(&encoded).expect("parse pq shielded uri"),
+            uri
+        );
+        assert!(PaymentUri::parse(&format!("VYLT:{forged_non_pq}/2.5")).is_err());
     }
 }

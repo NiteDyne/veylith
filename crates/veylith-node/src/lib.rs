@@ -22,6 +22,14 @@ pub const MAX_BATCH_TXS: usize = 256;
 pub const DEFAULT_NOTES_PAGE_LIMIT: usize = 512;
 /// Maximum number of committed shielded notes returned per paginated `/api/notes` query.
 pub const MAX_NOTES_PAGE_LIMIT: usize = 1_024;
+/// Default number of committed `VeyNote v2` PQ notes returned per `/api/pq_notes` query.
+pub const DEFAULT_PQ_NOTES_PAGE_LIMIT: usize = 128;
+/// Maximum number of committed `VeyNote v2` PQ notes returned per `/api/pq_notes` query.
+pub const MAX_PQ_NOTES_PAGE_LIMIT: usize = 256;
+/// Default number of registered PQ private address bundles returned per `/api/pq_keys` query.
+pub const DEFAULT_PQ_KEYS_PAGE_LIMIT: usize = 64;
+/// Maximum number of registered PQ private address bundles returned per `/api/pq_keys` query.
+pub const MAX_PQ_KEYS_PAGE_LIMIT: usize = 128;
 /// Default number of consensus rounds per epoch in `NodeMode::Demo`.
 pub const DEFAULT_DEMO_EPOCH_ROUNDS: u64 = 64;
 /// Default number of consensus rounds per epoch in `NodeMode::Testnet`.
@@ -48,6 +56,8 @@ pub(crate) const CHECKPOINT_RATE_WINDOW_SECS: u64 = 60;
 pub(crate) const CHECKPOINT_RATE_MAX_REQS: usize = 12;
 pub(crate) const DISCLOSURE_RATE_WINDOW_SECS: u64 = 60;
 pub(crate) const DISCLOSURE_RATE_MAX_REQS: usize = 60;
+pub(crate) const HEAVY_READ_RATE_WINDOW_SECS: u64 = 60;
+pub(crate) const HEAVY_READ_RATE_MAX_REQS: usize = 120;
 pub(crate) const TX_VERIFY_WINDOW_SECS: u64 = 60;
 pub(crate) const TX_VERIFY_MAX_UNITS: usize = 512;
 pub(crate) const TX_VERIFY_INVALID_PENALTY: usize = 3;

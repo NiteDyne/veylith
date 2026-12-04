@@ -65,6 +65,9 @@ pub enum LedgerError {
     DelegationCapExceeded,
     ExceedsEcosystemInfraVault,
     ClassicalSuiteSunset,
+    DuplicatePqAddress,
+    PqAddressDirectoryFull,
+    InvalidPqAddressBundle,
     InvalidPqProof(&'static str),
     CorruptSnapshot(&'static str),
 }
@@ -185,6 +188,15 @@ impl fmt::Display for LedgerError {
                     }
                     Self::ClassicalSuiteSunset => {
                         "classical v1 cryptographic suite is disabled under pq_only_mode"
+                    }
+                    Self::DuplicatePqAddress => {
+                        "compact PQ shielded address is already registered in directory"
+                    }
+                    Self::PqAddressDirectoryFull => {
+                        "on-chain PQ address directory has reached capacity"
+                    }
+                    Self::InvalidPqAddressBundle => {
+                        "invalid PQ receive address owner_pk or hybrid KEM public key"
                     }
                     Self::FeeBelowBaseFee { .. }
                     | Self::InvalidTransparentNonce { .. }

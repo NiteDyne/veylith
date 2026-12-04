@@ -2,7 +2,9 @@
 
 use crate::*;
 use veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
-use veylith_crypto::pq_kem::{HybridKemCiphertext, HYBRID_KEM_CIPHERTEXT_LEN};
+use veylith_crypto::pq_kem::{
+    HybridKemCiphertext, HybridKemPublicKey, HYBRID_KEM_CIPHERTEXT_LEN, HYBRID_KEM_PUBLIC_KEY_LEN,
+};
 use veylith_crypto::pq_sig::{
     MlDsa65PublicKey, MlDsa65Signature, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
 };
@@ -826,7 +828,46 @@ pub fn write_tx(w: &mut BinWriter, tx: &VeyTx) {
             w.write_bytes32(digest_b);
             w.write_bytes(sig_b.as_bytes());
         }
+        VeyTx::RegisterPqAddress {
+            from_pubkey,
+            nonce,
+            owner_pk,
+            kem_pubkey,
+            fee_motes,
+            signature,
+        } => {
+            w.write_u8(12);
+            w.write_bytes(from_pubkey.as_bytes());
+            w.write_u64(*nonce);
+            write_fcmp_digest(w, owner_pk);
+            w.write_bytes(&kem_pubkey.to_byte_array());
+            w.write_u64(*fee_motes);
+            w.write_bytes(signature.as_bytes());
+        }
     }
+}
+
+pub fn write_pq_address_record(w: &mut BinWriter, rec: &PqAddressRecord) {
+    w.write_bytes32(&rec.address_id);
+    write_fcmp_digest(w, &rec.owner_pk);
+    w.write_bytes(&rec.kem_pubkey.to_byte_array());
+}
+
+pub fn read_pq_address_record(
+    r: &mut BinReader<'_>,
+    index: usize,
+) -> Result<PqAddressRecord, LedgerError> {
+    let address_id = r.read_bytes32()?;
+    let owner_pk = read_fcmp_digest(r)?;
+    let kem_raw = r.read_bytes(HYBRID_KEM_PUBLIC_KEY_LEN)?;
+    let kem_pubkey = HybridKemPublicKey::from_bytes(&kem_raw)
+        .map_err(|_| LedgerError::CorruptSnapshot("invalid hybrid KEM pubkey in directory"))?;
+    Ok(PqAddressRecord {
+        index,
+        address_id,
+        owner_pk,
+        kem_pubkey,
+    })
 }
 
 pub fn write_fcmp_digest(w: &mut BinWriter, d: &FcmpDigest) {
@@ -1219,6 +1260,26 @@ pub fn read_tx_with_policy(r: &mut BinReader<'_>, pq_only: bool) -> Result<VeyTx
                 sig_a,
                 digest_b,
                 sig_b,
+            })
+        }
+        12 => {
+            let from_pubkey = Box::new(read_mldsa_pk(r)?);
+            let nonce = r.read_u64()?;
+            let owner_pk = read_fcmp_digest(r)?;
+            let kem_raw = r.read_bytes(HYBRID_KEM_PUBLIC_KEY_LEN)?;
+            let kem_pubkey = Box::new(
+                HybridKemPublicKey::from_bytes(&kem_raw)
+                    .map_err(|_| LedgerError::CorruptSnapshot("invalid hybrid KEM pubkey"))?,
+            );
+            let fee_motes = r.read_u64()?;
+            let signature = Box::new(read_mldsa_sig(r)?);
+            Ok(VeyTx::RegisterPqAddress {
+                from_pubkey,
+                nonce,
+                owner_pk,
+                kem_pubkey,
+                fee_motes,
+                signature,
             })
         }
         _ => Err(LedgerError::CorruptSnapshot("unknown binary VeyTx tag")),

@@ -8,14 +8,18 @@ use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{
-    decode_hex32, encode_hex, format_stealth_address_for_network, format_transparent_address,
-    format_transparent_address_for_network, parse_transparent_address, AddressNetwork,
-    MlDsa65Keypair, StealthAddress, StealthKeypair, TransparentKeypair,
+    compute_pq_shielded_address_id, decode_hex32, encode_hex, format_pq_shielded_address,
+    format_pq_shielded_address_for_network, format_stealth_address_for_network,
+    format_transparent_address, format_transparent_address_for_network, parse_pq_shielded_address,
+    parse_transparent_address, AddressNetwork, MlDsa65Keypair, StealthAddress, StealthKeypair,
+    TransparentKeypair,
 };
+use veylith_ledger::owner_pk_to_bytes;
 use veylith_prover::{bytes32_to_fcmp_digest, derive_owner_pk, FcmpDigest};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::scanner::parse_stealth_address;
+use crate::transport::RpcClient;
 
 const MAX_KEYSTORE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const LEGACY_WALLET_VERSION: u32 = 1;
@@ -187,6 +191,39 @@ impl WalletEntry {
     pub fn pq_note_owner_pk(&self) -> Result<FcmpDigest, String> {
         let sk = self.pq_note_spend_sk()?;
         Ok(derive_owner_pk(*sk))
+    }
+
+    /// Computes this wallet's 32-byte content-addressed compact PQ shielded address ID
+    /// (`BLAKE3(owner_pk || hybrid_kem_pk) | bit255`).
+    pub fn pq_short_private_address_id(&self) -> Result<[u8; 32], String> {
+        let owner_pk = self.pq_note_owner_pk()?;
+        let kem_pk = self
+            .to_keypair()?
+            .hybrid_kem_public_key()
+            .ok_or_else(|| String::from("wallet entry is missing hybrid KEM keypair"))?;
+        Ok(compute_pq_shielded_address_id(
+            &owner_pk_to_bytes(&owner_pk),
+            &kem_pk.to_byte_array(),
+        ))
+    }
+
+    /// Formats this wallet's compact 66-char suite-v2 `VYLTZ...` PQ shielded address
+    /// (requires one-time on-chain registration via `VeyTx::RegisterPqAddress` before external senders can resolve it).
+    pub fn pq_short_private_address(&self) -> Result<String, String> {
+        Ok(format_pq_shielded_address(
+            &self.pq_short_private_address_id()?,
+        ))
+    }
+
+    /// Formats this wallet's compact suite-v2 `VYLTZ...`/`VYTZ...` PQ shielded address for `network`.
+    pub fn pq_short_private_address_for_network(
+        &self,
+        network: AddressNetwork,
+    ) -> Result<String, String> {
+        Ok(format_pq_shielded_address_for_network(
+            &self.pq_short_private_address_id()?,
+            network,
+        ))
     }
 
     /// Formats this wallet's self-contained `VeyNote v2` PQ private receive bundle
@@ -833,5 +870,33 @@ impl WalletStore {
             return Ok((owner_pk, kem_pk));
         }
         parse_pq_private_address(target)
+    }
+
+    /// Resolves a local wallet label, an offline `VYLTPQ:...` receive bundle, or an on-chain
+    /// registered 66-char suite-v2 `VYLTZ...` / `VYTZ...` PQ shielded address via privacy-preserving
+    /// bulk `/api/pq_keys` sync with local BLAKE3-255 hash-commitment verification.
+    pub fn resolve_pq_private_target_with_client(
+        &self,
+        client: &RpcClient,
+        target: &str,
+    ) -> Result<(FcmpDigest, veylith_crypto::pq_kem::HybridKemPublicKey), String> {
+        let trimmed = target.trim();
+        if let Ok(entry) = self.get_entry(trimmed) {
+            let owner_pk = entry.pq_note_owner_pk()?;
+            let kem_pk = entry
+                .to_keypair()?
+                .hybrid_kem_public_key()
+                .ok_or_else(|| String::from("wallet entry is missing hybrid KEM keypair"))?;
+            return Ok((owner_pk, kem_pk));
+        }
+        if trimmed.starts_with("VYLTPQ:") || trimmed.starts_with("vyltpq:") {
+            return parse_pq_private_address(trimmed);
+        }
+        if let Ok(addr_id) = parse_pq_shielded_address(trimmed) {
+            return client.resolve_pq_address_bundle(&addr_id);
+        }
+        Err(String::from(
+            "PQ private destination must be a local wallet name, registered 66-char VYLTZ... address, or full VYLTPQ:... receive bundle",
+        ))
     }
 }

@@ -12,10 +12,10 @@ use veylith_crypto::{
 };
 use veylith_wallet::{
     build_local_accumulator, build_pq_shield_tx, build_pq_shielded_tx, build_pq_transparent_tx,
-    build_pq_unshield_tx, build_preferred_private_send_tx, build_shield_from_public_tx,
-    build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
-    scan_notes, scan_pq_notes, shield_to_address_motes, turnstile_privacy_warnings,
-    verify_disclosure_via_node, RpcClient, TurnstileFlow, WalletStore,
+    build_pq_unshield_tx, build_preferred_private_send_tx, build_register_pq_address_tx,
+    build_shield_from_public_tx, build_transparent_send_tx, build_unshield_tx, create_disclosure,
+    format_vylt, parse_vylt_motes, scan_notes, scan_pq_notes, shield_to_address_motes,
+    turnstile_privacy_warnings, verify_disclosure_via_node, RpcClient, TurnstileFlow, WalletStore,
 };
 use zeroize::Zeroizing;
 
@@ -36,12 +36,15 @@ fn print_usage() {
          \t--file <path>          Wallet JSON file (default: veylith-wallet.json)\n\
          \t--password-stdin       Read keystore passphrase safely from stdin (first line)\n\
          \t--password <pass>      Keystore passphrase (insecure in ps/history; prefer --password-stdin or VEYLITH_WALLET_PASSWORD)\n\
+         \t--max-fee <vylt>       Maximum node fee willing to pay per transaction (default: 1 VYLT)\n\
          \t--legacy-v1            Use deprecated classical v1 addresses and transactions\n\
          \t-h, --help             Print this help message\n\
          \n\
          COMMANDS:\n\
          \tkeygen --name <label>\n\
          \taddress --name <label>\n\
+         \tshort-address --name <label>\n\
+         \tregister-pq-address --name <label>\n\
          \tpublic-address --name <label>\n\
          \tpayment-uri --name <label> [--public] [--testnet] [--amount <vylt>] [--memo-tag <u64>]\n\
          \tpublic-balance (--name <label> | --address <VYLTP...>)\n\
@@ -179,6 +182,10 @@ fn run_cli() -> Result<(), String> {
         take_opt_flag(&mut args, "--file")?.unwrap_or_else(|| String::from("veylith-wallet.json")),
     );
     let legacy_v1 = take_bool_flag(&mut args, "--legacy-v1");
+    let max_fee_motes = match take_opt_flag(&mut args, "--max-fee")? {
+        Some(raw) => parse_vylt_motes(&raw)?,
+        None => veylith_ledger::MOTES_PER_VYLT,
+    };
     let pass_stdin = take_bool_flag(&mut args, "--password-stdin");
     let cli_pass = take_opt_flag(&mut args, "--password")?.map(Zeroizing::new);
     if pass_stdin && cli_pass.is_some() {
@@ -215,7 +222,10 @@ fn run_cli() -> Result<(), String> {
     }
     if !client.is_loopback()
         && !client.is_transport_encrypted()
-        && !matches!(cmd.as_str(), "keygen" | "address" | "public-address")
+        && !matches!(
+            cmd.as_str(),
+            "keygen" | "address" | "short-address" | "public-address" | "payment-uri"
+        )
     {
         eprintln!(
             "warning: connecting over unencrypted HTTP without https://, wss://, or a SOCKS5/Tor proxy to a non-loopback node"
@@ -229,6 +239,17 @@ fn run_cli() -> Result<(), String> {
             rpc.fetch_state().map(|s| s.pq_only_mode)
         }
     };
+    let checked_fee_motes = |rpc: &RpcClient, floor_motes: u64| -> Result<u64, String> {
+        let fee = rpc.recommended_fee_motes()?.max(floor_motes);
+        if fee > max_fee_motes {
+            return Err(format!(
+                "node fee {} exceeds --max-fee cap {}",
+                format_vylt(fee),
+                format_vylt(max_fee_motes)
+            ));
+        }
+        Ok(fee)
+    };
 
     match cmd.as_str() {
         "keygen" => {
@@ -236,12 +257,16 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let (pub_addr, priv_addr) = {
+            let (pub_addr, short_priv_addr, priv_addr) = {
                 let entry = store.create_wallet(&mut OsRng, &name)?;
                 if legacy_v1 {
-                    (entry.public_address()?, entry.formatted_address())
+                    (entry.public_address()?, None, entry.formatted_address())
                 } else {
-                    (entry.pq_public_address()?, entry.pq_private_address()?)
+                    (
+                        entry.pq_public_address()?,
+                        Some(entry.pq_short_private_address()?),
+                        entry.pq_private_address()?,
+                    )
                 }
             };
             save_store_with_password(
@@ -250,8 +275,15 @@ fn run_cli() -> Result<(), String> {
                 password.as_deref().map(|s| s.as_str()),
             )?;
             println!("Created wallet '{name}' in {}", wallet_path.display());
-            println!("Public address : {pub_addr}");
-            println!("Private address: {priv_addr}");
+            println!("Public address        : {pub_addr}");
+            if let Some(short) = short_priv_addr {
+                println!(
+                    "Short private address : {short} (run `register-pq-address --name {name}` once funded)"
+                );
+                println!("Offline PQ key bundle : {priv_addr}");
+            } else {
+                println!("Private address       : {priv_addr}");
+            }
         }
         "address" => {
             let name = take_flag_value(&mut args, "--name")?;
@@ -264,6 +296,32 @@ fn run_cli() -> Result<(), String> {
             } else {
                 println!("{}", entry.pq_private_address()?);
             }
+        }
+        "short-address" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let entry = store.get_entry(&name)?;
+            println!("{}", entry.pq_short_private_address()?);
+        }
+        "register-pq-address" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let entry = store.get_entry(&name)?;
+            let fee_motes = checked_fee_motes(
+                &client,
+                veylith_ledger::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES,
+            )?;
+            let tx = build_register_pq_address_tx(&mut OsRng, &client, entry, fee_motes)?;
+            let resp = client.submit_tx(&tx)?;
+            let short = entry.pq_short_private_address()?;
+            println!(
+                "Registered 66-char PQ private address {short} -> finalized at epoch {} round {} (tx {})",
+                resp.epoch, resp.committed_round, resp.tx_digest
+            );
         }
         "public-address" => {
             let name = take_flag_value(&mut args, "--name")?;
@@ -309,15 +367,15 @@ fn run_cli() -> Result<(), String> {
                     entry.pq_signing_keypair()?.account_id()
                 };
                 ParsedAddress::Public { network, pubkey }
-            } else {
-                if !legacy_v1 {
-                    return Err(String::from(
-                        "shielded payment URIs use deprecated classical VYLTZ format; pass --public for PQ public URIs or --legacy-v1 for legacy classical URIs",
-                    ));
-                }
+            } else if legacy_v1 {
                 ParsedAddress::Shielded {
                     network,
                     address: entry.to_keypair()?.address(),
+                }
+            } else {
+                ParsedAddress::PqShielded {
+                    network,
+                    address_id: entry.pq_short_private_address_id()?,
                 }
             };
             let uri = PaymentUri {
@@ -378,7 +436,7 @@ fn run_cli() -> Result<(), String> {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             let pq = use_pq(&client)?;
-            let fee_motes = client.recommended_fee_motes()?;
+            let fee_motes = checked_fee_motes(&client, 0)?;
             let tx = if pq {
                 let sender_entry = store.get_entry(&from)?;
                 let to_pk = store.resolve_pq_transparent_pubkey(&to)?;
@@ -447,7 +505,7 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let fee_motes = client.recommended_fee_motes()?;
+            let fee_motes = checked_fee_motes(&client, 0)?;
             let tx = if use_pq(&client)? {
                 let sender = store.get_entry(&from)?.pq_signing_keypair()?;
                 let to_pk = store.resolve_pq_transparent_pubkey(&to)?;
@@ -491,11 +549,12 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let fee_motes = client.recommended_fee_motes()?;
+            let fee_motes = checked_fee_motes(&client, 0)?;
             let tx = if use_pq(&client)? {
                 let sender_entry = store.get_entry(&from)?;
                 let sender = sender_entry.pq_signing_keypair()?;
-                let (owner_pk, kem_pk) = store.resolve_pq_private_target(&to)?;
+                let (owner_pk, kem_pk) =
+                    store.resolve_pq_private_target_with_client(&client, &to)?;
                 let self_target = sender_entry
                     .pq_note_owner_pk()
                     .map(|pk| pk == owner_pk)
@@ -667,10 +726,11 @@ fn run_cli() -> Result<(), String> {
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
-            let fee_motes = client.recommended_fee_motes()?;
+            let fee_motes = checked_fee_motes(&client, 0)?;
             let tx = if use_pq(&client)? {
                 let sender_entry = store.get_entry(&from)?;
-                let (owner_pk, kem_pk) = store.resolve_pq_private_target(&to)?;
+                let (owner_pk, kem_pk) =
+                    store.resolve_pq_private_target_with_client(&client, &to)?;
                 build_pq_shielded_tx(
                     &mut OsRng,
                     &client,

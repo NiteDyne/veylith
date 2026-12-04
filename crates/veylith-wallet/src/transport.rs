@@ -11,18 +11,24 @@ use rand_core::{OsRng, RngCore};
 use rustls::pki_types::ServerName;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use veylith_crypto::onion::{build_onion_packet, build_pq_onion_packet, OnionHop, PqOnionHop};
+use veylith_crypto::pq_kem::HybridKemPublicKey;
 use veylith_crypto::{
-    decode_hex32, encode_hex, format_transparent_address, parse_transparent_address,
+    compute_pq_shielded_address_id, decode_hex32, encode_hex, format_transparent_address,
+    parse_transparent_address,
 };
-use veylith_ledger::VeyTx;
+use veylith_ledger::{
+    owner_pk_to_bytes, validate_pq_owner_pk, VeyTx, MAX_PQ_ADDRESS_DIRECTORY_ENTRIES,
+};
 use veylith_net::{current_unix_secs, BridgeTicket};
 use veylith_node::http::ws;
 use veylith_node::{
     BatchSubmitResponse, BridgeAnnounceResponse, BridgesResponse, CheckpointSyncBundle,
     FaucetRequest, FinalizedTxRecord, HealthResponse, NodeStateResponse, NotesResponse,
-    OnionSubmitResponse, PqNotesResponse, SubmitTxResponse, TransparentAccountResponse,
-    DEFAULT_NOTES_PAGE_LIMIT,
+    OnionSubmitResponse, PqKeysResponse, PqNotesResponse, SubmitTxResponse,
+    TransparentAccountResponse, DEFAULT_NOTES_PAGE_LIMIT, DEFAULT_PQ_KEYS_PAGE_LIMIT,
+    DEFAULT_PQ_NOTES_PAGE_LIMIT,
 };
+use veylith_prover::FcmpDigest;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
@@ -1174,12 +1180,12 @@ impl RpcClient {
         const MAX_SYNC_PAGES: usize = 1_024;
         let mut outputs = Vec::new();
         let mut fcmp_root;
-        let mut spent_pq_nullifiers;
+        let mut spent_pq_nullifiers = Vec::new();
 
         for _ in 0..MAX_SYNC_PAGES {
             let from_leaf = outputs.len();
             let page: PqNotesResponse = self.get_json(&format!(
-                "/api/pq_notes?from_leaf={from_leaf}&limit={DEFAULT_NOTES_PAGE_LIMIT}"
+                "/api/pq_notes?from_leaf={from_leaf}&limit={DEFAULT_PQ_NOTES_PAGE_LIMIT}"
             ))?;
             if page.total_outputs < from_leaf {
                 return Err(format!(
@@ -1187,9 +1193,11 @@ impl RpcClient {
                     page.total_outputs
                 ));
             }
+            if from_leaf == 0 || !page.spent_pq_nullifiers.is_empty() {
+                spent_pq_nullifiers = page.spent_pq_nullifiers;
+            }
             if page.outputs.is_empty() {
                 fcmp_root = page.fcmp_root;
-                spent_pq_nullifiers = page.spent_pq_nullifiers;
                 if page.total_outputs > outputs.len() {
                     return Err(format!(
                         "node /api/pq_notes returned empty page at leaf {from_leaf} while total_outputs={}",
@@ -1217,7 +1225,6 @@ impl RpcClient {
                 outputs.push(item);
             }
             fcmp_root = page.fcmp_root;
-            spent_pq_nullifiers = page.spent_pq_nullifiers;
             let total_outputs = page.total_outputs;
             if !page.has_more && outputs.len() >= total_outputs {
                 let total_outputs = outputs.len();
@@ -1234,6 +1241,135 @@ impl RpcClient {
         Err(format!(
             "node /api/pq_notes pagination exceeded safety cap of {MAX_SYNC_PAGES} pages"
         ))
+    }
+
+    /// Fetches all on-chain registered 66-char PQ shielded receive bundles using bounded bulk
+    /// pagination (`GET /api/pq_keys?from_index=...&limit=...`) so recipient resolution never leaks
+    /// target addresses to the RPC node.
+    pub fn fetch_pq_keys(&self) -> Result<PqKeysResponse, String> {
+        const MAX_KEY_SYNC_PAGES: usize = 512;
+        let mut entries = Vec::new();
+
+        for _ in 0..MAX_KEY_SYNC_PAGES {
+            let from_index = entries.len();
+            let page: PqKeysResponse = self.get_json(&format!(
+                "/api/pq_keys?from_index={from_index}&limit={DEFAULT_PQ_KEYS_PAGE_LIMIT}"
+            ))?;
+            if page.total_entries > MAX_PQ_ADDRESS_DIRECTORY_ENTRIES {
+                return Err(String::from(
+                    "node /api/pq_keys total_entries exceeds protocol directory cap",
+                ));
+            }
+            if page.total_entries < from_index {
+                return Err(format!(
+                    "node /api/pq_keys reported regressed total_entries {} < {from_index}",
+                    page.total_entries
+                ));
+            }
+            if page.entries.is_empty() {
+                if page.total_entries > entries.len() {
+                    return Err(format!(
+                        "node /api/pq_keys returned empty page at index {from_index} while total_entries={}",
+                        page.total_entries
+                    ));
+                }
+                let total_entries = entries.len();
+                return Ok(PqKeysResponse {
+                    entries,
+                    from_index: 0,
+                    total_entries,
+                    has_more: false,
+                });
+            }
+            for rec in page.entries {
+                if rec.index != entries.len() {
+                    return Err(format!(
+                        "node /api/pq_keys returned non-contiguous index {} (expected {})",
+                        rec.index,
+                        entries.len()
+                    ));
+                }
+                entries.push(rec);
+                if entries.len() > MAX_PQ_ADDRESS_DIRECTORY_ENTRIES {
+                    return Err(String::from(
+                        "node /api/pq_keys exceeded protocol directory cap",
+                    ));
+                }
+            }
+            let total_entries = page.total_entries;
+            if !page.has_more && entries.len() >= total_entries {
+                let total_entries = entries.len();
+                return Ok(PqKeysResponse {
+                    entries,
+                    from_index: 0,
+                    total_entries,
+                    has_more: false,
+                });
+            }
+        }
+        Err(format!(
+            "node /api/pq_keys pagination exceeded safety cap of {MAX_KEY_SYNC_PAGES} pages"
+        ))
+    }
+
+    /// Resolves a 32-byte compact PQ shielded `address_id` from the bulk `/api/pq_keys` directory
+    /// and verifies locally that `BLAKE3(owner_pk || hybrid_kem_pk) == address_id`.
+    pub fn resolve_pq_address_bundle(
+        &self,
+        address_id: &[u8; 32],
+    ) -> Result<(FcmpDigest, HybridKemPublicKey), String> {
+        let dir = self.fetch_pq_keys()?;
+        for rec in dir.entries {
+            if rec.address_id != *address_id {
+                continue;
+            }
+            validate_pq_owner_pk(&rec.owner_pk)
+                .map_err(|e| format!("node returned invalid PQ owner_pk for address: {e}"))?;
+            let kem_bytes = rec.kem_pubkey.to_byte_array();
+            let kem_pk = HybridKemPublicKey::from_bytes(&kem_bytes)
+                .map_err(|e| format!("node returned invalid hybrid KEM pubkey: {e}"))?;
+            let actual_id =
+                compute_pq_shielded_address_id(&owner_pk_to_bytes(&rec.owner_pk), &kem_bytes);
+            if actual_id != *address_id {
+                return Err(String::from(
+                    "node returned forged PQ address bundle whose hash mismatches address_id",
+                ));
+            }
+            return Ok((rec.owner_pk, kem_pk));
+        }
+        Err(String::from(
+            "66-char VYLTZ PQ address is not registered on-chain yet; recipient must register it or share their offline VYLTPQ:... bundle",
+        ))
+    }
+
+    /// Returns true if `address_id` is registered on-chain with a hash-verified PQ receive bundle.
+    pub fn is_pq_address_registered(&self, address_id: &[u8; 32]) -> Result<bool, String> {
+        let dir = self.fetch_pq_keys()?;
+        for rec in dir.entries {
+            if rec.address_id != *address_id {
+                continue;
+            }
+            if validate_pq_owner_pk(&rec.owner_pk).is_err() {
+                return Err(String::from(
+                    "node returned invalid PQ owner_pk in /api/pq_keys",
+                ));
+            }
+            let kem_bytes = rec.kem_pubkey.to_byte_array();
+            if HybridKemPublicKey::from_bytes(&kem_bytes).is_err() {
+                return Err(String::from(
+                    "node returned invalid hybrid KEM pubkey in /api/pq_keys",
+                ));
+            }
+            let actual_id =
+                compute_pq_shielded_address_id(&owner_pk_to_bytes(&rec.owner_pk), &kem_bytes);
+            if actual_id != *address_id {
+                return Err(String::from(
+                    "node returned forged PQ address bundle in /api/pq_keys",
+                ));
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Fetches public network/epoch summary from the node.

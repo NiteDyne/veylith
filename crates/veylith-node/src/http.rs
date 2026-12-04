@@ -734,6 +734,38 @@ impl ServerStream {
             Self::Tls(s) => s.get_ref().set_write_timeout(dur),
         }
     }
+
+    /// Half-close the write side and drain a bounded prefix before dropping the
+    /// socket so clients reliably receive early HTTP error responses (e.g. 413)
+    /// instead of a TCP RST purging unread response bytes (RFC 9112 section 9.6).
+    fn graceful_early_close(&mut self) {
+        let tcp = match self {
+            Self::Plain(s) => s,
+            Self::Tls(tls) => {
+                tls.conn.send_close_notify();
+                while tls.conn.wants_write() {
+                    match tls.conn.write_tls(&mut tls.sock) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = tls.sock.flush();
+                &mut tls.sock
+            }
+        };
+        let _ = tcp.shutdown(std::net::Shutdown::Write);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(25)));
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let mut drain = [0u8; 4096];
+        let mut drained = 0usize;
+        const MAX_EARLY_CLOSE_DRAIN_BYTES: usize = 256 * 1024;
+        while drained < MAX_EARLY_CLOSE_DRAIN_BYTES && Instant::now() < deadline {
+            match tcp.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
+    }
 }
 
 impl Read for ServerStream {
@@ -1425,6 +1457,7 @@ where
                         "413 Payload Too Large",
                         "request body too large",
                     );
+                    stream.graceful_early_close();
                     return;
                 }
 

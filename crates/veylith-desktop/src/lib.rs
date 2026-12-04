@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use rand_core::OsRng;
 use veylith_crypto::{
-    encode_hex, format_stealth_address, format_transparent_address, hash32, AssetId,
-    PaymentDisclosureProof,
+    encode_hex, format_pq_shielded_address, format_stealth_address, format_transparent_address,
+    hash32, AssetId, PaymentDisclosureProof,
 };
 use veylith_ledger::MOTES_PER_VYLT;
 use veylith_node::{
@@ -19,9 +19,10 @@ use veylith_node::{
 };
 use veylith_wallet::{
     build_pq_shield_tx, build_pq_shielded_tx, build_pq_transparent_tx, build_pq_unshield_tx,
-    build_preferred_private_send_tx, build_shield_from_public_tx, build_transparent_send_tx,
-    build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes, scan_outputs,
-    scan_pq_notes, verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote, WalletStore,
+    build_preferred_private_send_tx, build_register_pq_address_tx, build_shield_from_public_tx,
+    build_transparent_send_tx, build_unshield_tx, create_disclosure, format_vylt, parse_vylt_motes,
+    scan_outputs, scan_pq_notes, verify_disclosure_via_node, NoteSyncState, RpcClient, ScannedNote,
+    WalletStore,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -72,6 +73,8 @@ pub struct SyncSnapshot {
     pub pq_only_mode: bool,
     pub base_fee_motes: u64,
     pub private_address: String,
+    pub pq_short_private_address: String,
+    pub pq_short_address_registered: bool,
     pub balance_motes: u64,
     pub public_address: String,
     pub public_balance_motes: u64,
@@ -415,9 +418,18 @@ impl WalletController {
             Ok(format_transparent_address(&pk))
         } else if pq_only {
             if let Ok(entry) = store.get_entry(target) {
+                if let Ok(short_id) = entry.pq_short_private_address_id() {
+                    if self
+                        .client
+                        .is_pq_address_registered(&short_id)
+                        .unwrap_or(false)
+                    {
+                        return Ok(format_pq_shielded_address(&short_id));
+                    }
+                }
                 entry.pq_private_address()
             } else {
-                let _ = store.resolve_pq_private_target(target)?;
+                let _ = store.resolve_pq_private_target_with_client(&self.client, target)?;
                 Ok(target.to_owned())
             }
         } else {
@@ -449,11 +461,20 @@ impl WalletController {
         } else {
             entry.public_address()?
         };
-        let private_address = if pq_only_mode {
-            entry.pq_private_address()?
-        } else {
-            entry.formatted_address()
-        };
+        let (private_address, pq_short_private_address, pq_short_address_registered) =
+            if pq_only_mode {
+                let short_id = entry.pq_short_private_address_id()?;
+                let short_addr = format_pq_shielded_address(&short_id);
+                let registered = self.client.is_pq_address_registered(&short_id)?;
+                let display_priv = if registered {
+                    short_addr.clone()
+                } else {
+                    entry.pq_private_address()?
+                };
+                (display_priv, short_addr, registered)
+            } else {
+                (entry.formatted_address(), String::new(), false)
+            };
         let (balance_motes, items) = if pq_only_mode {
             let pq_notes = self.client.fetch_pq_notes()?;
             let scanned = scan_pq_notes(entry, &pq_notes)?;
@@ -531,6 +552,8 @@ impl WalletController {
             pq_only_mode,
             base_fee_motes,
             private_address,
+            pq_short_private_address,
+            pq_short_address_registered,
             balance_motes,
             public_address,
             public_balance_motes: pub_acct.balance_motes,
@@ -560,6 +583,40 @@ impl WalletController {
             entry.formatted_address()
         };
         self.client.request_faucet(&addr, amount_vylt)
+    }
+
+    /// Registers `account`'s 1,248-byte PQ receive bundle on-chain after verifying `auth` and
+    /// ensuring the live registration fee does not exceed `confirmed_fee_motes`.
+    pub fn register_short_pq_address(
+        &mut self,
+        auth: &SpendAuth,
+        account: &str,
+        confirmed_fee_motes: u64,
+    ) -> Result<(String, SubmitTxResponse), String> {
+        self.verify_spend_auth(auth)?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| String::from("wallet is locked"))?;
+        let entry = store.get_entry(account)?;
+        let (pq_only, live_base_fee) = self.fetch_tx_mode_and_fee()?;
+        if !pq_only {
+            return Err(String::from(
+                "66-char PQ private address registration is only used on PQ-only nodes",
+            ));
+        }
+        let live_reg_fee = live_base_fee.max(veylith_ledger::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES);
+        if live_reg_fee > confirmed_fee_motes {
+            return Err(format!(
+                "node registration fee increased from {} to {} since confirmation; refresh and re-confirm",
+                format_vylt(confirmed_fee_motes),
+                format_vylt(live_reg_fee)
+            ));
+        }
+        let tx = build_register_pq_address_tx(&mut OsRng, &self.client, entry, live_reg_fee)?;
+        let resp = self.client.submit_tx(&tx)?;
+        let short_addr = entry.pq_short_private_address()?;
+        Ok((short_addr, resp))
     }
 
     /// Executes an already-confirmed transfer after verifying `auth` and ensuring neither node
@@ -649,7 +706,8 @@ impl WalletController {
             .ok_or_else(|| String::from("wallet is locked"))?;
         let tx = if pq_only {
             let sender_entry = store.get_entry(from)?;
-            let (owner_pk, kem_pk) = store.resolve_pq_private_target(to.trim())?;
+            let (owner_pk, kem_pk) =
+                store.resolve_pq_private_target_with_client(&self.client, to.trim())?;
             build_pq_shielded_tx(
                 &mut OsRng,
                 &self.client,
@@ -891,7 +949,8 @@ impl WalletController {
         };
         let tx = if pq_only {
             let sender = store.get_entry(from)?.pq_signing_keypair()?;
-            let (owner_pk, kem_pk) = store.resolve_pq_private_target(target)?;
+            let (owner_pk, kem_pk) =
+                store.resolve_pq_private_target_with_client(&self.client, target)?;
             build_pq_shield_tx(
                 &mut OsRng,
                 &self.client,
@@ -1331,6 +1390,127 @@ mod tests {
         assert!(err_lock.contains("wallet locked"), "got: {err_lock}");
         assert!(!ctrl.is_unlocked(), "wallet must be auto-locked");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_controller_registers_66_char_pq_private_address_and_sends_to_it() {
+        use veylith_crypto::{DeterministicRng, MlDsa65Keypair, TrapdoorValidatorKey};
+
+        let mut rng = DeterministicRng::from_seed(11_005);
+        let validators: Vec<TrapdoorValidatorKey> = (0..4)
+            .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+            .collect();
+        let pq_validators: Vec<MlDsa65Keypair> =
+            (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+        let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+        let node_engine = Arc::new(RwLock::new(
+            NodeEngine::new_with_store_and_faucet_pq_full(
+                NodeConfig {
+                    seed: 11_006,
+                    mode: NodeMode::Testnet,
+                    enable_faucet: true,
+                    faucet_cooldown_secs: 0,
+                    epoch_rounds: Some(16),
+                    ..NodeConfig::default()
+                },
+                None,
+                validators,
+                pq_validators,
+                None,
+                Some(pq_faucet.clone()),
+                Some(pq_faucet.account_id()),
+                true,
+            )
+            .expect("boot pq node"),
+        ));
+        let (addr, _handle) =
+            spawn_http_server("127.0.0.1:0", Arc::clone(&node_engine)).expect("bind http");
+
+        let dir =
+            std::env::temp_dir().join(format!("veylith-desktop-short-pq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("short-pq.enc.json");
+
+        let mut ctrl = WalletController::new(addr.to_string(), wallet_path.clone());
+        ctrl.create_new_keystore(wallet_path, "short-addr-pass-7", "alice")
+            .expect("create keystore");
+        ctrl.create_account("bob").expect("create bob");
+        ctrl.request_faucet("alice", 50).expect("faucet alice");
+        ctrl.request_faucet("bob", 10).expect("faucet bob");
+
+        // Before registration: Bob's sync shows offline VYLTPQ: bundle and registered=false.
+        let b0 = ctrl.sync_account("bob").expect("sync bob 0");
+        assert!(!b0.pq_short_address_registered);
+        assert!(b0.private_address.starts_with("VYLTPQ:"));
+        assert_eq!(b0.pq_short_private_address.len(), 66);
+
+        // Registration requires SpendAuth and rejects uncapped fee spikes above confirmed fee.
+        let bad_auth = SpendAuth::Passphrase(Zeroizing::new(String::from("wrong-pass")));
+        let reg_fee = b0
+            .base_fee_motes
+            .max(veylith_ledger::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES);
+        assert!(ctrl
+            .register_short_pq_address(&bad_auth, "bob", reg_fee)
+            .is_err());
+
+        let auth = SpendAuth::Passphrase(Zeroizing::new(String::from("short-addr-pass-7")));
+        node_engine
+            .write()
+            .unwrap()
+            .ledger
+            .fee_market
+            .base_fee_motes = reg_fee + 50_000_000;
+        let spike_err = ctrl
+            .register_short_pq_address(&auth, "bob", reg_fee)
+            .expect_err("fee spike above confirmed registration fee must abort");
+        assert!(
+            spike_err.contains("registration fee increased"),
+            "got: {spike_err}"
+        );
+        node_engine
+            .write()
+            .unwrap()
+            .ledger
+            .fee_market
+            .base_fee_motes = b0.base_fee_motes;
+
+        // Register Bob's 66-char VYLTZ address on-chain with valid SpendAuth and confirmed fee.
+        let (bob_short, _) = ctrl
+            .register_short_pq_address(&auth, "bob", reg_fee)
+            .expect("register bob short pq address");
+        assert_eq!(bob_short.len(), 66);
+        assert!(bob_short.starts_with("VYLTZ"));
+
+        // After registration: Bob's sync immediately surfaces his 66-char VYLTZ private address!
+        let b1 = ctrl.sync_account("bob").expect("sync bob 1");
+        assert!(b1.pq_short_address_registered);
+        assert_eq!(b1.private_address, bob_short);
+
+        // Alice previews and sends privately directly to Bob's 66-char VYLTZ address via ConfirmedTransferRequest.
+        let preview = ctrl
+            .resolve_preview_target("alice", &bob_short, false, true)
+            .expect("preview 66-char VYLTZ");
+        assert_eq!(preview, bob_short);
+        let a0 = ctrl.sync_account("alice").expect("sync alice");
+        let req = ConfirmedTransferRequest {
+            from_account: String::from("alice"),
+            route: TransferRoute::PublicToPrivate,
+            resolved_address: preview,
+            amount_motes: 12 * MOTES_PER_VYLT,
+            confirmed_fee_motes: a0.base_fee_motes,
+            pq_only_mode: true,
+            memo: String::from("short-vyltz-desktop"),
+            memo_tag: None,
+        };
+        ctrl.execute_confirmed_transfer(&auth, &req)
+            .expect("confirmed shield to 66-char VYLTZ");
+
+        let b2 = ctrl.sync_account("bob").expect("sync bob 2");
+        assert_eq!(b2.balance_motes, 12 * MOTES_PER_VYLT);
+
+        ctrl.lock();
         let _ = fs::remove_dir_all(&dir);
     }
 }

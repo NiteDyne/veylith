@@ -1894,3 +1894,125 @@ fn pass10_vyltpq_checksum_and_scan_pq_notes_root_and_dedup_integrity() {
     let err_root = scan_pq_notes(&alice, &bad_resp).expect_err("forged fcmp_root must fail");
     assert!(err_root.contains("mismatches"), "got: {err_root}");
 }
+
+#[test]
+fn compact_66_char_pq_address_register_bulk_resolve_and_forged_directory_rejection() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use veylith_crypto::{MlDsa65Keypair, TrapdoorValidatorKey};
+    use veylith_node::{spawn_http_server, NodeConfig, NodeEngine, NodeMode, PqKeysResponse};
+
+    let mut rng = DeterministicRng::from_seed(11_003);
+    let validators: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_validators: Vec<MlDsa65Keypair> =
+        (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+    let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+    let engine = Arc::new(RwLock::new(
+        NodeEngine::new_with_store_and_faucet_pq_full(
+            NodeConfig {
+                seed: 11_004,
+                mode: NodeMode::Testnet,
+                enable_faucet: true,
+                faucet_cooldown_secs: 0,
+                epoch_rounds: Some(16),
+                ..NodeConfig::default()
+            },
+            None,
+            validators,
+            pq_validators,
+            None,
+            Some(pq_faucet.clone()),
+            Some(pq_faucet.account_id()),
+            true,
+        )
+        .expect("boot pq node"),
+    ));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind http");
+    let client = RpcClient::new(addr.to_string());
+
+    let mut ws = WalletStore::default();
+    let alice = ws.create_wallet(&mut rng, "alice").expect("alice").clone();
+    let bob = ws.create_wallet(&mut rng, "bob").expect("bob").clone();
+    let bob_short = bob.pq_short_private_address().expect("bob short");
+    assert_eq!(bob_short.len(), 66);
+    assert!(bob_short.starts_with("VYLTZ"));
+
+    // Unregistered 66-char address fails resolution with an error.
+    let mut external_ws = WalletStore::default();
+    let _ = external_ws.create_wallet(&mut rng, "alice_ext");
+    assert!(external_ws
+        .resolve_pq_private_target_with_client(&client, &bob_short)
+        .is_err());
+
+    // Fund Alice and Bob via PQ faucet, then register Bob's 66-char VYLTZ address on-chain.
+    client
+        .request_faucet(&alice.pq_public_address().unwrap(), 50)
+        .expect("faucet alice");
+    client
+        .request_faucet(&bob.pq_public_address().unwrap(), 10)
+        .expect("faucet bob");
+    let fee = client.recommended_fee_motes().expect("fee");
+    let reg_tx = build_register_pq_address_tx(&mut rng, &client, &bob, fee).expect("build reg");
+    client.submit_tx(&reg_tx).expect("submit reg");
+
+    // External sender resolves Bob's 66-char VYLTZ via bulk /api/pq_keys and shields directly to it!
+    let (bob_owner_pk, bob_kem_pk) = external_ws
+        .resolve_pq_private_target_with_client(&client, &bob_short)
+        .expect("resolve registered 66-char VYLTZ");
+    assert_eq!(bob_owner_pk, bob.pq_note_owner_pk().unwrap());
+    let alice_pq = alice.pq_signing_keypair().unwrap();
+    let shield_tx = build_pq_shield_tx(
+        &mut rng,
+        &client,
+        &alice_pq,
+        bob_owner_pk,
+        &bob_kem_pk,
+        5 * MOTES_PER_VYLT,
+        fee,
+        "to-66char-vyltz",
+    )
+    .expect("build PqShield to 66-char VYLTZ");
+    client.submit_tx(&shield_tx).expect("submit PqShield");
+
+    let pq_notes = client.fetch_pq_notes().expect("fetch pq_notes");
+    let bob_notes = scan_pq_notes(&bob, &pq_notes).expect("scan bob");
+    assert_eq!(bob_notes.len(), 1);
+    assert_eq!(bob_notes[0].value_motes, 5 * MOTES_PER_VYLT);
+    assert_eq!(bob_notes[0].memo_text, "to-66char-vyltz");
+
+    // Malicious node returning a swapped kem_pubkey under Bob's address_id must be rejected locally.
+    let bob_id = bob.pq_short_private_address_id().unwrap();
+    let forged_resp = PqKeysResponse {
+        entries: vec![veylith_ledger::PqAddressRecord {
+            index: 0,
+            address_id: bob_id,
+            owner_pk: bob_owner_pk,
+            kem_pubkey: alice.to_keypair().unwrap().hybrid_kem_public_key().unwrap(),
+        }],
+        from_index: 0,
+        total_entries: 1,
+        has_more: false,
+    };
+    let forged_body = serde_json::to_string(&forged_resp).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let evil_addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            forged_body.len(),
+            forged_body
+        );
+        let _ = sock.write_all(resp.as_bytes());
+    });
+    let evil_client = RpcClient::new(format!("http://{evil_addr}"));
+    let err = evil_client
+        .resolve_pq_address_bundle(&bob_id)
+        .expect_err("forged KEM bundle must fail local BLAKE3 verification");
+    assert!(err.contains("forged PQ address bundle"), "got: {err}");
+    let _ = srv.join();
+}

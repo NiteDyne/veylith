@@ -11,7 +11,10 @@ use veylith_wallet::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::theme::{card_frame, nested_frame, primary_button, Palette};
-use crate::{ActiveTab, BalanceLane, PendingTransferConfirm, VeylithApp, WelcomeMode, WorkerEvent};
+use crate::{
+    ActiveTab, BalanceLane, PendingShortAddrConfirm, PendingTransferConfirm, VeylithApp,
+    WelcomeMode, WorkerEvent,
+};
 
 fn detect_address_lane(raw: &str) -> Option<BalanceLane> {
     let up = raw.trim().to_ascii_uppercase();
@@ -22,6 +25,15 @@ fn detect_address_lane(raw: &str) -> Option<BalanceLane> {
     } else {
         None
     }
+}
+
+fn format_address_display(addr: &str) -> String {
+    if addr.len() <= 128 || !addr.is_ascii() {
+        return addr.to_owned();
+    }
+    let head = &addr[..28];
+    let tail = &addr[addr.len() - 16..];
+    format!("{head}...{tail} (offline PQ key, {} chars)", addr.len())
 }
 
 fn route_label(from: BalanceLane, to: BalanceLane) -> &'static str {
@@ -522,36 +534,182 @@ impl VeylithApp {
                         .map(|(_, a)| a.clone())
                 })
             };
-            if let Some(addr) = active_addr {
+            if !self.public_address.is_empty() {
                 ui.add_space(14.0);
+                let pub_addr = self.public_address.clone();
                 self.render_copyable_address_box(
                     ui,
                     ctx,
                     pal,
                     AddressBoxSpec {
-                        heading: "Private Address",
+                        heading: "Public Address",
                         button_label: "Copy",
-                        address: &addr,
-                        copied_status: "Private address copied.",
+                        address: &pub_addr,
+                        copied_status: "Public address copied.",
                     },
                 );
-                if !self.public_address.is_empty() {
-                    ui.add_space(8.0);
-                    let pub_addr = self.public_address.clone();
-                    self.render_copyable_address_box(
-                        ui,
-                        ctx,
-                        pal,
-                        AddressBoxSpec {
-                            heading: "Public Address",
-                            button_label: "Copy",
-                            address: &pub_addr,
-                            copied_status: "Public address copied.",
-                        },
+            }
+            if let Some(addr) = active_addr {
+                ui.add_space(8.0);
+                let reg_fee = self
+                    .base_fee_motes
+                    .max(veylith_ledger::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES);
+                let show_register_short =
+                    self.pq_only_mode && !self.pq_short_address_registered && addr.len() > 128;
+                let can_register_short = !self.busy
+                    && self.pending_short_confirm.is_none()
+                    && self.active_account.is_some()
+                    && !self.pq_short_private_address.is_empty()
+                    && self.public_balance_motes >= reg_fee;
+                let mut register_clicked = false;
+                nested_frame(pal).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Private Address").size(12.5).color(pal.muted));
+                        if ui.small_button("Copy").clicked() {
+                            ctx.copy_text(addr.clone());
+                            self.set_status("Private address copied.", false);
+                        }
+                        if show_register_short
+                            && ui
+                                .add_enabled(
+                                    can_register_short,
+                                    egui::Button::new("Shorten (66-Char)").small(),
+                                )
+                                .clicked()
+                        {
+                            register_clicked = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let display_addr = format_address_display(&addr);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&display_addr)
+                                .family(FontFamily::Monospace)
+                                .size(11.5)
+                                .color(pal.muted),
+                        )
+                        .wrap(),
                     );
+                });
+                if register_clicked {
+                    if let Some(acct) = self.active_account.clone() {
+                        self.confirm_spend_pass.zeroize();
+                        self.pending_short_confirm = Some(PendingShortAddrConfirm {
+                            account: acct,
+                            short_address: self.pq_short_private_address.clone(),
+                            fee_motes: reg_fee,
+                        });
+                        self.set_status("", false);
+                    }
                 }
             }
         });
+
+        self.render_short_addr_confirm_modal(ctx, pal);
+    }
+
+    fn render_short_addr_confirm_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(confirm) = self.pending_short_confirm.clone() else {
+            return;
+        };
+        let mut cancel_clicked = false;
+        let mut submit_clicked = false;
+
+        egui::Window::new("Confirm Short Address")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(480.0)
+            .max_width(480.0)
+            .show(ctx, |ui| {
+                nested_frame(pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Account: {}", confirm.account))
+                            .size(13.0)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("66-Char Private Address:")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&confirm.short_address)
+                                .family(FontFamily::Monospace)
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Registration Fee: {}",
+                            format_vylt(confirm.fee_motes)
+                        ))
+                        .family(FontFamily::Monospace)
+                        .size(13.0)
+                        .strong(),
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Enter wallet passphrase to authorize registration:")
+                        .size(12.5)
+                        .color(pal.muted),
+                );
+                let enter_pressed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.confirm_spend_pass)
+                            .password(true)
+                            .hint_text("Wallet passphrase")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, pal, !self.busy, "Confirm & Register", false)
+                        || (enter_pressed && !self.busy)
+                    {
+                        submit_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if cancel_clicked {
+            self.clear_pending_confirm();
+            return;
+        }
+        if submit_clicked {
+            let auth =
+                SpendAuth::Passphrase(Zeroizing::new(std::mem::take(&mut self.confirm_spend_pass)));
+            self.spawn_task(ctx, "Registering 66-char private address...", move |ctrl| {
+                let res = ctrl
+                    .lock()
+                    .map_err(|_| String::from("Wallet is busy, please try again."))
+                    .and_then(|mut c| {
+                        let (short_addr, _) = c.register_short_pq_address(
+                            &auth,
+                            &confirm.account,
+                            confirm.fee_motes,
+                        )?;
+                        let snap = c.sync_account(&confirm.account)?;
+                        Ok((short_addr, snap))
+                    });
+                WorkerEvent::ShortAddrRegistered(res)
+            });
+        }
     }
 
     fn render_copyable_address_box(
@@ -570,9 +728,10 @@ impl VeylithApp {
                 }
             });
             ui.add_space(4.0);
+            let display_addr = format_address_display(spec.address);
             ui.add(
                 egui::Label::new(
-                    RichText::new(spec.address)
+                    RichText::new(&display_addr)
                         .family(FontFamily::Monospace)
                         .size(11.5)
                         .color(pal.muted),
@@ -838,37 +997,38 @@ impl VeylithApp {
                         match (parsed_amount, parsed_tag) {
                             (Ok(amount_motes), Ok(memo_tag)) => {
                                 let raw_target = this.send_to_input.trim().to_owned();
-                                let resolved = this
-                                    .ctrl
-                                    .lock()
-                                    .map_err(|_| String::from("Wallet is busy, please try again."))
-                                    .and_then(|c| {
-                                        c.resolve_preview_target(
-                                            &from,
-                                            &raw_target,
-                                            is_public_dest,
-                                            this.pq_only_mode,
-                                        )
-                                    });
-                                match resolved {
-                                    Ok(resolved_address) => {
-                                        this.confirm_spend_pass.zeroize();
-                                        this.pending_confirm = Some(PendingTransferConfirm {
-                                            from_account: from,
-                                            from_lane: this.send_from_lane,
-                                            to_lane: this.send_to_lane,
-                                            resolved_address,
-                                            amount_motes,
-                                            fee_motes,
-                                            pq_only_mode: this.pq_only_mode,
-                                            memo: this.send_memo_input.trim().to_owned(),
-                                            memo_tag,
-                                            warnings: turnstile_warnings,
+                                let from_lane = this.send_from_lane;
+                                let to_lane = this.send_to_lane;
+                                let pq_only_mode = this.pq_only_mode;
+                                let memo = this.send_memo_input.trim().to_owned();
+                                this.spawn_task(ctx, "Resolving destination...", move |ctrl| {
+                                    let res = ctrl
+                                        .lock()
+                                        .map_err(|_| {
+                                            String::from("Wallet is busy, please try again.")
+                                        })
+                                        .and_then(|c| {
+                                            let resolved_address = c.resolve_preview_target(
+                                                &from,
+                                                &raw_target,
+                                                is_public_dest,
+                                                pq_only_mode,
+                                            )?;
+                                            Ok(PendingTransferConfirm {
+                                                from_account: from,
+                                                from_lane,
+                                                to_lane,
+                                                resolved_address,
+                                                amount_motes,
+                                                fee_motes,
+                                                pq_only_mode,
+                                                memo,
+                                                memo_tag,
+                                                warnings: turnstile_warnings,
+                                            })
                                         });
-                                        this.set_status("", false);
-                                    }
-                                    Err(err) => this.set_status(err, true),
-                                }
+                                    WorkerEvent::PreviewReady(res)
+                                });
                             }
                             (Err(err), _) | (_, Err(err)) => this.set_status(err, true),
                         }
@@ -916,6 +1076,8 @@ impl VeylithApp {
                 trimmed_to.is_empty()
                     || active_alias_match
                     || active_priv == Some(trimmed_to)
+                    || (!self.pq_short_private_address.is_empty()
+                        && trimmed_to.eq_ignore_ascii_case(&self.pq_short_private_address))
                     || active_priv
                         .and_then(|a| {
                             Some(
@@ -964,9 +1126,10 @@ impl VeylithApp {
                     );
                     ui.add_space(4.0);
                     ui.label(RichText::new("Destination:").size(12.0).color(pal.muted));
+                    let display_dest = format_address_display(&confirm.resolved_address);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&confirm.resolved_address)
+                            RichText::new(&display_dest)
                                 .family(FontFamily::Monospace)
                                 .size(11.0),
                         )

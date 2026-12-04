@@ -613,29 +613,71 @@ fn testnet_blocks_unauth_ops_float_drain_csrf_and_dns_rebinding() {
 
 fn http_post_bytes(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).unwrap();
-    if let Err(e) = stream.write_all(body).and_then(|_| stream.flush()) {
-        assert!(
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-            ),
-            "unexpected HTTP POST write error: {e}"
-        );
-    }
+    stream.set_nonblocking(true).expect("set nonblocking");
+
+    // Interleave bounded writes with reads on one socket so early 413 responses
+    // are read immediately before the server drops the connection.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
+    let mut offset = 0usize;
+    let mut write_done = body.is_empty();
+    let mut read_eof = false;
+    while !read_eof && std::time::Instant::now() < deadline {
+        let mut progressed = false;
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    read_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    read_eof = true;
+                    break;
+                }
+            }
+        }
+        if read_eof {
+            break;
+        }
+        if !write_done && offset < body.len() {
+            let end = (offset + 16 * 1024).min(body.len());
+            match stream.write(&body[offset..end]) {
+                Ok(0) => write_done = true,
+                Ok(n) => {
+                    offset += n;
+                    progressed = true;
+                    if offset >= body.len() {
+                        write_done = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    assert!(
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ),
+                        "unexpected HTTP POST write error: {e}"
+                    );
+                    write_done = true;
+                }
+            }
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     let resp = String::from_utf8_lossy(&raw).into_owned();

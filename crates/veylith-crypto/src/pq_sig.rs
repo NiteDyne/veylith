@@ -38,6 +38,8 @@ pub const MLDSA65_CHECKPOINT_DOMAIN: &[u8] = b"veylith.checkpoint.mldsa65.v2";
 pub const MLDSA65_TRANSPARENT_TX_DOMAIN: &[u8] = b"veylith.tx.transparent.mldsa65.v2";
 /// Domain context for post-quantum `VeyTx::PqShield` turnstile-entry signatures.
 pub const MLDSA65_SHIELD_TX_DOMAIN: &[u8] = b"veylith.tx.shield.mldsa65.v2";
+/// Domain context for post-quantum `VeyTx::RegisterPqAddress` directory registration signatures.
+pub const MLDSA65_REGISTER_PQ_ADDR_DOMAIN: &[u8] = b"veylith.tx.register_pq_addr.mldsa65.v2";
 
 /// Structured error type for FIPS 204 ML-DSA-65 operations.
 #[derive(Clone, Debug, PartialEq, Eq)]

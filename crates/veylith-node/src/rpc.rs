@@ -176,24 +176,33 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
                     body: EMBEDDED_UI_HTML.as_bytes().to_vec(),
                 },
                 NodeMode::Testnet => {
-                    let Ok(guard) = engine.read() else {
-                        return RpcReply::poisoned_lock();
+                    let dto = {
+                        let Ok(guard) = engine.read() else {
+                            return RpcReply::poisoned_lock();
+                        };
+                        guard.health_snapshot()
                     };
-                    RpcReply::json_ok(&guard.health_snapshot())
+                    RpcReply::json_ok(&dto)
                 }
             }
         }
         "/api/health" => {
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.health_snapshot()
             };
-            RpcReply::json_ok(&guard.health_snapshot())
+            RpcReply::json_ok(&dto)
         }
         "/api/state" => {
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.state_snapshot()
             };
-            RpcReply::json_ok(&guard.state_snapshot())
+            RpcReply::json_ok(&dto)
         }
         "/api/notes" => {
             let from_leaf = match query_param(query, "from_leaf") {
@@ -222,10 +231,22 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
                 },
                 None => None,
             };
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let requester_key = requester_ip_key(req);
+            {
+                let Ok(mut guard) = engine.write() else {
+                    return RpcReply::poisoned_lock();
+                };
+                if let Err((status, msg)) = guard.check_heavy_read_rate_limit(&requester_key) {
+                    return RpcReply::from_engine_err(status, msg);
+                }
+            }
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.notes_snapshot_range(from_leaf, limit)
             };
-            RpcReply::json_ok(&guard.notes_snapshot_range(from_leaf, limit))
+            RpcReply::json_ok(&dto)
         }
         "/api/pq_notes" => {
             let from_leaf = match query_param(query, "from_leaf") {
@@ -254,20 +275,79 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
                 },
                 None => None,
             };
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let requester_key = requester_ip_key(req);
+            {
+                let Ok(mut guard) = engine.write() else {
+                    return RpcReply::poisoned_lock();
+                };
+                if let Err((status, msg)) = guard.check_heavy_read_rate_limit(&requester_key) {
+                    return RpcReply::from_engine_err(status, msg);
+                }
+            }
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.pq_notes_snapshot_range(from_leaf, limit)
             };
-            RpcReply::json_ok(&guard.pq_notes_snapshot_range(from_leaf, limit))
+            RpcReply::json_ok(&dto)
+        }
+        "/api/pq_keys" => {
+            let from_index = match query_param(query, "from_index") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return RpcReply::json_err(
+                            400,
+                            "400 Bad Request",
+                            "invalid from_index query parameter",
+                        );
+                    }
+                },
+                None => 0,
+            };
+            let limit = match query_param(query, "limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        return RpcReply::json_err(
+                            400,
+                            "400 Bad Request",
+                            "invalid limit query parameter",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let requester_key = requester_ip_key(req);
+            {
+                let Ok(mut guard) = engine.write() else {
+                    return RpcReply::poisoned_lock();
+                };
+                if let Err((status, msg)) = guard.check_heavy_read_rate_limit(&requester_key) {
+                    return RpcReply::from_engine_err(status, msg);
+                }
+            }
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.pq_keys_snapshot_range(from_index, limit)
+            };
+            RpcReply::json_ok(&dto)
         }
         "/api/proof" => {
             let Some(leaf_index) = query_param(query, "leaf_index").and_then(|s| s.parse().ok())
             else {
                 return RpcReply::json_err(400, "400 Bad Request", "missing or invalid leaf_index");
             };
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let res = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.merkle_proof(leaf_index)
             };
-            match guard.merkle_proof(leaf_index) {
+            match res {
                 Ok(resp) => RpcReply::json_ok(&resp),
                 Err(e) => RpcReply::json_err(404, "404 Not Found", &e),
             }
@@ -284,29 +364,38 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
                     );
                 }
             };
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.transparent_account_snapshot(&pubkey)
             };
-            RpcReply::json_ok(&guard.transparent_account_snapshot(&pubkey))
+            RpcReply::json_ok(&dto)
         }
         "/api/tx" => {
             let digest_raw = query_param(query, "digest").unwrap_or("").trim();
             let Some(digest) = decode_hex32(digest_raw) else {
                 return RpcReply::json_err(400, "400 Bad Request", "missing or invalid tx digest");
             };
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let rec_opt = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.tx_by_digest(&digest)
             };
-            match guard.tx_by_digest(&digest) {
+            match rec_opt {
                 Some(rec) => RpcReply::json_ok(&rec),
                 None => RpcReply::json_err(404, "404 Not Found", "transaction digest not found"),
             }
         }
         "/api/bridges" => {
-            let Ok(guard) = engine.read() else {
-                return RpcReply::poisoned_lock();
+            let dto = {
+                let Ok(guard) = engine.read() else {
+                    return RpcReply::poisoned_lock();
+                };
+                guard.list_bridges()
             };
-            RpcReply::json_ok(&guard.list_bridges())
+            RpcReply::json_ok(&dto)
         }
         "/api/checkpoint" => {
             let requester_ip = requester_ip_key(req);
@@ -375,7 +464,7 @@ fn tx_verify_weight(tx: &VeyTx) -> usize {
             .max(1),
         VeyTx::Shield { outputs, .. } => outputs.len().max(1),
         VeyTx::Transparent { .. } | VeyTx::Slash { .. } => 1,
-        VeyTx::PqTransparent { .. } | VeyTx::PqSlash { .. } => 2,
+        VeyTx::PqTransparent { .. } | VeyTx::PqSlash { .. } | VeyTx::RegisterPqAddress { .. } => 2,
         VeyTx::PqShield { .. } | VeyTx::PqShielded { .. } | VeyTx::PqUnshield { .. } => 8,
     }
 }
@@ -405,7 +494,12 @@ fn json_tx_prefix_is_pq(bytes: &[u8]) -> bool {
             b'"' => {
                 return matches!(
                     &bytes[start..end],
-                    b"PqTransparent" | b"PqShield" | b"PqShielded" | b"PqUnshield" | b"PqSlash"
+                    b"PqTransparent"
+                        | b"PqShield"
+                        | b"PqShielded"
+                        | b"PqUnshield"
+                        | b"PqSlash"
+                        | b"RegisterPqAddress"
                 );
             }
             b'\\' => return false,

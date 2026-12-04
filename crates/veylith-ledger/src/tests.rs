@@ -4923,3 +4923,92 @@ fn pass10_decode_versioned_binary_with_policy_blocks_classical_and_mismatched_ta
         );
     }
 }
+
+#[test]
+fn register_pq_address_lifecycle_binary_codec_snapshot_and_duplicate_rejection() {
+    use veylith_crypto::pq_kem::HybridKemKeypair;
+    use veylith_crypto::pq_sig::{MlDsa65Keypair, MLDSA65_REGISTER_PQ_ADDR_DOMAIN};
+    use veylith_crypto::{compute_pq_shielded_address_id, DeterministicRng};
+    use veylith_prover::derive_owner_pk;
+
+    let mut rng = DeterministicRng::from_seed(11_001);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [9u8; 32]).expect("bootstrap");
+    ledger.enable_pq_only_mode();
+    let alice = MlDsa65Keypair::generate(&mut rng);
+    let alice_id = alice.account_id();
+    ledger
+        .assign_ops_gas_float_to_account(alice_id)
+        .expect("fund alice");
+
+    let kem = HybridKemKeypair::generate(&mut rng).expect("kem");
+    let owner_pk = derive_owner_pk([11, 22, 33, 44]);
+    let fee = PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES;
+    let binding =
+        compute_register_pq_address_binding(&alice_id, 0, &owner_pk, &kem.public_key(), fee);
+    let sig = alice
+        .sign(&mut rng, MLDSA65_REGISTER_PQ_ADDR_DOMAIN, &binding)
+        .expect("sign");
+    let tx = VeyTx::RegisterPqAddress {
+        from_pubkey: Box::new(alice.public_key()),
+        nonce: 0,
+        owner_pk,
+        kem_pubkey: Box::new(kem.public_key()),
+        fee_motes: fee,
+        signature: Box::new(sig),
+    };
+
+    // Binary codec roundtrips under pq_only=true.
+    let encoded = tx.encode_binary();
+    assert_eq!(encoded[0], 12);
+    let decoded = VeyTx::decode_binary_with_policy(&encoded, true).expect("decode tag 12");
+    assert_eq!(decoded, tx);
+
+    let vtx = VerifiedCryptoTx::verify(tx).expect("verify RegisterPqAddress");
+    ledger
+        .check_verified_tx_admissible(&vtx)
+        .expect("admissible");
+    ledger.apply_verified_tx(&vtx).expect("apply");
+
+    let expected_id = compute_pq_shielded_address_id(
+        &owner_pk_to_bytes(&owner_pk),
+        &kem.public_key().to_byte_array(),
+    );
+    let rec = ledger
+        .lookup_pq_address(&expected_id)
+        .expect("registered in directory");
+    assert_eq!(rec.index, 0);
+    assert_eq!(rec.owner_pk, owner_pk);
+    assert_eq!(rec.kem_pubkey, kem.public_key());
+
+    // Duplicate registration of same bundle with next nonce must be rejected.
+    let dup_bind =
+        compute_register_pq_address_binding(&alice_id, 1, &owner_pk, &kem.public_key(), fee);
+    let dup_sig = alice
+        .sign(&mut rng, MLDSA65_REGISTER_PQ_ADDR_DOMAIN, &dup_bind)
+        .expect("sign dup");
+    let dup_tx = VeyTx::RegisterPqAddress {
+        from_pubkey: Box::new(alice.public_key()),
+        nonce: 1,
+        owner_pk,
+        kem_pubkey: Box::new(kem.public_key()),
+        fee_motes: fee,
+        signature: Box::new(dup_sig),
+    };
+    let v_dup = VerifiedCryptoTx::verify(dup_tx).expect("stateless valid");
+    assert_eq!(
+        ledger.check_verified_tx_admissible(&v_dup),
+        Err(LedgerError::DuplicatePqAddress)
+    );
+    assert_eq!(
+        ledger.apply_verified_tx(&v_dup),
+        Err(LedgerError::DuplicatePqAddress)
+    );
+
+    // Snapshot roundtrips identically and rejects tampered address_id.
+    let snap = ledger.to_snapshot();
+    let restored = LedgerState::from_snapshot(snap.clone()).expect("restore snapshot");
+    assert_eq!(restored.pq_address_directory, ledger.pq_address_directory);
+    let mut bad_snap = snap;
+    bad_snap.pq_address_directory[0].address_id[0] ^= 0xFF;
+    assert!(LedgerState::from_snapshot(bad_snap).is_err());
+}

@@ -47,12 +47,13 @@ use crate::types::*;
 use crate::{
     BRIDGE_ANNOUNCE_MAX_REQS, BRIDGE_ANNOUNCE_WINDOW_SECS, CHECKPOINT_RATE_MAX_REQS,
     CHECKPOINT_RATE_WINDOW_SECS, DEFAULT_FEE_MOTES, DEFAULT_NOTES_PAGE_LIMIT,
-    DISCLOSURE_RATE_MAX_REQS, DISCLOSURE_RATE_WINDOW_SECS, MAX_APPLIED_TX_DIGESTS,
+    DEFAULT_PQ_NOTES_PAGE_LIMIT, DISCLOSURE_RATE_MAX_REQS, DISCLOSURE_RATE_WINDOW_SECS,
+    HEAVY_READ_RATE_MAX_REQS, HEAVY_READ_RATE_WINDOW_SECS, MAX_APPLIED_TX_DIGESTS,
     MAX_BATCH_MANIFESTS, MAX_BATCH_TXS, MAX_BRIDGES_PER_IP, MAX_FAUCET_ENTRIES,
-    MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS, MAX_RATE_LIMIT_IPS,
-    MAX_REMOTE_CHECKPOINT_DIGESTS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG, MAX_TX_LOOKUP,
-    ONION_RATE_MAX_REQS, ONION_RATE_WINDOW_SECS, TX_VERIFY_MAX_UNITS, TX_VERIFY_WINDOW_SECS,
-    VALIDATOR_STAKE_VYLT,
+    MAX_NOTES_PAGE_LIMIT, MAX_PENDING_REMOTE_HEADERS, MAX_PENDING_TXS, MAX_PQ_NOTES_PAGE_LIMIT,
+    MAX_RATE_LIMIT_IPS, MAX_REMOTE_CHECKPOINT_DIGESTS, MAX_TRANSPARENT_HISTORY, MAX_TX_LOG,
+    MAX_TX_LOOKUP, ONION_RATE_MAX_REQS, ONION_RATE_WINDOW_SECS, TX_VERIFY_MAX_UNITS,
+    TX_VERIFY_WINDOW_SECS, VALIDATOR_STAKE_VYLT,
 };
 
 const PERSISTED_CONSENSUS_VERSION: u32 = 1;
@@ -968,6 +969,7 @@ pub struct NodeEngine {
     remote_checkpoint_order: VecDeque<[u8; 32]>,
     last_signed_checkpoint: Option<([u8; 32], Vec<P2pCheckpointAttestation>)>,
     disclosure_limiter: IpRateLimiter,
+    heavy_read_limiter: IpRateLimiter,
     tx_verify_limiter: IpRateLimiter,
     round_log: Vec<RoundRecord>,
     pub(crate) store: Option<Arc<dyn LedgerStore>>,
@@ -1429,6 +1431,10 @@ impl NodeEngine {
             disclosure_limiter: IpRateLimiter::new(
                 Duration::from_secs(DISCLOSURE_RATE_WINDOW_SECS),
                 DISCLOSURE_RATE_MAX_REQS,
+            ),
+            heavy_read_limiter: IpRateLimiter::new(
+                Duration::from_secs(HEAVY_READ_RATE_WINDOW_SECS),
+                HEAVY_READ_RATE_MAX_REQS,
             ),
             tx_verify_limiter: IpRateLimiter::new(
                 Duration::from_secs(TX_VERIFY_WINDOW_SECS),
@@ -2588,6 +2594,21 @@ impl NodeEngine {
             })
     }
 
+    /// Enforces per-IP rate limiting on heavy paginated read endpoints (`/api/notes`, `/api/pq_notes`, `/api/pq_keys`).
+    pub fn check_heavy_read_rate_limit(
+        &mut self,
+        requester_key: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.heavy_read_limiter
+            .check_and_record(requester_key)
+            .map_err(|wait| {
+                (
+                    "429 Too Many Requests",
+                    format!("paginated read rate limit exceeded; retry in {wait}s"),
+                )
+            })
+    }
+
     /// Enforces per-IP transaction cryptographic verification CPU budget before Bulletproof/Triptych verification.
     pub fn check_tx_verify_budget(
         &mut self,
@@ -2809,6 +2830,68 @@ impl NodeEngine {
                 ..
             } => {
                 check_fee(*fee_motes)?;
+                let from_id = from_pubkey.account_id();
+                let Some(acct) = self.ledger.transparent_accounts.get(&from_id) else {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("unknown PQ transparent sender account"),
+                    ));
+                };
+                if *nonce < acct.nonce {
+                    return Err((
+                        "400 Bad Request",
+                        format!("stale transparent nonce {nonce} < {}", acct.nonce),
+                    ));
+                }
+                if acct.balance_motes < *fee_motes {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("insufficient transparent balance for fee"),
+                    ));
+                }
+            }
+            VeyTx::RegisterPqAddress {
+                from_pubkey,
+                nonce,
+                owner_pk,
+                kem_pubkey,
+                fee_motes,
+                ..
+            } => {
+                check_fee(*fee_motes)?;
+                let min_reg_fee = self
+                    .ledger
+                    .fee_market
+                    .base_fee_motes
+                    .max(veylith_ledger::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES);
+                if *fee_motes < min_reg_fee {
+                    return Err((
+                        "400 Bad Request",
+                        format!(
+                            "PQ address registration fee {fee_motes} motes is below required minimum {min_reg_fee} motes"
+                        ),
+                    ));
+                }
+                veylith_ledger::validate_pq_owner_pk(owner_pk)
+                    .map_err(|e| ("400 Bad Request", e.to_string()))?;
+                let addr_id = veylith_crypto::compute_pq_shielded_address_id(
+                    &veylith_ledger::owner_pk_to_bytes(owner_pk),
+                    &kem_pubkey.to_byte_array(),
+                );
+                if self.ledger.lookup_pq_address(&addr_id).is_some() {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("compact PQ shielded address is already registered"),
+                    ));
+                }
+                if self.ledger.pq_address_directory.len()
+                    >= veylith_ledger::MAX_PQ_ADDRESS_DIRECTORY_ENTRIES
+                {
+                    return Err((
+                        "400 Bad Request",
+                        String::from("on-chain PQ address directory has reached capacity"),
+                    ));
+                }
                 let from_id = from_pubkey.account_id();
                 let Some(acct) = self.ledger.transparent_accounts.get(&from_id) else {
                     return Err((
@@ -3416,7 +3499,8 @@ impl NodeEngine {
             | VeyTx::PqShield { .. }
             | VeyTx::PqShielded { .. }
             | VeyTx::PqUnshield { .. }
-            | VeyTx::PqSlash { .. } => hash32(b"veylith.wave.tx_nf.v1", &[&tx_digest]),
+            | VeyTx::PqSlash { .. }
+            | VeyTx::RegisterPqAddress { .. } => hash32(b"veylith.wave.tx_nf.v1", &[&tx_digest]),
         };
 
         let shielded_outputs: &[ShieldedOutput] = match tx {
@@ -3435,7 +3519,8 @@ impl NodeEngine {
             | VeyTx::PqShield { .. }
             | VeyTx::PqShielded { .. }
             | VeyTx::PqUnshield { .. }
-            | VeyTx::PqSlash { .. } => &[],
+            | VeyTx::PqSlash { .. }
+            | VeyTx::RegisterPqAddress { .. } => &[],
         };
         let output_commitment = if shielded_outputs.len() == 1 {
             shielded_outputs[0].commitment_hash
@@ -3453,7 +3538,8 @@ impl NodeEngine {
         let (out_motes, fee_motes) = match tx {
             VeyTx::Shielded { fee_motes, .. }
             | VeyTx::RingShielded { fee_motes, .. }
-            | VeyTx::PqShielded { fee_motes, .. } => (0u64, *fee_motes),
+            | VeyTx::PqShielded { fee_motes, .. }
+            | VeyTx::RegisterPqAddress { fee_motes, .. } => (0u64, *fee_motes),
             VeyTx::Transparent {
                 outputs, fee_motes, ..
             }
@@ -4758,6 +4844,32 @@ impl NodeEngine {
                     self.push_transparent_history_entry(out.to_pubkey, rec);
                 }
             }
+            VeyTx::RegisterPqAddress {
+                from_pubkey,
+                nonce,
+                owner_pk,
+                kem_pubkey,
+                fee_motes,
+                ..
+            } => {
+                let from_id = from_pubkey.account_id();
+                let addr_id = veylith_crypto::compute_pq_shielded_address_id(
+                    &veylith_ledger::owner_pk_to_bytes(owner_pk),
+                    &kem_pubkey.to_byte_array(),
+                );
+                let rec = TransparentTxRecord {
+                    digest: digest_hex.to_owned(),
+                    kind: kind.to_owned(),
+                    committed_round,
+                    from_address: Some(format_transparent_address(&from_id)),
+                    nonce: Some(*nonce),
+                    to_address: veylith_crypto::format_pq_shielded_address(&addr_id),
+                    amount_motes: 0,
+                    memo_tag: None,
+                    fee_motes: *fee_motes,
+                };
+                self.push_transparent_history_entry(from_id, rec);
+            }
             VeyTx::Mixed { .. }
             | VeyTx::Shielded { .. }
             | VeyTx::RingShielded { .. }
@@ -4914,6 +5026,10 @@ impl NodeEngine {
             VeyTx::PqSlash { .. } => (
                 String::from("PQ Validator Slashed"),
                 String::from("ML-DSA-65 double-sign detected: stake burned"),
+            ),
+            VeyTx::RegisterPqAddress { .. } => (
+                String::from("PQ Address Registration"),
+                String::from("Registered 66-char VYLTZ PQ shielded receive key"),
             ),
         }
     }
@@ -6352,14 +6468,18 @@ impl NodeEngine {
         limit: Option<usize>,
     ) -> PqNotesResponse {
         let cap = limit
-            .unwrap_or(DEFAULT_NOTES_PAGE_LIMIT)
-            .clamp(1, MAX_NOTES_PAGE_LIMIT);
+            .unwrap_or(DEFAULT_PQ_NOTES_PAGE_LIMIT)
+            .clamp(1, MAX_PQ_NOTES_PAGE_LIMIT);
         let total_outputs = self.ledger.pq_committed_outputs.len();
         let start = from_leaf.min(total_outputs);
         let end = start.saturating_add(cap).min(total_outputs);
-        let mut spent_pq_nullifiers: Vec<[u64; 4]> =
-            self.ledger.spent_pq_nullifiers.iter().copied().collect();
-        spent_pq_nullifiers.sort();
+        let spent_pq_nullifiers = if start == 0 {
+            let mut nfs: Vec<[u64; 4]> = self.ledger.spent_pq_nullifiers.iter().copied().collect();
+            nfs.sort();
+            nfs
+        } else {
+            Vec::new()
+        };
         PqNotesResponse {
             fcmp_root: self.ledger.pq_note_tree.root(),
             spent_pq_nullifiers,
@@ -6367,6 +6487,26 @@ impl NodeEngine {
             from_leaf: start,
             total_outputs,
             has_more: end < total_outputs,
+        }
+    }
+
+    /// Returns a paginated slice of registered 66-char PQ shielded receive bundles starting at `from_index`.
+    pub fn pq_keys_snapshot_range(
+        &self,
+        from_index: usize,
+        limit: Option<usize>,
+    ) -> PqKeysResponse {
+        let cap = limit
+            .unwrap_or(crate::DEFAULT_PQ_KEYS_PAGE_LIMIT)
+            .clamp(1, crate::MAX_PQ_KEYS_PAGE_LIMIT);
+        let total_entries = self.ledger.pq_address_directory.len();
+        let start = from_index.min(total_entries);
+        let end = start.saturating_add(cap).min(total_entries);
+        PqKeysResponse {
+            entries: self.ledger.pq_address_directory[start..end].to_vec(),
+            from_index: start,
+            total_entries,
+            has_more: end < total_entries,
         }
     }
 

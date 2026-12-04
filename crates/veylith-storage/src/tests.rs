@@ -1862,3 +1862,73 @@ fn redb_compat_loads_pre_pq_outputs_and_legacy_v2_stakes_without_retired() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redb_persists_pq_address_directory_incrementally_and_detects_tamper() {
+    use veylith_crypto::pq_kem::HybridKemKeypair;
+    use veylith_crypto::pq_sig::{MlDsa65Keypair, MLDSA65_REGISTER_PQ_ADDR_DOMAIN};
+    use veylith_ledger::{
+        compute_register_pq_address_binding, LedgerState, VeyTx,
+        PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES,
+    };
+
+    let dir = temp_store_dir("redb_pq_addr_dir");
+    let _ = fs::remove_dir_all(&dir);
+    let store = RedbLedgerStore::open(&dir).expect("open redb");
+
+    let mut rng = DeterministicRng::from_seed(11_002);
+    let mut ledger = LedgerState::bootstrap(100_000_000, [7u8; 32]).expect("bootstrap");
+    ledger.enable_pq_only_mode();
+    let alice = MlDsa65Keypair::generate(&mut rng);
+    let alice_id = alice.account_id();
+    ledger
+        .assign_ops_gas_float_to_account(alice_id)
+        .expect("fund alice");
+    store.save_ledger(&ledger).expect("initial save");
+
+    let kem = HybridKemKeypair::generate(&mut rng).expect("kem");
+    let owner_pk = [101u64, 202, 303, 404];
+    let fee = PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES;
+    let binding =
+        compute_register_pq_address_binding(&alice_id, 0, &owner_pk, &kem.public_key(), fee);
+    let sig = alice
+        .sign(&mut rng, MLDSA65_REGISTER_PQ_ADDR_DOMAIN, &binding)
+        .expect("sign");
+    let tx = VeyTx::RegisterPqAddress {
+        from_pubkey: Box::new(alice.public_key()),
+        nonce: 0,
+        owner_pk,
+        kem_pubkey: Box::new(kem.public_key()),
+        fee_motes: fee,
+        signature: Box::new(sig),
+    };
+    ledger.apply_tx(&tx).expect("apply register");
+    store
+        .persist_batch(&ledger, &[tx])
+        .expect("persist incremental batch");
+
+    let loaded = store
+        .load_ledger()
+        .expect("reload redb")
+        .expect("ledger present");
+    assert_eq!(loaded.pq_address_directory.len(), 1);
+    assert_eq!(loaded.pq_address_directory, ledger.pq_address_directory);
+
+    // Tampering a record in REDB_PQ_ADDR_DIR must fail MAC check with ChecksumMismatch.
+    {
+        let wtxn = store.db.begin_write().unwrap();
+        {
+            let mut tbl = wtxn.open_table(crate::redb::REDB_PQ_ADDR_DIR).unwrap();
+            let mut raw = tbl.get(0u64).unwrap().unwrap().value().to_vec();
+            raw[0] ^= 0xFF;
+            tbl.insert(0u64, raw.as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert!(matches!(
+        store.load_ledger(),
+        Err(StorageError::ChecksumMismatch)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

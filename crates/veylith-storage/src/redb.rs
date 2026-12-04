@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use veylith_crypto::{hash32, AssetId, DomainHasher};
-use veylith_ledger::codec::{read_pq_output, write_pq_output, BinReader, BinWriter};
+use veylith_ledger::codec::{
+    read_pq_address_record, read_pq_output, write_pq_address_record, write_pq_output, BinReader,
+    BinWriter,
+};
 use veylith_ledger::{
     ConfidentialStake, FeeMarketState, GenesisAllocation, IndexedOutput, IndexedPqOutput,
-    LedgerSnapshot, LedgerState, PoolFreezeState, RestitutionVault, ShieldedOutput,
-    TransparentAccount, ValidatorBondRecord, VeyTx, BPS_DENOMINATOR, MAX_VALID_ROOTS,
-    SLASH_BOUNTY_BPS,
+    LedgerSnapshot, LedgerState, PoolFreezeState, PqAddressRecord, RestitutionVault,
+    ShieldedOutput, TransparentAccount, ValidatorBondRecord, VeyTx, BPS_DENOMINATOR,
+    MAX_PQ_ADDRESS_DIRECTORY_ENTRIES, MAX_VALID_ROOTS, SLASH_BOUNTY_BPS,
 };
 
 use crate::{ct_eq_32, LedgerStore, StorageError};
@@ -33,6 +36,8 @@ pub(crate) const REDB_VALID_ROOTS: TableDefinition<&[u8], u8> = TableDefinition:
 pub(crate) const REDB_PQ_OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("pq_outputs");
 pub(crate) const REDB_PQ_NULLIFIERS: TableDefinition<&[u8], u8> =
     TableDefinition::new("pq_nullifiers");
+pub(crate) const REDB_PQ_ADDR_DIR: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("pq_addr_dir");
 pub(crate) const REDB_ANTI_EQUIVOCATION: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("anti_equivocation");
 pub(crate) const REDB_CONSENSUS_META: TableDefinition<&str, &[u8]> =
@@ -55,6 +60,22 @@ pub(crate) struct RedbPqStateMeta {
     pub(crate) fcmp_root_count: u64,
     pub(crate) pq_nullifiers_hash: [u8; 32],
     pub(crate) valid_fcmp_roots_order_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) pq_addr_dir_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq_addr_dir_hash: Option<[u8; 32]>,
+}
+
+fn hash_pq_addr_dir(records: &[PqAddressRecord]) -> [u8; 32] {
+    let count_le = (records.len() as u64).to_le_bytes();
+    let mut hasher = DomainHasher::new(b"veylith.storage.redb.pq_addr_dir.v1", 1 + records.len());
+    hasher.update_part(&count_le);
+    for rec in records {
+        let mut w = BinWriter::with_capacity(1_300);
+        write_pq_address_record(&mut w, rec);
+        hasher.update_part(&w.into_vec());
+    }
+    hasher.finalize32()
 }
 
 fn encode_fcmp_digest_bytes(d: &[u64; 4]) -> [u8; 32] {
@@ -338,11 +359,18 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<SignedRedbHeaderPart
     let valid_roots_order_bytes = encode_valid_roots_order(&ordered_roots);
     let has_pq_state = !ledger.pq_committed_outputs.is_empty()
         || !ledger.spent_pq_nullifiers.is_empty()
+        || !ledger.pq_address_directory.is_empty()
         || ledger.pq_shielded_pool_motes > 0
         || ledger.pq_only_mode;
     let (pq_state_meta, fcmp_order_bytes) = if has_pq_state {
         let ordered_fcmp = ledger.valid_fcmp_roots_ordered();
         let encoded_fcmp = encode_fcmp_roots_order(&ordered_fcmp);
+        let pq_addr_dir_count = ledger.pq_address_directory.len() as u64;
+        let pq_addr_dir_hash = if ledger.pq_address_directory.is_empty() {
+            None
+        } else {
+            Some(hash_pq_addr_dir(&ledger.pq_address_directory))
+        };
         let meta = RedbPqStateMeta {
             fcmp_root: ledger.pq_note_tree.root(),
             pq_output_count: ledger.pq_committed_outputs.len() as u64,
@@ -350,6 +378,8 @@ fn build_signed_redb_header(ledger: &LedgerState) -> Result<SignedRedbHeaderPart
             fcmp_root_count: ordered_fcmp.len() as u64,
             pq_nullifiers_hash: hash_sorted_pq_nullifiers(&ledger.spent_pq_nullifiers),
             valid_fcmp_roots_order_hash: hash_fcmp_roots_order(&encoded_fcmp),
+            pq_addr_dir_count,
+            pq_addr_dir_hash,
         };
         (Some(meta), Some(encoded_fcmp))
     } else {
@@ -506,6 +536,9 @@ impl RedbLedgerStore {
                 let _ = write_txn
                     .open_table(REDB_PQ_NULLIFIERS)
                     .map_err(map_redb_err)?;
+                let _ = write_txn
+                    .open_table(REDB_PQ_ADDR_DIR)
+                    .map_err(map_redb_err)?;
                 let anti_tbl = write_txn
                     .open_table(REDB_ANTI_EQUIVOCATION)
                     .map_err(map_redb_err)?;
@@ -594,6 +627,19 @@ impl RedbLedgerStore {
                     .map_err(map_redb_err)?;
             }
 
+            let mut pq_dir_tbl = write_txn
+                .open_table(REDB_PQ_ADDR_DIR)
+                .map_err(map_redb_err)?;
+            pq_dir_tbl.retain(|_, _| false).map_err(map_redb_err)?;
+            for rec in &ledger.pq_address_directory {
+                let mut w = BinWriter::with_capacity(1_300);
+                write_pq_address_record(&mut w, rec);
+                let encoded = w.into_vec();
+                pq_dir_tbl
+                    .insert(rec.index as u64, encoded.as_slice())
+                    .map_err(map_redb_err)?;
+            }
+
             let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
             meta_tbl
                 .insert(REDB_HEADER_KEY, header_bytes.as_slice())
@@ -657,6 +703,18 @@ impl LedgerStore for RedbLedgerStore {
                 "ledger PQ output count regressed relative to persisted redb state",
             )));
         }
+        let prev_pq_dir_count = prev_header
+            .pq_state_meta
+            .as_ref()
+            .map(|m| usize::try_from(m.pq_addr_dir_count))
+            .transpose()
+            .map_err(|_| StorageError::InvalidSnapshot(String::from("pq addr dir count overflow")))?
+            .unwrap_or(0);
+        if ledger.pq_address_directory.len() < prev_pq_dir_count {
+            return Err(StorageError::InvalidSnapshot(String::from(
+                "ledger PQ address directory regressed relative to persisted redb state",
+            )));
+        }
 
         {
             let mut outputs_tbl = write_txn.open_table(REDB_OUTPUTS).map_err(map_redb_err)?;
@@ -702,7 +760,8 @@ impl LedgerStore for RedbLedgerStore {
                     | VeyTx::PqShield { .. }
                     | VeyTx::PqShielded { .. }
                     | VeyTx::PqUnshield { .. }
-                    | VeyTx::PqSlash { .. } => {}
+                    | VeyTx::PqSlash { .. }
+                    | VeyTx::RegisterPqAddress { .. } => {}
                 }
             }
             if nf_tbl.len().map_err(map_redb_err)? != ledger.spent_nullifiers.len() as u64 {
@@ -772,6 +831,18 @@ impl LedgerStore for RedbLedgerStore {
                         .insert(encoded.as_slice(), 1u8)
                         .map_err(map_redb_err)?;
                 }
+            }
+
+            let mut pq_dir_tbl = write_txn
+                .open_table(REDB_PQ_ADDR_DIR)
+                .map_err(map_redb_err)?;
+            for rec in &ledger.pq_address_directory[prev_pq_dir_count..] {
+                let mut w = BinWriter::with_capacity(1_300);
+                write_pq_address_record(&mut w, rec);
+                let encoded = w.into_vec();
+                pq_dir_tbl
+                    .insert(rec.index as u64, encoded.as_slice())
+                    .map_err(map_redb_err)?;
             }
 
             let mut meta_tbl = write_txn.open_table(REDB_META).map_err(map_redb_err)?;
@@ -942,91 +1013,149 @@ impl LedgerStore for RedbLedgerStore {
             }
         };
 
-        let (pq_committed_outputs, valid_fcmp_roots, spent_pq_nullifiers, expected_fcmp_root) =
-            if let Some(meta) = header.pq_state_meta.as_ref() {
-                let pq_out_count = usize::try_from(meta.pq_output_count).map_err(|_| {
-                    StorageError::InvalidSnapshot(String::from("pq output count overflow"))
+        let (
+            pq_committed_outputs,
+            valid_fcmp_roots,
+            spent_pq_nullifiers,
+            pq_address_directory,
+            expected_fcmp_root,
+        ) = if let Some(meta) = header.pq_state_meta.as_ref() {
+            let pq_out_count = usize::try_from(meta.pq_output_count).map_err(|_| {
+                StorageError::InvalidSnapshot(String::from("pq output count overflow"))
+            })?;
+            let pq_nf_count = usize::try_from(meta.pq_nullifier_count).map_err(|_| {
+                StorageError::InvalidSnapshot(String::from("pq nullifier count overflow"))
+            })?;
+            let fcmp_root_count = usize::try_from(meta.fcmp_root_count).map_err(|_| {
+                StorageError::InvalidSnapshot(String::from("fcmp root count overflow"))
+            })?;
+            let pq_dir_count = usize::try_from(meta.pq_addr_dir_count).map_err(|_| {
+                StorageError::InvalidSnapshot(String::from("pq addr dir count overflow"))
+            })?;
+            if pq_dir_count > MAX_PQ_ADDRESS_DIRECTORY_ENTRIES {
+                return Err(StorageError::InvalidSnapshot(String::from(
+                    "pq_addr_dir_count exceeds MAX_PQ_ADDRESS_DIRECTORY_ENTRIES",
+                )));
+            }
+            let pq_outputs_tbl = read_txn.open_table(REDB_PQ_OUTPUTS).map_err(map_redb_err)?;
+            if pq_outputs_tbl.len().map_err(map_redb_err)? != meta.pq_output_count {
+                return Err(StorageError::ChecksumMismatch);
+            }
+            let mut pq_outs = Vec::with_capacity(pq_out_count);
+            for item_res in pq_outputs_tbl.iter().map_err(map_redb_err)? {
+                let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
+                let idx = usize::try_from(k_guard.value()).map_err(|_| {
+                    StorageError::InvalidSnapshot(String::from("pq leaf index overflow"))
                 })?;
-                let pq_nf_count = usize::try_from(meta.pq_nullifier_count).map_err(|_| {
-                    StorageError::InvalidSnapshot(String::from("pq nullifier count overflow"))
-                })?;
-                let fcmp_root_count = usize::try_from(meta.fcmp_root_count).map_err(|_| {
-                    StorageError::InvalidSnapshot(String::from("fcmp root count overflow"))
-                })?;
-                let pq_outputs_tbl = read_txn.open_table(REDB_PQ_OUTPUTS).map_err(map_redb_err)?;
-                if pq_outputs_tbl.len().map_err(map_redb_err)? != meta.pq_output_count {
+                if idx != pq_outs.len() {
+                    return Err(StorageError::InvalidSnapshot(String::from(
+                        "non-contiguous leaf_index in redb pq_outputs table",
+                    )));
+                }
+                let mut r = BinReader::new(v_guard.value());
+                let output = read_pq_output(&mut r)
+                    .and_then(|o| r.finish().map(|()| o))
+                    .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
+                pq_outs.push(IndexedPqOutput {
+                    leaf_index: idx,
+                    output,
+                });
+            }
+            if pq_outs.len() != pq_out_count {
+                return Err(StorageError::ChecksumMismatch);
+            }
+
+            let pq_nf_tbl = read_txn
+                .open_table(REDB_PQ_NULLIFIERS)
+                .map_err(map_redb_err)?;
+            if pq_nf_tbl.len().map_err(map_redb_err)? != meta.pq_nullifier_count {
+                return Err(StorageError::ChecksumMismatch);
+            }
+            let mut pq_nf_set: HashSet<[u64; 4]> = HashSet::with_capacity(pq_nf_count);
+            for item_res in pq_nf_tbl.iter().map_err(map_redb_err)? {
+                let (k_guard, _) = item_res.map_err(map_redb_err)?;
+                let nf = decode_fcmp_digest_bytes(k_guard.value())?;
+                pq_nf_set.insert(nf);
+            }
+            let actual_pq_nf_hash = hash_sorted_pq_nullifiers(&pq_nf_set);
+            if !ct_eq_32(&actual_pq_nf_hash, &meta.pq_nullifiers_hash) {
+                return Err(StorageError::ChecksumMismatch);
+            }
+            let mut pq_nfs: Vec<[u64; 4]> = pq_nf_set.into_iter().collect();
+            pq_nfs.sort();
+
+            let Some(fcmp_guard) = meta_tbl
+                .get(REDB_VALID_FCMP_ROOTS_ORDER_KEY)
+                .map_err(map_redb_err)?
+            else {
+                return Err(StorageError::ChecksumMismatch);
+            };
+            let fcmp_bytes = fcmp_guard.value();
+            let expected_len = fcmp_root_count.checked_mul(32).ok_or_else(|| {
+                StorageError::InvalidSnapshot(String::from("fcmp order byte length overflow"))
+            })?;
+            if fcmp_bytes.len() != expected_len {
+                return Err(StorageError::ChecksumMismatch);
+            }
+            if !ct_eq_32(
+                &hash_fcmp_roots_order(fcmp_bytes),
+                &meta.valid_fcmp_roots_order_hash,
+            ) {
+                return Err(StorageError::ChecksumMismatch);
+            }
+            let mut fcmp_roots = Vec::with_capacity(fcmp_root_count);
+            for chunk in fcmp_bytes.chunks_exact(32) {
+                fcmp_roots.push(decode_fcmp_digest_bytes(chunk)?);
+            }
+
+            let pq_dir = if pq_dir_count > 0 {
+                let Some(expected_dir_hash) = meta.pq_addr_dir_hash else {
+                    return Err(StorageError::ChecksumMismatch);
+                };
+                let pq_dir_tbl = read_txn
+                    .open_table(REDB_PQ_ADDR_DIR)
+                    .map_err(map_redb_err)?;
+                if pq_dir_tbl.len().map_err(map_redb_err)? != meta.pq_addr_dir_count {
                     return Err(StorageError::ChecksumMismatch);
                 }
-                let mut pq_outs = Vec::with_capacity(pq_out_count);
-                for item_res in pq_outputs_tbl.iter().map_err(map_redb_err)? {
+                let mut recs = Vec::with_capacity(pq_dir_count);
+                for item_res in pq_dir_tbl.iter().map_err(map_redb_err)? {
                     let (k_guard, v_guard) = item_res.map_err(map_redb_err)?;
                     let idx = usize::try_from(k_guard.value()).map_err(|_| {
-                        StorageError::InvalidSnapshot(String::from("pq leaf index overflow"))
+                        StorageError::InvalidSnapshot(String::from("pq addr dir index overflow"))
                     })?;
-                    if idx != pq_outs.len() {
+                    if idx != recs.len() {
                         return Err(StorageError::InvalidSnapshot(String::from(
-                            "non-contiguous leaf_index in redb pq_outputs table",
+                            "non-contiguous index in redb pq_addr_dir table",
                         )));
                     }
                     let mut r = BinReader::new(v_guard.value());
-                    let output = read_pq_output(&mut r)
-                        .and_then(|o| r.finish().map(|()| o))
+                    let rec = read_pq_address_record(&mut r, idx)
+                        .and_then(|rec| r.finish().map(|()| rec))
                         .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;
-                    pq_outs.push(IndexedPqOutput {
-                        leaf_index: idx,
-                        output,
-                    });
+                    recs.push(rec);
                 }
-                if pq_outs.len() != pq_out_count {
+                if recs.len() != pq_dir_count
+                    || !ct_eq_32(&hash_pq_addr_dir(&recs), &expected_dir_hash)
+                {
                     return Err(StorageError::ChecksumMismatch);
                 }
-
-                let pq_nf_tbl = read_txn
-                    .open_table(REDB_PQ_NULLIFIERS)
-                    .map_err(map_redb_err)?;
-                if pq_nf_tbl.len().map_err(map_redb_err)? != meta.pq_nullifier_count {
-                    return Err(StorageError::ChecksumMismatch);
-                }
-                let mut pq_nf_set: HashSet<[u64; 4]> = HashSet::with_capacity(pq_nf_count);
-                for item_res in pq_nf_tbl.iter().map_err(map_redb_err)? {
-                    let (k_guard, _) = item_res.map_err(map_redb_err)?;
-                    let nf = decode_fcmp_digest_bytes(k_guard.value())?;
-                    pq_nf_set.insert(nf);
-                }
-                let actual_pq_nf_hash = hash_sorted_pq_nullifiers(&pq_nf_set);
-                if !ct_eq_32(&actual_pq_nf_hash, &meta.pq_nullifiers_hash) {
-                    return Err(StorageError::ChecksumMismatch);
-                }
-                let mut pq_nfs: Vec<[u64; 4]> = pq_nf_set.into_iter().collect();
-                pq_nfs.sort();
-
-                let Some(fcmp_guard) = meta_tbl
-                    .get(REDB_VALID_FCMP_ROOTS_ORDER_KEY)
-                    .map_err(map_redb_err)?
-                else {
-                    return Err(StorageError::ChecksumMismatch);
-                };
-                let fcmp_bytes = fcmp_guard.value();
-                let expected_len = fcmp_root_count.checked_mul(32).ok_or_else(|| {
-                    StorageError::InvalidSnapshot(String::from("fcmp order byte length overflow"))
-                })?;
-                if fcmp_bytes.len() != expected_len {
-                    return Err(StorageError::ChecksumMismatch);
-                }
-                if !ct_eq_32(
-                    &hash_fcmp_roots_order(fcmp_bytes),
-                    &meta.valid_fcmp_roots_order_hash,
-                ) {
-                    return Err(StorageError::ChecksumMismatch);
-                }
-                let mut fcmp_roots = Vec::with_capacity(fcmp_root_count);
-                for chunk in fcmp_bytes.chunks_exact(32) {
-                    fcmp_roots.push(decode_fcmp_digest_bytes(chunk)?);
-                }
-                (pq_outs, fcmp_roots, pq_nfs, Some(meta.fcmp_root))
+                recs
             } else {
-                (Vec::new(), Vec::new(), Vec::new(), None)
+                if meta.pq_addr_dir_hash.is_some() {
+                    return Err(StorageError::ChecksumMismatch);
+                }
+                if let Ok(pq_dir_tbl) = read_txn.open_table(REDB_PQ_ADDR_DIR) {
+                    if pq_dir_tbl.len().map_err(map_redb_err)? != 0 {
+                        return Err(StorageError::ChecksumMismatch);
+                    }
+                }
+                Vec::new()
             };
+            (pq_outs, fcmp_roots, pq_nfs, pq_dir, Some(meta.fcmp_root))
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+        };
 
         let snap = LedgerSnapshot {
             genesis: header.genesis,
@@ -1059,6 +1188,7 @@ impl LedgerStore for RedbLedgerStore {
             spent_pq_nullifiers,
             pq_shielded_pool_motes: header.pq_shielded_pool_motes,
             pq_only_mode: header.pq_only_mode,
+            pq_address_directory,
         };
         let ledger = LedgerState::from_snapshot(snap)
             .map_err(|e| StorageError::InvalidSnapshot(e.to_string()))?;

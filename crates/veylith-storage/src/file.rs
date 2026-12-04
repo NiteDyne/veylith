@@ -495,6 +495,12 @@ impl FileLedgerStore {
         };
         let encoded = serde_json::to_vec(&envelope)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        if (encoded.len() as u64) > MAX_LEDGER_FILE_BYTES {
+            return Err(StorageError::InvalidSnapshot(format!(
+                "serialized ledger_state.json ({} bytes) exceeds MAX_LEDGER_FILE_BYTES ({MAX_LEDGER_FILE_BYTES}); migrate to --storage redb",
+                encoded.len()
+            )));
+        }
         let final_path = self.state_file_path();
         self.write_atomic_private(
             &final_path,

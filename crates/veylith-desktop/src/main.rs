@@ -44,6 +44,13 @@ pub(crate) struct PendingTransferConfirm {
     pub(crate) warnings: Vec<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct PendingShortAddrConfirm {
+    pub(crate) account: String,
+    pub(crate) short_address: String,
+    pub(crate) fee_motes: u64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WelcomeMode {
     UnlockExisting,
@@ -55,6 +62,8 @@ pub(crate) enum WorkerEvent {
     CreatedAccount(Result<(String, Option<SyncSnapshot>), String>),
     Synced(Result<SyncSnapshot, String>),
     FaucetDone(Result<(u64, SyncSnapshot), String>),
+    PreviewReady(Result<PendingTransferConfirm, String>),
+    ShortAddrRegistered(Result<(String, SyncSnapshot), String>),
     SendDone(Result<(u64, String, SyncSnapshot), String>),
     ProofCreated(Result<(usize, String, PaymentDisclosureProof), String>),
     ProofVerified(Result<(bool, usize, u64, String), String>),
@@ -194,6 +203,8 @@ pub(crate) struct VeylithApp {
     pub(crate) new_account_input: String,
 
     pub(crate) pq_only_mode: bool,
+    pub(crate) pq_short_private_address: String,
+    pub(crate) pq_short_address_registered: bool,
     pub(crate) base_fee_motes: u64,
     pub(crate) private_address: String,
     pub(crate) balance_motes: u64,
@@ -211,6 +222,7 @@ pub(crate) struct VeylithApp {
     pub(crate) send_memo_input: String,
     pub(crate) send_memo_tag_input: String,
     pub(crate) pending_confirm: Option<PendingTransferConfirm>,
+    pub(crate) pending_short_confirm: Option<PendingShortAddrConfirm>,
     pub(crate) confirm_spend_pass: String,
 
     pub(crate) selected_receipt_leaf: Option<usize>,
@@ -263,6 +275,8 @@ impl VeylithApp {
             show_register_account: false,
             new_account_input: String::new(),
             pq_only_mode: true,
+            pq_short_private_address: String::new(),
+            pq_short_address_registered: false,
             base_fee_motes: DEFAULT_FEE_MOTES,
             private_address: String::new(),
             balance_motes: 0,
@@ -279,6 +293,7 @@ impl VeylithApp {
             send_memo_input: String::new(),
             send_memo_tag_input: String::new(),
             pending_confirm: None,
+            pending_short_confirm: None,
             confirm_spend_pass: String::new(),
             selected_receipt_leaf: None,
             shared_with_input: String::from("Support Desk"),
@@ -294,12 +309,15 @@ impl VeylithApp {
 
     pub(crate) fn clear_pending_confirm(&mut self) {
         self.pending_confirm = None;
+        self.pending_short_confirm = None;
         self.confirm_spend_pass.zeroize();
     }
 
     fn clear_synced_account_view(&mut self) {
         self.notes.clear();
         self.private_address.clear();
+        self.pq_short_private_address.clear();
+        self.pq_short_address_registered = false;
         self.balance_motes = 0;
         self.public_address.clear();
         self.public_balance_motes = 0;
@@ -328,6 +346,8 @@ impl VeylithApp {
         self.clear_pending_confirm();
         self.active_account = Some(snap.account);
         self.pq_only_mode = snap.pq_only_mode;
+        self.pq_short_private_address = snap.pq_short_private_address;
+        self.pq_short_address_registered = snap.pq_short_address_registered;
         self.base_fee_motes = snap.base_fee_motes;
         self.private_address = snap.private_address;
         self.balance_motes = snap.balance_motes;
@@ -427,6 +447,27 @@ impl VeylithApp {
                         );
                     }
                     WorkerEvent::FaucetDone(Err(e)) => self.set_status(friendly_error(e), true),
+                    WorkerEvent::PreviewReady(Ok(confirm)) => {
+                        self.confirm_spend_pass.zeroize();
+                        self.pending_confirm = Some(confirm);
+                        self.set_status("", false);
+                    }
+                    WorkerEvent::PreviewReady(Err(e)) => self.set_status(friendly_error(e), true),
+                    WorkerEvent::ShortAddrRegistered(Ok((short_addr, snap))) => {
+                        self.clear_pending_confirm();
+                        self.apply_snapshot(snap);
+                        self.set_status(
+                            format!("Registered 66-char private address {short_addr}."),
+                            false,
+                        );
+                    }
+                    WorkerEvent::ShortAddrRegistered(Err(e)) => {
+                        self.confirm_spend_pass.zeroize();
+                        if !self.unlocked {
+                            self.clear_synced_account_view();
+                        }
+                        self.set_status(friendly_error(e), true);
+                    }
                     WorkerEvent::SendDone(Ok((sent_motes, _txid, snap))) => {
                         self.send_memo_input.clear();
                         self.send_memo_tag_input.clear();
@@ -540,7 +581,7 @@ impl eframe::App for VeylithApp {
                         ui.selectable_value(&mut self.tab, ActiveTab::Home, "Home");
                         ui.selectable_value(&mut self.tab, ActiveTab::Send, "Send");
                         ui.selectable_value(&mut self.tab, ActiveTab::Receipts, "Receipts");
-                        if prev_tab != self.tab && self.tab != ActiveTab::Send {
+                        if prev_tab != self.tab {
                             self.clear_pending_confirm();
                         }
                         ui.add_space(12.0);

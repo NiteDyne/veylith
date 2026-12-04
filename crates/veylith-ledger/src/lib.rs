@@ -7,15 +7,17 @@ use curve25519_dalek::scalar::Scalar;
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
 use veylith_crypto::poseidon2::{Poseidon2Accumulator, GOLDILOCKS_MODULUS};
+use veylith_crypto::pq_kem::HybridKemPublicKey;
 use veylith_crypto::pq_sig::{
     is_pq_id, is_valid_account_or_validator_id, MLDSA65_DAG_HEADER_DOMAIN,
-    MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
+    MLDSA65_REGISTER_PQ_ADDR_DOMAIN, MLDSA65_SHIELD_TX_DOMAIN, MLDSA65_TRANSPARENT_TX_DOMAIN,
 };
 use veylith_crypto::{
-    extract_burn_secret, hash32, is_valid_non_identity_point, prove_blinding_excess,
-    prove_spend_auth, verify_asset_pedersen_opening, verify_mixed_pedersen_balance,
-    verify_spend_auth, verify_transparent_sig, AssetId, ExcessSchnorrProof, MerkleAccumulator,
-    MerkleProof, RangeProof64, RingBatchItem, RingMember, RingSpendProof, ValueCommitment,
+    compute_pq_shielded_address_id, extract_burn_secret, hash32, is_valid_non_identity_point,
+    prove_blinding_excess, prove_spend_auth, verify_asset_pedersen_opening,
+    verify_mixed_pedersen_balance, verify_spend_auth, verify_transparent_sig, AssetId,
+    ExcessSchnorrProof, MerkleAccumulator, MerkleProof, RangeProof64, RingBatchItem, RingMember,
+    RingSpendProof, ValueCommitment,
 };
 use veylith_prover::{FcmpDigest, FcmpTree, MAX_NOTE_V2_OUTPUTS, MAX_NOTE_V2_SPENDS};
 
@@ -206,6 +208,8 @@ pub struct LedgerSnapshot {
     pub pq_shielded_pool_motes: u64,
     #[serde(default)]
     pub pq_only_mode: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pq_address_directory: Vec<PqAddressRecord>,
 }
 
 /// Stateful MASP ledger engine for simulation, devnet execution, and storage persistence.
@@ -230,6 +234,8 @@ pub struct LedgerState {
     pq_committed_commitments: HashSet<FcmpDigest>,
     pub pq_shielded_pool_motes: u64,
     pub pq_only_mode: bool,
+    pub pq_address_directory: Vec<PqAddressRecord>,
+    pq_address_index: HashMap<[u8; 32], usize>,
     pub transparent_pool_motes: u64,
     pub transparent_accounts: BTreeMap<[u8; 32], TransparentAccount>,
     pub shielded_pool_motes: u64,
@@ -298,6 +304,8 @@ impl LedgerState {
             pq_committed_commitments: HashSet::new(),
             pq_shielded_pool_motes: 0,
             pq_only_mode: false,
+            pq_address_directory: Vec::new(),
+            pq_address_index: HashMap::new(),
             stakes: Vec::new(),
             validator_bonds: BTreeMap::new(),
             retired_burn_commitments: BTreeSet::new(),
@@ -448,6 +456,7 @@ impl LedgerState {
             spent_pq_nullifiers,
             pq_shielded_pool_motes: self.pq_shielded_pool_motes,
             pq_only_mode: self.pq_only_mode,
+            pq_address_directory: self.pq_address_directory.clone(),
         }
     }
 
@@ -544,6 +553,40 @@ impl LedgerState {
             snap.validator_rewards_pool_motes,
         )?;
         let settled_reward_epochs = validate_settled_epochs(snap.settled_reward_epochs)?;
+        if snap.pq_address_directory.len() > MAX_PQ_ADDRESS_DIRECTORY_ENTRIES {
+            return Err(LedgerError::CorruptSnapshot(
+                "pq_address_directory exceeds MAX_PQ_ADDRESS_DIRECTORY_ENTRIES",
+            ));
+        }
+        let mut pq_address_index = HashMap::with_capacity(snap.pq_address_directory.len());
+        for (idx, rec) in snap.pq_address_directory.iter().enumerate() {
+            if rec.index != idx {
+                return Err(LedgerError::CorruptSnapshot(
+                    "non-contiguous index in pq_address_directory",
+                ));
+            }
+            validate_pq_owner_pk(&rec.owner_pk).map_err(|_| {
+                LedgerError::CorruptSnapshot("invalid owner_pk in pq_address_directory")
+            })?;
+            let kem_bytes = rec.kem_pubkey.to_byte_array();
+            if HybridKemPublicKey::from_bytes(&kem_bytes).is_err() {
+                return Err(LedgerError::CorruptSnapshot(
+                    "invalid hybrid KEM pubkey in pq_address_directory",
+                ));
+            }
+            let expected_id =
+                compute_pq_shielded_address_id(&owner_pk_to_bytes(&rec.owner_pk), &kem_bytes);
+            if rec.address_id != expected_id {
+                return Err(LedgerError::CorruptSnapshot(
+                    "pq_address_directory address_id mismatches bundle hash",
+                ));
+            }
+            if pq_address_index.insert(rec.address_id, idx).is_some() {
+                return Err(LedgerError::CorruptSnapshot(
+                    "duplicate address_id in pq_address_directory",
+                ));
+            }
+        }
 
         Ok(Self {
             genesis: snap.genesis,
@@ -565,6 +608,8 @@ impl LedgerState {
             pq_committed_commitments,
             pq_shielded_pool_motes: snap.pq_shielded_pool_motes,
             pq_only_mode: snap.pq_only_mode,
+            pq_address_directory: snap.pq_address_directory,
+            pq_address_index,
             transparent_pool_motes: snap.transparent_pool_motes,
             transparent_accounts,
             shielded_pool_motes: snap.shielded_pool_motes,
@@ -1315,16 +1360,24 @@ impl LedgerState {
             | VeyTx::PqTransparent { fee_motes, .. }
             | VeyTx::PqShield { fee_motes, .. }
             | VeyTx::PqShielded { fee_motes, .. }
-            | VeyTx::PqUnshield { fee_motes, .. } => *fee_motes,
+            | VeyTx::PqUnshield { fee_motes, .. }
+            | VeyTx::RegisterPqAddress { fee_motes, .. } => *fee_motes,
             VeyTx::Slash { .. } | VeyTx::PqSlash { .. } => return Ok(()),
         };
         if paid_motes > MAX_BASE_FEE_MOTES {
             return Err(LedgerError::ArithmeticOverflow);
         }
-        if paid_motes < self.fee_market.base_fee_motes {
+        let required_fee = if matches!(tx, VeyTx::RegisterPqAddress { .. }) {
+            self.fee_market
+                .base_fee_motes
+                .max(PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES)
+        } else {
+            self.fee_market.base_fee_motes
+        };
+        if paid_motes < required_fee {
             return Err(LedgerError::FeeBelowBaseFee {
                 paid_motes,
-                required_base_fee_motes: self.fee_market.base_fee_motes,
+                required_base_fee_motes: required_fee,
             });
         }
         Ok(())
@@ -1905,6 +1958,53 @@ impl LedgerState {
                 let _ = self.validate_pq_slash_stateful(tx, false)?;
                 Ok(())
             }
+            VeyTx::RegisterPqAddress {
+                from_pubkey,
+                nonce,
+                owner_pk,
+                kem_pubkey,
+                fee_motes,
+                ..
+            } => {
+                let from_id = from_pubkey.account_id();
+                if !is_pq_id(&from_id) {
+                    return Err(LedgerError::InvalidTransparentAddress);
+                }
+                validate_pq_owner_pk(owner_pk)?;
+                let kem_bytes = kem_pubkey.to_byte_array();
+                if HybridKemPublicKey::from_bytes(&kem_bytes).is_err() {
+                    return Err(LedgerError::InvalidPqAddressBundle);
+                }
+                let address_id =
+                    compute_pq_shielded_address_id(&owner_pk_to_bytes(owner_pk), &kem_bytes);
+                if self.pq_address_index.contains_key(&address_id) {
+                    return Err(LedgerError::DuplicatePqAddress);
+                }
+                if self.pq_address_directory.len() >= MAX_PQ_ADDRESS_DIRECTORY_ENTRIES {
+                    return Err(LedgerError::PqAddressDirectoryFull);
+                }
+                let sender = self
+                    .transparent_accounts
+                    .get(&from_id)
+                    .copied()
+                    .unwrap_or_default();
+                if sender.nonce != *nonce {
+                    return Err(LedgerError::InvalidTransparentNonce {
+                        expected: sender.nonce,
+                        got: *nonce,
+                    });
+                }
+                sender
+                    .balance_motes
+                    .checked_sub(*fee_motes)
+                    .ok_or(LedgerError::InsufficientTransparentBalance)?;
+                sender
+                    .nonce
+                    .checked_add(1)
+                    .ok_or(LedgerError::ArithmeticOverflow)?;
+                self.next_fee_totals(*fee_motes)?;
+                Ok(())
+            }
         }
     }
 
@@ -1967,6 +2067,7 @@ impl LedgerState {
             | VeyTx::PqShield { fee_motes, .. }
             | VeyTx::PqShielded { fee_motes, .. }
             | VeyTx::PqUnshield { fee_motes, .. }
+            | VeyTx::RegisterPqAddress { fee_motes, .. }
                 if *fee_motes > MAX_BASE_FEE_MOTES =>
             {
                 return Err(LedgerError::ArithmeticOverflow);
@@ -1986,6 +2087,7 @@ impl LedgerState {
             VeyTx::PqShielded { .. } => self.apply_pq_shielded(tx, verify_crypto),
             VeyTx::PqUnshield { .. } => self.apply_pq_unshield(tx, verify_crypto),
             VeyTx::PqSlash { .. } => self.apply_pq_slash(tx, verify_crypto),
+            VeyTx::RegisterPqAddress { .. } => self.apply_register_pq_address(tx, verify_crypto),
         }
     }
 
@@ -3221,6 +3323,93 @@ impl LedgerState {
                 bond.slashed = true;
             }
         }
+        Ok(())
+    }
+
+    /// Looks up a registered on-chain PQ private receive bundle by its 32-byte `address_id`.
+    pub fn lookup_pq_address(&self, address_id: &[u8; 32]) -> Option<&PqAddressRecord> {
+        let &idx = self.pq_address_index.get(address_id)?;
+        self.pq_address_directory.get(idx)
+    }
+
+    fn apply_register_pq_address(
+        &mut self,
+        tx: &VeyTx,
+        verify_crypto: bool,
+    ) -> Result<(), LedgerError> {
+        let VeyTx::RegisterPqAddress {
+            from_pubkey,
+            nonce,
+            owner_pk,
+            kem_pubkey,
+            fee_motes,
+            signature,
+        } = tx
+        else {
+            return Err(LedgerError::InvalidTransparentSignature);
+        };
+        let from_id = from_pubkey.account_id();
+        if !is_pq_id(&from_id) {
+            return Err(LedgerError::InvalidTransparentAddress);
+        }
+        validate_pq_owner_pk(owner_pk)?;
+        let kem_bytes = kem_pubkey.to_byte_array();
+        if HybridKemPublicKey::from_bytes(&kem_bytes).is_err() {
+            return Err(LedgerError::InvalidPqAddressBundle);
+        }
+        let address_id = compute_pq_shielded_address_id(&owner_pk_to_bytes(owner_pk), &kem_bytes);
+        if self.pq_address_index.contains_key(&address_id) {
+            return Err(LedgerError::DuplicatePqAddress);
+        }
+        if self.pq_address_directory.len() >= MAX_PQ_ADDRESS_DIRECTORY_ENTRIES {
+            return Err(LedgerError::PqAddressDirectoryFull);
+        }
+        if verify_crypto {
+            let binding = tx
+                .binding_digest()
+                .ok_or(LedgerError::InvalidTransparentSignature)?;
+            if !from_pubkey.verify(MLDSA65_REGISTER_PQ_ADDR_DOMAIN, &binding, signature) {
+                return Err(LedgerError::InvalidTransparentSignature);
+            }
+        }
+        let sender = self
+            .transparent_accounts
+            .get(&from_id)
+            .copied()
+            .unwrap_or_default();
+        if sender.nonce != *nonce {
+            return Err(LedgerError::InvalidTransparentNonce {
+                expected: sender.nonce,
+                got: *nonce,
+            });
+        }
+        let remaining_sender = sender
+            .balance_motes
+            .checked_sub(*fee_motes)
+            .ok_or(LedgerError::InsufficientTransparentBalance)?;
+        let next_nonce = sender
+            .nonce
+            .checked_add(1)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
+        let (new_burned_fees, new_tips) = self.next_fee_totals(*fee_motes)?;
+
+        let index = self.pq_address_directory.len();
+        self.burned_fees_motes = new_burned_fees;
+        self.validator_tips_motes = new_tips;
+        self.transparent_accounts.insert(
+            from_id,
+            TransparentAccount {
+                balance_motes: remaining_sender,
+                nonce: next_nonce,
+            },
+        );
+        self.pq_address_directory.push(PqAddressRecord {
+            index,
+            address_id,
+            owner_pk: *owner_pk,
+            kem_pubkey: (**kem_pubkey).clone(),
+        });
+        self.pq_address_index.insert(address_id, index);
         Ok(())
     }
 }
