@@ -575,9 +575,9 @@ impl EncryptedPeerStream {
         local_identity: &OnionKeypair,
         expected_peer_pubkey: Option<[u8; 32]>,
     ) -> Result<Self, NetError> {
-        let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(400))
+        let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(1500))
             .map_err(|e| NetError::Io(e.to_string()))?;
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
 
         let mut ephem_sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
         let client_ephem = RistrettoPoint::mul_base(&ephem_sk).compress().to_bytes();
@@ -679,7 +679,7 @@ impl EncryptedPeerStream {
         mut stream: TcpStream,
         local_identity: &OnionKeypair,
     ) -> Result<Self, NetError> {
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
         let mut msg1 = vec![0u8; TCP_HANDSHAKE_MSG1_LEN];
         read_exact_with_deadline(&mut stream, &mut msg1, deadline)?;

@@ -966,6 +966,7 @@ pub struct NodeEngine {
     checkpoint_limiter: IpRateLimiter,
     checkpoint_cache: Option<(CheckpointCacheKey, CheckpointSyncBundle)>,
     remote_checkpoint_attestations: HashMap<[u8; 32], HashMap<[u8; 32], CheckpointAttestation>>,
+    remote_checkpoint_rounds: HashMap<[u8; 32], u64>,
     remote_checkpoint_order: VecDeque<[u8; 32]>,
     last_signed_checkpoint: Option<([u8; 32], Vec<P2pCheckpointAttestation>)>,
     disclosure_limiter: IpRateLimiter,
@@ -1426,6 +1427,7 @@ impl NodeEngine {
             ),
             checkpoint_cache: None,
             remote_checkpoint_attestations: HashMap::new(),
+            remote_checkpoint_rounds: HashMap::new(),
             remote_checkpoint_order: VecDeque::new(),
             last_signed_checkpoint: None,
             disclosure_limiter: IpRateLimiter::new(
@@ -1982,9 +1984,10 @@ impl NodeEngine {
     ) -> usize {
         const MAX_REMOTE_DIGESTS_PER_SIGNER: usize = 4;
         let local_digest = self.last_signed_checkpoint.as_ref().map(|(d, _)| *d);
+        let max_accept_round = self.next_round.saturating_add(4).min(self.epoch_rounds);
         let mut accepted = 0usize;
         for att in incoming {
-            if att.epoch != self.epoch || att.next_round > self.epoch_rounds {
+            if att.epoch != self.epoch || att.next_round > max_accept_round {
                 continue;
             }
             if !self.is_active_committee_signer(&att.validator_burn_commitment) {
@@ -1994,16 +1997,34 @@ impl NodeEngine {
                 if existing.contains_key(&att.validator_burn_commitment) {
                     continue;
                 }
-            } else {
-                let signer_digest_count = self
-                    .remote_checkpoint_attestations
-                    .values()
-                    .filter(|signers| signers.contains_key(&att.validator_burn_commitment))
-                    .count();
-                if signer_digest_count >= MAX_REMOTE_DIGESTS_PER_SIGNER {
+            }
+            let is_local_digest = local_digest == Some(att.bundle_digest);
+            let signer_digest_count = self
+                .remote_checkpoint_attestations
+                .values()
+                .filter(|signers| signers.contains_key(&att.validator_burn_commitment))
+                .count();
+            // Bound digests per signer to 4: reject same-round spam from a single validator,
+            // while allowing honest validators advancing to strictly higher rounds (or signing
+            // our own current local state digest) to replace their oldest stale-round entry.
+            let evictable_signer_digest = if signer_digest_count >= MAX_REMOTE_DIGESTS_PER_SIGNER {
+                let candidate = self.remote_checkpoint_order.iter().copied().find(|d| {
+                    Some(*d) != local_digest
+                        && self
+                            .remote_checkpoint_attestations
+                            .get(d)
+                            .is_some_and(|s| s.contains_key(&att.validator_burn_commitment))
+                        && (is_local_digest
+                            || self.remote_checkpoint_rounds.get(d).copied().unwrap_or(0)
+                                < att.next_round)
+                });
+                if candidate.is_none() {
                     continue;
                 }
-            }
+                candidate
+            } else {
+                None
+            };
             if self.ledger.pq_only_mode && att.pq_sig.is_none() {
                 continue;
             }
@@ -2020,14 +2041,29 @@ impl NodeEngine {
             if veylith_net::PreVerifyGate::preverify_checkpoint_attestation(&att).is_err() {
                 continue;
             }
+            if let Some(old_digest) = evictable_signer_digest {
+                let became_empty = if let Some(signers) =
+                    self.remote_checkpoint_attestations.get_mut(&old_digest)
+                {
+                    signers.remove(&att.validator_burn_commitment);
+                    signers.is_empty()
+                } else {
+                    false
+                };
+                if became_empty {
+                    self.remote_checkpoint_attestations.remove(&old_digest);
+                    self.remote_checkpoint_rounds.remove(&old_digest);
+                    self.remote_checkpoint_order.retain(|d| *d != old_digest);
+                }
+            }
             if !self
                 .remote_checkpoint_attestations
                 .contains_key(&att.bundle_digest)
             {
                 if self.remote_checkpoint_attestations.len() >= MAX_REMOTE_CHECKPOINT_DIGESTS {
-                    // Evict the oldest lowest-quorum digest that is not the local state_digest;
-                    // never allow a single Byzantine signer to evict a multi-signer or local digest.
-                    let victim_pos = self
+                    // Evict the oldest single-signer non-local digest first; if all stored digests
+                    // are multi-signer, only evict stale historical rounds well behind the frontier.
+                    let single_victim_pos = self
                         .remote_checkpoint_order
                         .iter()
                         .enumerate()
@@ -2048,15 +2084,45 @@ impl NodeEngine {
                                 <= 1
                         })
                         .map(|(idx, _)| idx);
+                    let stale_cutoff = if is_local_digest {
+                        att.next_round
+                    } else {
+                        self.next_round.saturating_sub(2)
+                    };
+                    let victim_pos = single_victim_pos.or_else(|| {
+                        self.remote_checkpoint_order
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, d)| {
+                                Some(**d) != local_digest
+                                    && self.remote_checkpoint_rounds.get(*d).copied().unwrap_or(0)
+                                        < stale_cutoff
+                            })
+                            .min_by_key(|(idx, d)| {
+                                let r = self.remote_checkpoint_rounds.get(*d).copied().unwrap_or(0);
+                                let count = self
+                                    .remote_checkpoint_attestations
+                                    .get(*d)
+                                    .map(HashMap::len)
+                                    .unwrap_or(0);
+                                (r, count, *idx)
+                            })
+                            .map(|(idx, _)| idx)
+                    });
                     let Some(pos) = victim_pos else {
                         continue;
                     };
                     if let Some(evicted) = self.remote_checkpoint_order.remove(pos) {
                         self.remote_checkpoint_attestations.remove(&evicted);
+                        self.remote_checkpoint_rounds.remove(&evicted);
                     }
                 }
                 self.remote_checkpoint_order.push_back(att.bundle_digest);
             }
+            self.remote_checkpoint_rounds
+                .entry(att.bundle_digest)
+                .and_modify(|r| *r = (*r).max(att.next_round))
+                .or_insert(att.next_round);
             let entry = self
                 .remote_checkpoint_attestations
                 .entry(att.bundle_digest)
@@ -2486,6 +2552,7 @@ impl NodeEngine {
         self.last_wave_cert = None;
         self.checkpoint_cache = None;
         self.remote_checkpoint_attestations.clear();
+        self.remote_checkpoint_rounds.clear();
         self.remote_checkpoint_order.clear();
         self.last_signed_checkpoint = None;
         self.needs_state_sync = false;
@@ -3132,27 +3199,54 @@ impl NodeEngine {
             .collect()
     }
 
-    /// Returns locally authored headers for recent rounds that still lack full committee observations.
+    /// Returns headers for recent rounds that still lack full committee observations, including
+    /// causal parent headers from the round preceding the earliest incomplete round so lagging
+    /// committee peers can catch up through any connected honest validator.
     pub fn uncertified_local_headers(&self) -> Vec<DagHeader> {
+        const MAX_CATCHUP_ROUND_LOOKBACK: u64 = 16;
+        const MAX_REBROADCAST_HEADERS: usize = 32;
         if self.validator_slots.is_none() || self.next_round == 0 {
             return Vec::new();
         }
-        let mut out = Vec::new();
         let committee_len = self.dag.committee.len();
-        let start = self.next_round.saturating_sub(3);
+        let start = self.next_round.saturating_sub(MAX_CATCHUP_ROUND_LOOKBACK);
+        let tail_start = self.next_round.saturating_sub(2);
+        let earliest_incomplete = (start..self.next_round)
+            .find(|&r| self.dag.headers.keys().filter(|(hr, _)| *hr == r).count() < committee_len);
+        let mut out = Vec::new();
+        if let Some(gap_round) = earliest_incomplete {
+            let catchup_start = gap_round.saturating_sub(1);
+            for r in catchup_start..self.next_round {
+                let round_count = self.dag.headers.keys().filter(|(hr, _)| *hr == r).count();
+                if r == catchup_start || round_count < committee_len || r >= tail_start {
+                    let mut round_hdrs: Vec<([u8; 32], DagHeader)> = self
+                        .dag
+                        .headers
+                        .iter()
+                        .filter_map(|((hr, author), hdr)| {
+                            (*hr == r).then_some((*author, hdr.clone()))
+                        })
+                        .collect();
+                    round_hdrs.sort_by_key(|(author, _)| *author);
+                    for (_, hdr) in round_hdrs {
+                        out.push(hdr);
+                        if out.len() >= MAX_REBROADCAST_HEADERS {
+                            return out;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
         let local_burn: HashSet<[u8; 32]> = self
             .local_signer_indices()
             .into_iter()
             .filter_map(|i| self.active_validator_burn_at(i))
             .collect();
-        let tail_start = self.next_round.saturating_sub(2);
-        for r in start..self.next_round {
-            let round_count = self.dag.headers.keys().filter(|(hr, _)| *hr == r).count();
-            if round_count < committee_len || r >= tail_start {
-                for ((hr, author), hdr) in &self.dag.headers {
-                    if *hr == r && local_burn.contains(author) {
-                        out.push(hdr.clone());
-                    }
+        for r in tail_start..self.next_round {
+            for ((hr, author), hdr) in &self.dag.headers {
+                if *hr == r && local_burn.contains(author) {
+                    out.push(hdr.clone());
                 }
             }
         }
@@ -4132,6 +4226,7 @@ impl NodeEngine {
         self.signed_rounds = reloaded_signed_rounds;
         self.checkpoint_cache = None;
         self.remote_checkpoint_attestations.clear();
+        self.remote_checkpoint_rounds.clear();
         self.remote_checkpoint_order.clear();
         self.last_signed_checkpoint = None;
         self.schedules = next_schedules;
@@ -6742,9 +6837,6 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                         outgoing_hdrs.extend(hdrs);
                         outgoing_txs.extend(slash_txs);
                     }
-                    if !raw_atts.is_empty() {
-                        guard.ingest_remote_checkpoint_attestations(raw_atts);
-                    }
                     if let Ok((local_atts, changed)) = guard.collect_local_checkpoint_attestations()
                     {
                         if changed {
@@ -6752,6 +6844,9 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                         } else if should_rebroadcast {
                             rebroadcast_atts = local_atts;
                         }
+                    }
+                    if !raw_atts.is_empty() {
+                        guard.ingest_remote_checkpoint_attestations(raw_atts);
                     }
                     if should_rebroadcast {
                         rebroadcast_hdrs = guard.uncertified_local_headers();

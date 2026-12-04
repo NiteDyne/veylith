@@ -5469,3 +5469,138 @@ fn pass10_persisted_db_policy_mismatches_and_classical_faucet_override_rejected(
     );
     let _ = std::fs::remove_dir_all(&dir_cl);
 }
+
+#[test]
+fn checkpoint_attestation_stale_round_eviction_and_lagging_peer_header_catchup() {
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+
+    let mut rng = DeterministicRng::from_seed(11_201);
+    let vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+
+    // 1. Honest peers advancing past 4 rounds must replace their older-round attestations
+    //    instead of hitting a permanent per-signer lockout for the rest of the epoch.
+    let mut node0 = NodeEngine::new_with_store(
+        NodeConfig {
+            seed: 11_202,
+            mode: NodeMode::Demo,
+            validator_slots: Some(vec![0]),
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+        vals.clone(),
+    )
+    .expect("boot node 0");
+    let mut all_slot_ref = NodeEngine::new_with_store(
+        NodeConfig {
+            seed: 11_202,
+            mode: NodeMode::Demo,
+            validator_slots: None,
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+        vals.clone(),
+    )
+    .expect("boot reference node");
+
+    for r in 0..8u64 {
+        all_slot_ref.advance_round(&[]).expect("advance ref round");
+        let round_hdrs: Vec<_> = all_slot_ref
+            .dag
+            .headers
+            .iter()
+            .filter_map(|((hr, _), h)| (*hr == r).then_some(h.clone()))
+            .collect();
+        let _ = node0.apply_remote_headers(round_hdrs);
+        let _ = node0.collect_local_checkpoint_attestations();
+        let (peer_atts, _) = all_slot_ref
+            .collect_local_checkpoint_attestations()
+            .expect("ref attestations");
+        let accepted = node0.ingest_remote_checkpoint_attestations(peer_atts);
+        assert!(
+            accepted >= 3,
+            "round {r} must accept all peer attestations past the 4-digest window, got {accepted}"
+        );
+    }
+    let final_bundle = node0.export_checkpoint_bundle().expect("export round 8");
+    assert_eq!(
+        final_bundle.attestations.len(),
+        4,
+        "all 4 committee attestations must aggregate at round 8"
+    );
+
+    // 2. When 3 validators advance to round 7 while validator 3 stalls at round 1,
+    //    uncertified_local_headers() must emit the missing causal headers (rounds 0..6)
+    //    so validator 3 catches up through a single connected peer.
+    let mut peer1 = NodeEngine::new_with_store(
+        NodeConfig {
+            seed: 11_203,
+            mode: NodeMode::Demo,
+            validator_slots: Some(vec![1]),
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+        vals.clone(),
+    )
+    .expect("boot peer 1");
+    let mut lagging3 = NodeEngine::new_with_store(
+        NodeConfig {
+            seed: 11_203,
+            mode: NodeMode::Demo,
+            validator_slots: Some(vec![3]),
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+        vals.clone(),
+    )
+    .expect("boot lagging peer 3");
+
+    // Advance rounds 0..7 with only validators 0, 1, 2 (quorum = 3) so validator 3 is absent after boot.
+    let mut three_val_ref = NodeEngine::new_with_store(
+        NodeConfig {
+            seed: 11_203,
+            mode: NodeMode::Demo,
+            validator_slots: Some(vec![0, 1, 2]),
+            epoch_rounds: Some(16),
+            ..NodeConfig::default()
+        },
+        None,
+        vals,
+    )
+    .expect("boot 3-validator ref");
+    for r in 0..7u64 {
+        three_val_ref
+            .advance_round(&[])
+            .expect("advance 3-val round");
+        let round_hdrs: Vec<_> = three_val_ref
+            .dag
+            .headers
+            .iter()
+            .filter_map(|((hr, _), h)| (*hr == r).then_some(h.clone()))
+            .collect();
+        let _ = peer1.apply_remote_headers(round_hdrs);
+    }
+    assert!(
+        peer1.next_round >= 7,
+        "peer1 must reach round >= 7, got {}",
+        peer1.next_round
+    );
+    assert_eq!(lagging3.next_round, 1, "lagging3 starts stalled at round 1");
+
+    let catchup = peer1.uncertified_local_headers();
+    assert!(
+        catchup.iter().any(|h| h.round <= 2),
+        "catchup headers must reach back to earliest incomplete round parents"
+    );
+    let _ = lagging3.apply_remote_headers(catchup);
+    assert!(
+        lagging3.next_round >= 7,
+        "lagging3 must catch up to round >= 7 from peer1 rebroadcast, got {}",
+        lagging3.next_round
+    );
+}

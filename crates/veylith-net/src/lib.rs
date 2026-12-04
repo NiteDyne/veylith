@@ -622,6 +622,17 @@ pub(crate) enum OutboundSender {
 
 impl OutboundSender {
     pub(crate) fn send_wire(&self, target: &SocketAddr, msg: &WireMessage) -> Result<(), NetError> {
+        self.send_wires(target, std::slice::from_ref(msg))
+    }
+
+    pub(crate) fn send_wires(
+        &self,
+        target: &SocketAddr,
+        msgs: &[WireMessage],
+    ) -> Result<(), NetError> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
         match self {
             Self::Tcp {
                 identity,
@@ -670,13 +681,24 @@ impl OutboundSender {
                     }
                     return Err(err);
                 }
-                let res = peer.write_msg(msg);
+                let mut res = Ok(());
+                for msg in msgs {
+                    res = peer.write_msg(msg);
+                    if res.is_err() {
+                        break;
+                    }
+                }
                 if let Ok(mut g) = inner.lock() {
                     g.record_dial_result(*target, res.is_ok());
                 }
                 res
             }
-            Self::Quic(q) => q.send_wire(target, msg),
+            Self::Quic(q) => {
+                for msg in msgs {
+                    q.send_wire(target, msg)?;
+                }
+                Ok(())
+            }
             Self::ObfsBridge {
                 bridge_keys, inner, ..
             } => {
@@ -702,7 +724,13 @@ impl OutboundSender {
                         return Err(e);
                     }
                 };
-                let res = stream.write_msg(msg);
+                let mut res = Ok(());
+                for msg in msgs {
+                    res = stream.write_msg(msg);
+                    if res.is_err() {
+                        break;
+                    }
+                }
                 if let Ok(mut g) = inner.lock() {
                     g.record_dial_result(*target, res.is_ok());
                 }
@@ -712,13 +740,28 @@ impl OutboundSender {
     }
 
     pub(crate) fn relay_wire(&self, target: &SocketAddr, msg: &WireMessage) {
-        let is_consensus = matches!(
-            msg,
-            WireMessage::DagHeaderBroadcast(_) | WireMessage::CheckpointAttest(_)
-        );
-        let is_onion = matches!(msg, WireMessage::OnionRelay(_));
+        self.relay_wires(target, vec![msg.clone()]);
+    }
+
+    pub(crate) fn relay_wires(&self, target: &SocketAddr, msgs: Vec<WireMessage>) {
+        if msgs.is_empty() {
+            return;
+        }
+        let is_consensus = msgs.iter().any(|msg| {
+            matches!(
+                msg,
+                WireMessage::DagHeaderBroadcast(_) | WireMessage::CheckpointAttest(_)
+            )
+        });
+        let is_onion = msgs
+            .iter()
+            .all(|msg| matches!(msg, WireMessage::OnionRelay(_)));
         match self {
-            Self::Quic(q) => q.send_wire_nonblocking(*target, msg),
+            Self::Quic(q) => {
+                for msg in &msgs {
+                    q.send_wire_nonblocking(*target, msg);
+                }
+            }
             Self::Tcp {
                 pinned_peers,
                 inner,
@@ -755,12 +798,11 @@ impl OutboundSender {
                 };
                 let sender = self.clone();
                 let addr = *target;
-                let cloned_msg = msg.clone();
                 let _ = std::thread::Builder::new()
                     .name(String::from("veylith-p2p-relay"))
                     .spawn(move || {
                         let _guard = slot_guard;
-                        let _ = sender.send_wire(&addr, &cloned_msg);
+                        let _ = sender.send_wires(&addr, &msgs);
                     });
             }
             Self::ObfsBridge {
@@ -798,12 +840,11 @@ impl OutboundSender {
                 };
                 let sender = self.clone();
                 let addr = *target;
-                let cloned_msg = msg.clone();
                 let _ = std::thread::Builder::new()
                     .name(String::from("veylith-p2p-relay"))
                     .spawn(move || {
                         let _guard = slot_guard;
-                        let _ = sender.send_wire(&addr, &cloned_msg);
+                        let _ = sender.send_wires(&addr, &msgs);
                     });
             }
         }
@@ -1252,10 +1293,12 @@ impl P2pNode {
         if peers.is_empty() {
             return;
         }
-        for msg in msgs {
-            for peer in &peers {
-                self.sender.relay_wire(peer, &msg);
-            }
+        let batch: Vec<WireMessage> = msgs.into_iter().collect();
+        if batch.is_empty() {
+            return;
+        }
+        for peer in &peers {
+            self.sender.relay_wires(peer, batch.clone());
         }
     }
 

@@ -270,9 +270,9 @@ impl ObfsBridgeStream {
             )));
         };
 
-        let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(450))
+        let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(1500))
             .map_err(|e| NetError::Io(e.to_string()))?;
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
 
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
