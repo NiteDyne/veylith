@@ -943,6 +943,8 @@ pub struct NodeEngine {
     discarded_tx_digests: HashSet<[u8; 32]>,
     pub(crate) pending_verified_txs: HashMap<[u8; 32], VerifiedCryptoTx>,
     pending_tx_order: VecDeque<[u8; 32]>,
+    recent_applied_txs: HashMap<[u8; 32], VeyTx>,
+    recent_applied_tx_order: VecDeque<[u8; 32]>,
     batch_manifests: HashMap<[u8; 32], Vec<[u8; 32]>>,
     batch_manifest_order: VecDeque<[u8; 32]>,
     mempool_digests: VecDeque<[u8; 32]>,
@@ -1517,6 +1519,8 @@ impl NodeEngine {
             discarded_tx_digests: HashSet::new(),
             pending_verified_txs: HashMap::new(),
             pending_tx_order: VecDeque::new(),
+            recent_applied_txs: HashMap::new(),
+            recent_applied_tx_order: VecDeque::new(),
             batch_manifests: HashMap::new(),
             batch_manifest_order: VecDeque::new(),
             mempool_digests: VecDeque::new(),
@@ -2664,6 +2668,8 @@ impl NodeEngine {
         self.executed_anchor_count = imported_anchor_count;
         self.pending_verified_txs.clear();
         self.pending_tx_order.clear();
+        self.recent_applied_txs.clear();
+        self.recent_applied_tx_order.clear();
         self.mempool_digests.clear();
         self.mempool_set.clear();
         self.last_wave_cert = None;
@@ -3667,19 +3673,36 @@ impl NodeEngine {
             .map_err(|e| format!("failed persisting consensus state: {e}"))
     }
 
-    /// Returns bounded unexecuted manifests and pending transactions for periodic P2P rebroadcast.
+    /// Returns bounded unexecuted (or recent incomplete-round catch-up) manifests and transactions
+    /// for periodic P2P rebroadcast so temporarily offline validators can replay missed waves.
     pub fn uncommitted_manifests_and_txs(&self) -> (Vec<BatchManifestEntry>, Vec<VeyTx>) {
         const REBROADCAST_CAP: usize = 64;
+        const MAX_CATCHUP_ROUND_LOOKBACK: u64 = 16;
+        let committee_len = self.dag.committee.len();
+        let catchup_start = self.next_round.saturating_sub(MAX_CATCHUP_ROUND_LOOKBACK);
         let mut manifests = Vec::new();
         let mut txs = Vec::new();
         let mut seen_roots = HashSet::new();
         let mut seen_txs = HashSet::new();
 
         for hdr in self.dag.headers.values() {
-            if self.executed_headers.contains(&hdr.digest())
-                || hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round)
-            {
+            if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round) {
                 continue;
+            }
+            let executed = self.executed_headers.contains(&hdr.digest());
+            if executed {
+                if hdr.round < catchup_start {
+                    continue;
+                }
+                let round_count = self
+                    .dag
+                    .headers
+                    .keys()
+                    .filter(|(hr, _)| *hr == hdr.round)
+                    .count();
+                if round_count >= committee_len {
+                    continue;
+                }
             }
             if let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) {
                 if seen_roots.insert(hdr.tx_batch_root) && manifests.len() < REBROADCAST_CAP {
@@ -3692,6 +3715,8 @@ impl NodeEngine {
                     if seen_txs.insert(*d) {
                         if let Some(vtx) = self.pending_verified_txs.get(d) {
                             txs.push(vtx.tx().clone());
+                        } else if let Some(tx) = self.recent_applied_txs.get(d) {
+                            txs.push(tx.clone());
                         }
                     }
                 }
@@ -4096,6 +4121,7 @@ impl NodeEngine {
             {
                 let (kind, summary) = Self::summarize_tx(tx);
                 self.record_applied_digest(tx_d);
+                self.record_recent_applied_tx(tx_d, tx.clone());
                 self.push_tx_log_with_digest(
                     tx_d,
                     FinalizedTxRecord {
@@ -4948,6 +4974,20 @@ impl NodeEngine {
         );
     }
 
+    fn record_recent_applied_tx(&mut self, digest: [u8; 32], tx: VeyTx) {
+        const MAX_RECENT_APPLIED_TXS: usize = 256;
+        if !self.recent_applied_txs.contains_key(&digest) {
+            while self.recent_applied_txs.len() >= MAX_RECENT_APPLIED_TXS {
+                let Some(oldest) = self.recent_applied_tx_order.pop_front() else {
+                    break;
+                };
+                self.recent_applied_txs.remove(&oldest);
+            }
+            self.recent_applied_tx_order.push_back(digest);
+        }
+        self.recent_applied_txs.insert(digest, tx);
+    }
+
     fn push_tx_log(&mut self, record: FinalizedTxRecord) {
         if self.tx_log.len() >= MAX_TX_LOG {
             self.tx_log.pop_front();
@@ -5601,10 +5641,16 @@ impl NodeEngine {
             let admissible = !slash_blocked && fee_ok && ledger_check.is_ok();
             if admissible {
                 self.store_pending_tx(digest, vtx);
-                if self.validator_slots.is_some() {
-                    self.enqueue_mempool_digest(digest);
+                if self.validator_slots.is_none() || !referenced.contains(&digest) {
+                    if self.validator_slots.is_some() {
+                        self.enqueue_mempool_digest(digest);
+                    }
+                    admitted_digests.push(digest);
+                } else {
+                    // Already named by an existing DAG header/manifest: count as admitted for
+                    // availability without re-proposing a duplicate header in a later round.
+                    admitted_digests.push(digest);
                 }
-                admitted_digests.push(digest);
             } else if referenced.contains(&digest) {
                 // Only cache inadmissible txs already named by a received manifest/header so waves cannot stall.
                 self.store_pending_tx(digest, vtx);
@@ -5617,6 +5663,8 @@ impl NodeEngine {
             }
         }
 
+        let _ = self.execute_committed_anchors_and_checkpoint();
+
         let mut gossip = PendingGossipBatch::default();
         if !admitted_digests.is_empty() {
             if self.validator_slots.is_none() {
@@ -5626,10 +5674,10 @@ impl NodeEngine {
                     gossip.manifests = manifests;
                 }
             } else {
-                let target = self.next_wave_cert_round(self.next_round);
-                self.confirm_until_round = self.confirm_until_round.max(target);
                 let batch = self.peek_mempool_batch();
                 if !batch.is_empty() {
+                    let target = self.next_wave_cert_round(self.next_round);
+                    self.confirm_until_round = self.confirm_until_round.max(target);
                     if let Ok(Some((_, hdrs, manifest_opt))) =
                         self.propose_next_round_if_ready_with_manifest(&batch)
                     {
@@ -6997,6 +7045,8 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                     if gap_detected {
                         guard.record_p2p_sync_gap(tx_dropped, manifest_dropped, hdr_dropped);
                     }
+                    let received_manifests_or_txs =
+                        !raw_manifests.is_empty() || !verified_txs.is_empty();
                     if !raw_manifests.is_empty() {
                         guard.apply_remote_manifests(raw_manifests);
                     }
@@ -7005,7 +7055,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                         outgoing_manifests.extend(gossip.manifests);
                         outgoing_hdrs.extend(gossip.headers);
                     }
-                    if !raw_hdrs.is_empty() {
+                    if !raw_hdrs.is_empty() || received_manifests_or_txs {
                         let (_, hdrs, manifests, slash_txs) = guard.apply_remote_headers(raw_hdrs);
                         outgoing_manifests.extend(manifests);
                         outgoing_hdrs.extend(hdrs);

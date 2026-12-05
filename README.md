@@ -59,7 +59,7 @@ In prebuilt release bundles, pass `--genesis-committee ./public-alpha-testnet-ge
 Requires Rust (`rustc 1.96.0` verified in workspace):
 
 ```powershell
-# Workspace tests (280 passing) and strict clippy checks (0 warnings)
+# Workspace tests (281 passing) and strict clippy checks (0 warnings)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 

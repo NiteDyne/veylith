@@ -5854,3 +5854,193 @@ fn pq_observer_node_boots_from_public_genesis_committee_syncs_p2p_and_imports_ch
         Some(5 * veylith_ledger::MOTES_PER_VYLT)
     );
 }
+
+#[test]
+fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use veylith_crypto::{
+        format_transparent_address, DeterministicRng, MlDsa65Keypair, TrapdoorValidatorKey,
+    };
+    use veylith_net::DandelionConfig;
+
+    let mut rng = DeterministicRng::from_seed(9966);
+    let cl_vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<MlDsa65Keypair> = (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+    let faucet_kp = MlDsa65Keypair::generate(&mut rng);
+    let recip = MlDsa65Keypair::generate(&mut rng);
+    let recip_addr = format_transparent_address(&recip.account_id());
+
+    let dcfg = DandelionConfig {
+        stem_out_degree: 1,
+        fluff_prob_bps: 10_000,
+        embargo_ms: 50,
+    };
+    let mut engines: Vec<Arc<RwLock<NodeEngine>>> = Vec::new();
+    let mut p2ps: Vec<Arc<P2pNode>> = Vec::new();
+    // Spawn only validators 0, 1, 2 initially; validator 3 is completely offline during tx finality.
+    for i in 0..3 {
+        let p2p = Arc::new(
+            P2pNode::spawn("127.0.0.1:0", 9966 + i as u64, 1, dcfg, Vec::new()).expect("spawn p2p"),
+        );
+        p2p.enable_pq_only_mode();
+        p2ps.push(p2p);
+    }
+    for (i, p) in p2ps.iter().enumerate() {
+        let mut others = Vec::new();
+        for (j, other) in p2ps.iter().enumerate() {
+            if i != j {
+                others.push(other.local_addr());
+                p.pin_tcp_peer(other.local_addr(), other.onion_pubkey())
+                    .expect("pin peer");
+            }
+        }
+        p.set_peers(others);
+    }
+    for (i, p2p) in p2ps.iter().enumerate() {
+        let cfg = NodeConfig {
+            seed: 9966,
+            mode: NodeMode::Testnet,
+            enable_faucet: i == 0,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(vec![i]),
+            epoch_rounds: Some(32),
+        };
+        let mut eng = NodeEngine::new_with_store_and_faucet_pq_full(
+            cfg,
+            None,
+            cl_vals.clone(),
+            pq_vals.clone(),
+            None,
+            if i == 0 {
+                Some(faucet_kp.clone())
+            } else {
+                None
+            },
+            Some(faucet_kp.account_id()),
+            true,
+        )
+        .expect("boot PQ validator");
+        eng.attach_p2p(Arc::clone(p2p));
+        engines.push(Arc::new(RwLock::new(eng)));
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for eng in &engines {
+        handles.push(spawn_p2p_sync_loop(Arc::clone(eng), Arc::clone(&shutdown)));
+    }
+
+    // Submit 1 VYLT faucet tx on node 0 while node 3 is offline.
+    let gossip = {
+        let mut g0 = engines[0].write().expect("lock 0");
+        g0.faucet_shield_with_status_deferred("127.0.0.1", &recip_addr, 1)
+            .expect("pq faucet")
+            .1
+    };
+    gossip.flush();
+
+    // Wait for surviving 3/4 validators to finalize 1 VYLT and quiesce.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut finalized_3 = false;
+    while Instant::now() < deadline {
+        let all_three = (0..3).all(|i| {
+            engines[i]
+                .read()
+                .unwrap()
+                .ledger
+                .transparent_accounts
+                .get(&recip.account_id())
+                .map(|a| a.balance_motes)
+                == Some(veylith_ledger::MOTES_PER_VYLT)
+        });
+        if all_three {
+            finalized_3 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(finalized_3, "3/4 surviving validators must finalize 1 VYLT");
+
+    // Now boot validator 3 from scratch AFTER the committed wave already executed on 0..=2.
+    let p2p3 =
+        Arc::new(P2pNode::spawn("127.0.0.1:0", 9969, 1, dcfg, Vec::new()).expect("spawn p2p 3"));
+    p2p3.enable_pq_only_mode();
+    let mut peers3 = Vec::new();
+    for p in &p2ps {
+        peers3.push(p.local_addr());
+        p2p3.pin_tcp_peer(p.local_addr(), p.onion_pubkey())
+            .expect("pin peer on 3");
+        p.pin_tcp_peer(p2p3.local_addr(), p2p3.onion_pubkey())
+            .expect("pin 3 on peer");
+        let mut cur = p.known_peers();
+        cur.push(p2p3.local_addr());
+        p.set_peers(cur);
+    }
+    p2p3.set_peers(peers3);
+    let mut eng3 = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 9966,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(vec![3]),
+            epoch_rounds: Some(32),
+        },
+        None,
+        cl_vals,
+        pq_vals,
+        None,
+        None,
+        Some(faucet_kp.account_id()),
+        true,
+    )
+    .expect("boot PQ validator 3");
+    eng3.attach_p2p(Arc::clone(&p2p3));
+    engines.push(Arc::new(RwLock::new(eng3)));
+    handles.push(spawn_p2p_sync_loop(
+        Arc::clone(&engines[3]),
+        Arc::clone(&shutdown),
+    ));
+
+    let catchup_deadline = Instant::now() + Duration::from_secs(15);
+    let mut full_quorum_4 = false;
+    while Instant::now() < catchup_deadline {
+        let bal3 = engines[3]
+            .read()
+            .unwrap()
+            .ledger
+            .transparent_accounts
+            .get(&recip.account_id())
+            .map(|a| a.balance_motes);
+        if bal3 == Some(veylith_ledger::MOTES_PER_VYLT) {
+            if let Ok(bundle) = engines[0].read().unwrap().export_checkpoint_bundle() {
+                if bundle.attestations.len() == 4 {
+                    full_quorum_4 = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    shutdown.store(true, Ordering::Release);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    assert!(
+        full_quorum_4,
+        "restarted validator 3 must catch up over P2P after missed committed wave and restore 4/4 quorum"
+    );
+    let r0 = engines[0].read().unwrap().next_round;
+    let r3 = engines[3].read().unwrap().next_round;
+    assert_eq!(r0, r3, "restarted validator 3 must match peers' next_round");
+    assert!(
+        r0 <= 12,
+        "validators must remain quiescent (next_round={r0})"
+    );
+}
