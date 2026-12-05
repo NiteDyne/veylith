@@ -4,8 +4,13 @@ use crate::{
     DEFAULT_DEMO_EPOCH_ROUNDS, DEFAULT_TESTNET_EPOCH_ROUNDS, MAX_EPOCH_ROUNDS, MIN_EPOCH_ROUNDS,
 };
 use serde::{Deserialize, Serialize};
-use veylith_consensus::DagHeader;
-use veylith_crypto::{parse_stealth_address, MerkleProof, PaymentDisclosureProof, StealthAddress};
+use std::collections::HashSet;
+use std::path::Path;
+use veylith_consensus::{DagHeader, EpochValidator};
+use veylith_crypto::{
+    decode_hex32, is_pq_id, parse_stealth_address, parse_transparent_address, MerkleProof,
+    PaymentDisclosureProof, StealthAddress,
+};
 use veylith_ledger::{IndexedPqOutput, LedgerSnapshot, PqAddressRecord, ShieldedOutput};
 use veylith_net::BridgeTicket;
 /// Runtime mode controlling whether demo key-holding endpoints are exposed.
@@ -456,4 +461,128 @@ pub struct BridgesResponse {
 pub struct BridgeAnnounceResponse {
     pub accepted: bool,
     pub active_bridges: usize,
+}
+
+/// Maximum number of genesis validators permitted in a public PQ genesis committee file.
+pub const MAX_PQ_GENESIS_COMMITTEE: usize = 64;
+/// Maximum byte length accepted when reading a `--genesis-committee` JSON file.
+pub const MAX_PQ_GENESIS_COMMITTEE_FILE_BYTES: u64 = 64 * 1024;
+
+/// Public-only validator commitment entry in a `PqGenesisCommitteeConfig` file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisCommitteeMemberDto {
+    pub validator_id: String,
+    pub pk_commitment: String,
+}
+
+/// Public-only genesis committee configuration for booting permissionless PQ observer/sync nodes
+/// without holding any validator secret keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqGenesisCommitteeConfig {
+    pub version: u32,
+    #[serde(default)]
+    pub epoch_rounds: Option<u64>,
+    #[serde(default)]
+    pub faucet_pubkey: Option<String>,
+    pub committee: Vec<GenesisCommitteeMemberDto>,
+}
+
+/// Validated genesis committee tuple: `(committee, optional_faucet_pubkey, optional_epoch_rounds)`.
+pub type ValidatedPqGenesisCommittee = (Vec<EpochValidator>, Option<[u8; 32]>, Option<u64>);
+
+impl PqGenesisCommitteeConfig {
+    /// Parses and validates public-only PQ genesis committee commitments, optional faucet ID, and epoch length.
+    pub fn parse_and_validate(&self) -> Result<ValidatedPqGenesisCommittee, String> {
+        if self.version != 1 {
+            return Err(format!(
+                "unsupported genesis committee version {}; expected 1",
+                self.version
+            ));
+        }
+        if self.committee.is_empty() || self.committee.len() > MAX_PQ_GENESIS_COMMITTEE {
+            return Err(format!(
+                "genesis committee size {} out of range 1..={MAX_PQ_GENESIS_COMMITTEE}",
+                self.committee.len()
+            ));
+        }
+        if let Some(rounds) = self.epoch_rounds {
+            if !(MIN_EPOCH_ROUNDS..=MAX_EPOCH_ROUNDS).contains(&rounds) {
+                return Err(format!(
+                    "genesis committee epoch_rounds {rounds} out of range {MIN_EPOCH_ROUNDS}..={MAX_EPOCH_ROUNDS}"
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(self.committee.len());
+        let mut seen = HashSet::with_capacity(self.committee.len());
+        for (idx, entry) in self.committee.iter().enumerate() {
+            let vid = decode_hex32(entry.validator_id.trim()).ok_or_else(|| {
+                format!("genesis committee[{idx}].validator_id is not 32-byte hex")
+            })?;
+            if !is_pq_id(&vid) {
+                return Err(format!(
+                    "genesis committee[{idx}].validator_id is not a suite-v2 PQ validator ID"
+                ));
+            }
+            if !seen.insert(vid) {
+                return Err(format!(
+                    "duplicate validator_id at genesis committee[{idx}]"
+                ));
+            }
+            let pk_commit = decode_hex32(entry.pk_commitment.trim()).ok_or_else(|| {
+                format!("genesis committee[{idx}].pk_commitment is not 32-byte hex")
+            })?;
+            if pk_commit == [0u8; 32] {
+                return Err(format!(
+                    "genesis committee[{idx}].pk_commitment cannot be all-zero"
+                ));
+            }
+            out.push(EpochValidator {
+                burn_commitment: vid,
+                epoch_slope_root: pk_commit,
+            });
+        }
+        let faucet_pk = match self.faucet_pubkey.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                let pk = parse_transparent_address(trimmed)
+                    .ok()
+                    .or_else(|| decode_hex32(trimmed))
+                    .ok_or_else(|| {
+                        String::from(
+                            "genesis committee faucet_pubkey must be VYLTP... or 32-byte hex",
+                        )
+                    })?;
+                if !is_pq_id(&pk) {
+                    return Err(String::from(
+                        "genesis committee faucet_pubkey must be a suite-v2 PQ account ID",
+                    ));
+                }
+                Some(pk)
+            }
+            _ => None,
+        };
+        Ok((out, faucet_pk, self.epoch_rounds))
+    }
+}
+
+/// Loads and validates a bounded `--genesis-committee` JSON file from disk.
+pub fn load_pq_genesis_committee_file(path: &Path) -> Result<ValidatedPqGenesisCommittee, String> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        format!(
+            "failed reading genesis committee metadata '{}': {e}",
+            path.display()
+        )
+    })?;
+    if meta.len() > MAX_PQ_GENESIS_COMMITTEE_FILE_BYTES {
+        return Err(format!(
+            "genesis committee file '{}' exceeds {} bytes",
+            path.display(),
+            MAX_PQ_GENESIS_COMMITTEE_FILE_BYTES
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed reading genesis committee '{}': {e}", path.display()))?;
+    let parsed: PqGenesisCommitteeConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid genesis committee JSON '{}': {e}", path.display()))?;
+    parsed.parse_and_validate()
 }

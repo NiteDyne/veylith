@@ -253,7 +253,7 @@ impl BootstrappedChain {
         epoch: u64,
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
-        pq_validators: &[veylith_crypto::MlDsa65Keypair],
+        pq_committee: &[EpochValidator],
     ) -> Result<CommitteeAndSchedules, String> {
         let has_epoch_stakes = ledger.stakes.iter().any(|s| s.epoch == epoch);
         let epoch_uses_pq = ledger.pq_only_mode
@@ -278,17 +278,14 @@ impl BootstrappedChain {
                     }
                 }
             } else {
-                for kp in pq_validators {
-                    let vid = kp.validator_id();
+                for member in pq_committee {
+                    let vid = member.burn_commitment;
                     let is_slashed = ledger
                         .stakes
                         .iter()
                         .any(|s| s.burn_commitment == vid && s.slashed);
                     if !is_slashed && seen.insert(vid) {
-                        committee.push(EpochValidator {
-                            burn_commitment: vid,
-                            epoch_slope_root: kp.public_key().pk_commitment(),
-                        });
+                        committee.push(*member);
                     }
                 }
             }
@@ -331,7 +328,7 @@ impl BootstrappedChain {
         persisted_ledger: LedgerState,
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
-        pq_validators: &[veylith_crypto::MlDsa65Keypair],
+        pq_committee: &[EpochValidator],
     ) -> Result<Self, String> {
         let last_epoch = persisted_ledger
             .stakes
@@ -344,7 +341,7 @@ impl BootstrappedChain {
             last_epoch,
             epoch_rounds,
             validators,
-            pq_validators,
+            pq_committee,
         )?;
         let mut dag = VeyDag::new(last_epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag init failed: {e}"))?;
@@ -367,7 +364,7 @@ impl BootstrappedChain {
         store: &dyn LedgerStore,
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
-        pq_validators: &[veylith_crypto::MlDsa65Keypair],
+        pq_committee: &[EpochValidator],
     ) -> Result<Self, String> {
         let mut state: PersistedConsensusState = serde_json::from_slice(raw_consensus)
             .map_err(|e| format!("corrupt persisted consensus state: {e}"))?;
@@ -396,7 +393,7 @@ impl BootstrappedChain {
                 persisted_epoch,
                 epoch_rounds,
                 validators,
-                pq_validators,
+                pq_committee,
             )?;
             NodeEngine::verify_stakes_match_committee(
                 &persisted_ledger,
@@ -458,7 +455,7 @@ impl BootstrappedChain {
             state.epoch,
             epoch_rounds,
             validators,
-            pq_validators,
+            pq_committee,
         )?;
         let mut dag = VeyDag::new(state.epoch, epoch_rounds, committee)
             .map_err(|e| format!("dag restore init failed: {e}"))?;
@@ -523,7 +520,7 @@ impl BootstrappedChain {
     fn fresh_genesis(
         epoch_rounds: u64,
         validators: &[TrapdoorValidatorKey],
-        pq_validators: &[veylith_crypto::MlDsa65Keypair],
+        pq_committee: &[EpochValidator],
         testnet_faucet_pk: Option<[u8; 32]>,
         pq_only_mode: bool,
     ) -> Result<Self, String> {
@@ -547,10 +544,10 @@ impl BootstrappedChain {
         let epoch = 1u64;
         if pq_only_mode {
             ledger.enable_pq_only_mode();
-            let mut committee = Vec::with_capacity(pq_validators.len());
-            for kp in pq_validators {
-                let vid = kp.validator_id();
-                let pk_commit = kp.public_key().pk_commitment();
+            let mut committee = Vec::with_capacity(pq_committee.len());
+            for member in pq_committee {
+                let vid = member.burn_commitment;
+                let pk_commit = member.epoch_slope_root;
                 ledger
                     .register_stake(
                         epoch,
@@ -560,10 +557,7 @@ impl BootstrappedChain {
                         VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT,
                     )
                     .map_err(|e| format!("PQ stake register failed: {e}"))?;
-                committee.push(EpochValidator {
-                    burn_commitment: vid,
-                    epoch_slope_root: pk_commit,
-                });
+                committee.push(*member);
             }
             let mut dag = VeyDag::new(epoch, epoch_rounds, committee)
                 .map_err(|e| format!("PQ dag init failed: {e}"))?;
@@ -934,6 +928,7 @@ pub struct NodeEngine {
     pub(crate) pending_next_epoch_headers: VecDeque<DagHeader>,
     pub(crate) validators: Vec<TrapdoorValidatorKey>,
     pub(crate) pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
+    pub(crate) pq_genesis_committee: Vec<EpochValidator>,
     schedules: Vec<Option<EpochTrapdoorSchedule>>,
     signed_rounds: HashMap<(u64, u64, [u8; 32]), [u8; 32]>,
     demo_wallets: Vec<(String, StealthKeypair)>,
@@ -1285,6 +1280,13 @@ impl NodeEngine {
                 .map_err(|e| format!("failed loading persisted consensus state: {e}"))?,
             _ => None,
         };
+        let pq_genesis_committee: Vec<EpochValidator> = pq_validators
+            .iter()
+            .map(|kp| EpochValidator {
+                burn_commitment: kp.validator_id(),
+                epoch_slope_root: kp.public_key().pk_commitment(),
+            })
+            .collect();
         let had_persisted = persisted_ledger.is_some();
         let chain = match (persisted_ledger, persisted_consensus, &store) {
             (Some(ledger), Some(raw_consensus), Some(s)) => {
@@ -1294,19 +1296,19 @@ impl NodeEngine {
                     s.as_ref(),
                     epoch_rounds,
                     &validators,
-                    &pq_validators,
+                    &pq_genesis_committee,
                 )?
             }
             (Some(ledger), _, _) => BootstrappedChain::from_persisted(
                 ledger,
                 epoch_rounds,
                 &validators,
-                &pq_validators,
+                &pq_genesis_committee,
             )?,
             (None, _, _) => BootstrappedChain::fresh_genesis(
                 epoch_rounds,
                 &validators,
-                &pq_validators,
+                &pq_genesis_committee,
                 genesis_faucet_pk,
                 pq_only_mode,
             )?,
@@ -1315,6 +1317,7 @@ impl NodeEngine {
             config,
             validators,
             pq_validators,
+            pq_genesis_committee,
             store,
             faucet_key,
             pq_faucet_key,
@@ -1337,10 +1340,123 @@ impl NodeEngine {
         Ok(engine)
     }
 
+    /// Boots a permissionless post-quantum observer/sync node from public-only genesis committee
+    /// commitments (zero validator secret keys, never proposes DAG headers or signs checkpoints).
+    pub fn new_pq_observer(
+        mut config: NodeConfig,
+        store: Option<Arc<dyn LedgerStore>>,
+        pq_genesis_committee: Vec<EpochValidator>,
+        faucet_pubkey_override: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
+        if pq_genesis_committee.is_empty()
+            || pq_genesis_committee.len() > crate::MAX_PQ_GENESIS_COMMITTEE
+        {
+            return Err(format!(
+                "PQ genesis committee size {} out of range 1..={}",
+                pq_genesis_committee.len(),
+                crate::MAX_PQ_GENESIS_COMMITTEE
+            ));
+        }
+        let mut seen = HashSet::with_capacity(pq_genesis_committee.len());
+        for (idx, member) in pq_genesis_committee.iter().enumerate() {
+            if !veylith_crypto::is_pq_id(&member.burn_commitment) {
+                return Err(format!(
+                    "PQ genesis committee[{idx}] validator_id is not a suite-v2 PQ ID"
+                ));
+            }
+            if member.epoch_slope_root == [0u8; 32] {
+                return Err(format!(
+                    "PQ genesis committee[{idx}] pk_commitment cannot be all-zero"
+                ));
+            }
+            if !seen.insert(member.burn_commitment) {
+                return Err(format!(
+                    "duplicate validator_id at PQ genesis committee[{idx}]"
+                ));
+            }
+        }
+        if config.enable_faucet {
+            return Err(String::from(
+                "observer node cannot enable faucet (no signing keys)",
+            ));
+        }
+        if config
+            .validator_slots
+            .as_ref()
+            .is_some_and(|slots| !slots.is_empty())
+        {
+            return Err(String::from(
+                "observer node cannot be assigned --validator-slot indices",
+            ));
+        }
+        config.validator_slots = Some(Vec::new());
+        if let Some(pk) = faucet_pubkey_override {
+            if !veylith_crypto::is_pq_id(&pk) {
+                return Err(String::from(
+                    "faucet_pubkey_override must be a suite-v2 PQ account ID in observer mode",
+                ));
+            }
+        }
+        let epoch_rounds = config.resolved_epoch_rounds()?;
+        let persisted_ledger = match &store {
+            Some(s) => s
+                .load_ledger()
+                .map_err(|e| format!("failed loading persisted ledger: {e}"))?,
+            None => None,
+        };
+        let persisted_consensus = match (&store, &persisted_ledger) {
+            (Some(s), Some(_)) => s
+                .load_consensus_state()
+                .map_err(|e| format!("failed loading persisted consensus state: {e}"))?,
+            _ => None,
+        };
+        let had_persisted = persisted_ledger.is_some();
+        let chain = match (persisted_ledger, persisted_consensus, &store) {
+            (Some(ledger), Some(raw_consensus), Some(s)) => {
+                BootstrappedChain::from_persisted_with_consensus(
+                    ledger,
+                    &raw_consensus,
+                    s.as_ref(),
+                    epoch_rounds,
+                    &[],
+                    &pq_genesis_committee,
+                )?
+            }
+            (Some(ledger), _, _) => {
+                BootstrappedChain::from_persisted(ledger, epoch_rounds, &[], &pq_genesis_committee)?
+            }
+            (None, _, _) => BootstrappedChain::fresh_genesis(
+                epoch_rounds,
+                &[],
+                &pq_genesis_committee,
+                faucet_pubkey_override,
+                true,
+            )?,
+        };
+        let engine = Self::assemble_and_warmup(
+            config,
+            Vec::new(),
+            Vec::new(),
+            pq_genesis_committee,
+            store,
+            None,
+            None,
+            chain,
+        )?;
+        if had_persisted && !engine.ledger.pq_only_mode {
+            return Err(String::from(
+                "observer node requires a PQ-only data directory; persisted data contains classical v1 state",
+            ));
+        }
+        Ok(engine)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn assemble_and_warmup(
         config: NodeConfig,
         validators: Vec<TrapdoorValidatorKey>,
         pq_validators: Vec<veylith_crypto::MlDsa65Keypair>,
+        pq_genesis_committee: Vec<EpochValidator>,
         store: Option<Arc<dyn LedgerStore>>,
         faucet_key: Option<TransparentKeypair>,
         pq_faucet_key: Option<veylith_crypto::MlDsa65Keypair>,
@@ -1386,6 +1502,7 @@ impl NodeEngine {
             pending_next_epoch_headers: VecDeque::new(),
             validators,
             pq_validators,
+            pq_genesis_committee,
             schedules: chain.schedules,
             signed_rounds: HashMap::new(),
             demo_wallets,
@@ -1547,8 +1664,8 @@ impl NodeEngine {
                     }
                 }
             }
-            for v in &self.pq_validators {
-                let vid = v.validator_id();
+            for member in &self.pq_genesis_committee {
+                let vid = member.burn_commitment;
                 if !self.is_burn_slashed_locally(&vid) {
                     keys.insert(vid);
                 }
@@ -1579,11 +1696,14 @@ impl NodeEngine {
     /// committee to `ML-DSA-65` post-quantum validators and enables `DAG_HEADER_SUITE_V2_MLDSA`.
     pub fn enable_pq_only_mode(&mut self) {
         self.ledger.enable_pq_only_mode();
-        if self.next_round == 0 && self.dag.headers.is_empty() && !self.pq_validators.is_empty() {
-            let mut pq_committee = Vec::with_capacity(self.pq_validators.len());
-            for kp in &self.pq_validators {
-                let vid = kp.validator_id();
-                let pk_commit = kp.public_key().pk_commitment();
+        if self.next_round == 0
+            && self.dag.headers.is_empty()
+            && !self.pq_genesis_committee.is_empty()
+        {
+            let mut pq_committee = Vec::with_capacity(self.pq_genesis_committee.len());
+            for member in &self.pq_genesis_committee {
+                let vid = member.burn_commitment;
+                let pk_commit = member.epoch_slope_root;
                 let _ = self.ledger.register_stake(
                     self.epoch,
                     self.epoch_rounds,
@@ -1591,10 +1711,7 @@ impl NodeEngine {
                     pk_commit,
                     VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT,
                 );
-                pq_committee.push(EpochValidator {
-                    burn_commitment: vid,
-                    epoch_slope_root: pk_commit,
-                });
+                pq_committee.push(*member);
             }
             if let Ok(mut pq_dag) = VeyDag::new_with_beacon(
                 self.epoch,
@@ -2290,7 +2407,7 @@ impl NodeEngine {
             bundle.summary.epoch,
             self.epoch_rounds,
             &self.validators,
-            &self.pq_validators,
+            &self.pq_genesis_committee,
         )?;
         Self::verify_stakes_match_committee(
             &verified_ledger,
@@ -3131,7 +3248,9 @@ impl NodeEngine {
 
     fn active_validator_burn_at(&self, idx: usize) -> Option<[u8; 32]> {
         if self.dag.pq_only_mode {
-            self.pq_validators.get(idx).map(|v| v.validator_id())
+            self.pq_genesis_committee
+                .get(idx)
+                .map(|m| m.burn_commitment)
         } else {
             self.validators.get(idx).map(|v| v.burn_commitment)
         }
@@ -3139,7 +3258,7 @@ impl NodeEngine {
 
     pub(crate) fn active_validator_indices(&self) -> Vec<usize> {
         let count = if self.dag.pq_only_mode {
-            self.pq_validators.len()
+            self.pq_genesis_committee.len()
         } else {
             self.validators.len()
         };
@@ -3205,7 +3324,7 @@ impl NodeEngine {
     pub fn uncertified_local_headers(&self) -> Vec<DagHeader> {
         const MAX_CATCHUP_ROUND_LOOKBACK: u64 = 16;
         const MAX_REBROADCAST_HEADERS: usize = 32;
-        if self.validator_slots.is_none() || self.next_round == 0 {
+        if self.validator_slots.as_ref().is_none_or(Vec::is_empty) || self.next_round == 0 {
             return Vec::new();
         }
         let committee_len = self.dag.committee.len();
@@ -4041,13 +4160,13 @@ impl NodeEngine {
         let mut committee = Vec::new();
         let mut next_schedules = Vec::with_capacity(self.validators.len());
         let mut pending_stakes: Vec<([u8; 32], [u8; 32], u64)> = Vec::new();
-        let next_pq_mode = self.ledger.pq_only_mode && !self.pq_validators.is_empty();
+        let next_pq_mode = self.ledger.pq_only_mode && !self.pq_genesis_committee.is_empty();
 
         if next_pq_mode {
             let mut active_pq: HashSet<usize> = if self.ledger.validator_bonds.is_empty() {
-                (0..self.pq_validators.len())
+                (0..self.pq_genesis_committee.len())
                     .filter(|&idx| {
-                        let vid = self.pq_validators[idx].validator_id();
+                        let vid = self.pq_genesis_committee[idx].burn_commitment;
                         !self
                             .ledger
                             .stakes
@@ -4057,9 +4176,9 @@ impl NodeEngine {
                     .collect()
             } else {
                 let known_pq_ids: HashSet<[u8; 32]> = self
-                    .pq_validators
+                    .pq_genesis_committee
                     .iter()
-                    .map(|v| v.validator_id())
+                    .map(|m| m.burn_commitment)
                     .collect();
                 let candidates: Vec<StakeCandidate> = self
                     .ledger
@@ -4076,7 +4195,7 @@ impl NodeEngine {
                     next_epoch,
                     &candidates,
                     epoch_beacon,
-                    self.pq_validators.len(),
+                    self.pq_genesis_committee.len(),
                 )
                 .into_iter()
                 .filter_map(|vid| {
@@ -4086,9 +4205,9 @@ impl NodeEngine {
                         .map(|b| b.burn_commitment)
                 })
                 .collect();
-                (0..self.pq_validators.len())
+                (0..self.pq_genesis_committee.len())
                     .filter(|&idx| {
-                        let vid = self.pq_validators[idx].validator_id();
+                        let vid = self.pq_genesis_committee[idx].burn_commitment;
                         elected_ids.contains(&vid)
                             && !self
                                 .ledger
@@ -4099,9 +4218,9 @@ impl NodeEngine {
                     .collect()
             };
             if active_pq.is_empty() {
-                active_pq = (0..self.pq_validators.len())
+                active_pq = (0..self.pq_genesis_committee.len())
                     .filter(|&idx| {
-                        let vid = self.pq_validators[idx].validator_id();
+                        let vid = self.pq_genesis_committee[idx].burn_commitment;
                         !self
                             .ledger
                             .stakes
@@ -4110,20 +4229,17 @@ impl NodeEngine {
                     })
                     .collect();
             }
-            for (idx, pq_v) in self.pq_validators.iter().enumerate() {
+            for (idx, member) in self.pq_genesis_committee.iter().enumerate() {
                 if active_pq.contains(&idx) {
-                    let vid = pq_v.validator_id();
-                    let pk_commit = pq_v.public_key().pk_commitment();
+                    let vid = member.burn_commitment;
+                    let pk_commit = member.epoch_slope_root;
                     let stake_motes = self
                         .validator_bond_for_burn(&vid)
                         .and_then(|b| b.total_self_bond_motes().ok())
                         .filter(|&m| m >= MIN_VALIDATOR_SELF_BOND_MOTES)
                         .unwrap_or(VALIDATOR_STAKE_VYLT * MOTES_PER_VYLT);
                     pending_stakes.push((vid, pk_commit, stake_motes));
-                    committee.push(EpochValidator {
-                        burn_commitment: vid,
-                        epoch_slope_root: pk_commit,
-                    });
+                    committee.push(*member);
                 }
             }
             next_schedules.resize(self.validators.len(), None);
@@ -4648,9 +4764,9 @@ impl NodeEngine {
                                     .iter()
                                     .any(|v| v.burn_commitment == hdr.author_burn_commitment))
                             || self
-                                .pq_validators
+                                .pq_genesis_committee
                                 .iter()
-                                .any(|v| v.validator_id() == hdr.author_burn_commitment)
+                                .any(|m| m.burn_commitment == hdr.author_burn_commitment)
                             || self.ledger.validator_bonds.values().any(|b| {
                                 !b.slashed && b.burn_commitment == hdr.author_burn_commitment
                             });
@@ -6450,7 +6566,7 @@ impl NodeEngine {
         }
 
         let val_count = if self.dag.pq_only_mode {
-            self.pq_validators.len()
+            self.pq_genesis_committee.len()
         } else {
             self.validators.len()
         };

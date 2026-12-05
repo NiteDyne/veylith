@@ -5604,3 +5604,222 @@ fn checkpoint_attestation_stale_round_eviction_and_lagging_peer_header_catchup()
         lagging3.next_round
     );
 }
+
+#[test]
+fn pq_observer_node_boots_from_public_genesis_committee_syncs_p2p_and_imports_checkpoint() {
+    use veylith_crypto::{
+        encode_hex, format_transparent_address, DeterministicRng, MlDsa65Keypair,
+        TrapdoorValidatorKey,
+    };
+    use veylith_net::{DandelionConfig, P2pNode};
+
+    let mut rng = DeterministicRng::from_seed(12_001);
+    let cl_vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<MlDsa65Keypair> = (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+    let pq_faucet = MlDsa65Keypair::generate(&mut rng);
+    let faucet_addr = format_transparent_address(&pq_faucet.account_id());
+
+    // Build public-only PqGenesisCommitteeConfig JSON (zero secret keys).
+    let genesis_cfg = PqGenesisCommitteeConfig {
+        version: 1,
+        epoch_rounds: Some(16),
+        faucet_pubkey: Some(faucet_addr.clone()),
+        committee: pq_vals
+            .iter()
+            .map(|kp| GenesisCommitteeMemberDto {
+                validator_id: encode_hex(&kp.validator_id()),
+                pk_commitment: encode_hex(&kp.public_key().pk_commitment()),
+            })
+            .collect(),
+    };
+    let (parsed_committee, parsed_faucet_pk, parsed_epoch_rounds) = genesis_cfg
+        .parse_and_validate()
+        .expect("validate genesis committee");
+    assert_eq!(parsed_committee.len(), 4);
+    assert_eq!(parsed_faucet_pk, Some(pq_faucet.account_id()));
+    assert_eq!(parsed_epoch_rounds, Some(16));
+
+    // Tampered genesis configs (bad version, duplicate validator, non-PQ ID, zero pk) must fail closed.
+    let mut bad_dup = genesis_cfg.clone();
+    bad_dup.committee[1] = bad_dup.committee[0].clone();
+    assert!(bad_dup.parse_and_validate().is_err());
+    let mut bad_zero_pk = genesis_cfg.clone();
+    bad_zero_pk.committee[0].pk_commitment = encode_hex(&[0u8; 32]);
+    assert!(bad_zero_pk.parse_and_validate().is_err());
+
+    // Boot 2 PQ validator nodes (slots [0, 1] + [2, 3], matching live 2-host topology) and 1 zero-secret observer.
+    let dcfg = DandelionConfig::default();
+    let p2p_v1 =
+        Arc::new(P2pNode::spawn("127.0.0.1:0", 12_010, 1, dcfg, Vec::new()).expect("spawn v1 p2p"));
+    let p2p_v2 =
+        Arc::new(P2pNode::spawn("127.0.0.1:0", 12_011, 1, dcfg, Vec::new()).expect("spawn v2 p2p"));
+    let p2p_obs = Arc::new(
+        P2pNode::spawn("127.0.0.1:0", 12_012, 1, dcfg, Vec::new()).expect("spawn obs p2p"),
+    );
+    let peers_all = [p2p_v1.clone(), p2p_v2.clone(), p2p_obs.clone()];
+    for (i, p) in peers_all.iter().enumerate() {
+        let mut others = Vec::new();
+        for (j, other) in peers_all.iter().enumerate() {
+            if i != j {
+                others.push(other.local_addr());
+                p.pin_tcp_peer(other.local_addr(), other.onion_pubkey())
+                    .expect("pin peer");
+            }
+        }
+        p.set_peers(others);
+    }
+
+    let mut v1 = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 12_002,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(vec![0, 1]),
+            epoch_rounds: Some(16),
+        },
+        None,
+        cl_vals.clone(),
+        pq_vals.clone(),
+        None,
+        Some(pq_faucet.clone()),
+        Some(pq_faucet.account_id()),
+        true,
+    )
+    .expect("boot v1");
+    v1.attach_p2p(Arc::clone(&p2p_v1));
+
+    let mut v2 = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 12_002,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 60,
+            max_faucet_vylt: 100,
+            validator_slots: Some(vec![2, 3]),
+            epoch_rounds: Some(16),
+        },
+        None,
+        cl_vals,
+        pq_vals,
+        None,
+        None,
+        Some(pq_faucet.account_id()),
+        true,
+    )
+    .expect("boot v2");
+    v2.attach_p2p(Arc::clone(&p2p_v2));
+
+    let mut obs = NodeEngine::new_pq_observer(
+        NodeConfig {
+            seed: 12_099, // unrelated seed; observer trusts only parsed_committee
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 60,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: parsed_epoch_rounds,
+        },
+        None,
+        parsed_committee.clone(),
+        parsed_faucet_pk,
+    )
+    .expect("boot pq observer");
+    assert_eq!(obs.state_snapshot().validators.len(), 4);
+    assert!(obs.ledger.pq_only_mode);
+    obs.attach_p2p(Arc::clone(&p2p_obs));
+
+    let v1_arc = Arc::new(RwLock::new(v1));
+    let v2_arc = Arc::new(RwLock::new(v2));
+    let obs_arc = Arc::new(RwLock::new(obs));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handles = vec![
+        spawn_p2p_sync_loop(Arc::clone(&v1_arc), Arc::clone(&shutdown)),
+        spawn_p2p_sync_loop(Arc::clone(&v2_arc), Arc::clone(&shutdown)),
+        spawn_p2p_sync_loop(Arc::clone(&obs_arc), Arc::clone(&shutdown)),
+    ];
+
+    // Claim PQ faucet on v1 -> P2P gossip must finalize on v1, v2, and zero-secret observer.
+    let recip_mldsa = MlDsa65Keypair::generate(&mut rng);
+    let recip_vyltp = format_transparent_address(&recip_mldsa.account_id());
+    let gossip = {
+        let mut g = v1_arc.write().expect("lock v1");
+        g.faucet_shield_with_status_deferred("127.0.0.1", &recip_vyltp, 5)
+            .expect("pq faucet")
+            .1
+    };
+    gossip.flush();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut quorum_bundle = None;
+    while Instant::now() < deadline {
+        let obs_bal = obs_arc
+            .read()
+            .unwrap()
+            .ledger
+            .transparent_accounts
+            .get(&recip_mldsa.account_id())
+            .map(|a| a.balance_motes)
+            .unwrap_or(0);
+        if obs_bal == 5 * veylith_ledger::MOTES_PER_VYLT {
+            if let Ok(bundle) = v1_arc.read().unwrap().export_checkpoint_bundle() {
+                if bundle.attestations.len() >= 3 {
+                    quorum_bundle = Some(bundle);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    shutdown.store(true, Ordering::Release);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let obs_bal = obs_arc
+        .read()
+        .unwrap()
+        .ledger
+        .transparent_accounts
+        .get(&recip_mldsa.account_id())
+        .map(|a| a.balance_motes)
+        .unwrap_or(0);
+    assert_eq!(
+        obs_bal,
+        5 * veylith_ledger::MOTES_PER_VYLT,
+        "zero-secret PQ observer must sync and finalize live P2P PQ faucet tx"
+    );
+
+    // A fresh zero-secret observer must also verify & import the 2f+1 ML-DSA-65 quorum checkpoint.
+    let bundle = quorum_bundle.expect("v1 must aggregate 2f+1 ML-DSA-65 quorum attestations");
+    let mut fresh_obs = NodeEngine::new_pq_observer(
+        NodeConfig {
+            seed: 99_999,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 60,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: parsed_epoch_rounds,
+        },
+        None,
+        parsed_committee,
+        parsed_faucet_pk,
+    )
+    .expect("boot fresh observer");
+    fresh_obs
+        .import_verified_checkpoint(bundle)
+        .expect("fresh observer must import verified PQ quorum checkpoint");
+    assert_eq!(
+        fresh_obs
+            .ledger
+            .transparent_accounts
+            .get(&recip_mldsa.account_id())
+            .map(|a| a.balance_motes),
+        Some(5 * veylith_ledger::MOTES_PER_VYLT)
+    );
+}

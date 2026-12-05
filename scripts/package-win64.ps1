@@ -78,6 +78,7 @@ try {
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-alpha-testnet.bat") (Join-Path $stagePath "start-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\stop-alpha-testnet.bat") (Join-Path $stagePath "stop-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-sim-visualizer.bat") (Join-Path $stagePath "start-sim-visualizer.bat")
+    Copy-Item -Force (Join-Path $repoRoot "specs\public-alpha-testnet-genesis.json") (Join-Path $stagePath "public-alpha-testnet-genesis.json")
     Copy-Item -Force (Join-Path $repoRoot "LICENSE-APACHE") (Join-Path $stagePath "LICENSE-APACHE")
     Copy-Item -Force (Join-Path $repoRoot "LICENSE-MIT") (Join-Path $stagePath "LICENSE-MIT")
 
@@ -101,6 +102,7 @@ Included Files
 - connect-public-testnet.bat : Launch veylith-desktop connected to the live Public Alpha Testnet (http://168.110.26.247:8787)
 - start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop isolated local 2-node testnet
 - start-sim-visualizer.bat : Launch 3D network and VeyDAG visualizer (http://127.0.0.1:8790)
+- public-alpha-testnet-genesis.json : Public-only PQ genesis committee for permissionless --observer sync nodes
 - LICENSE-APACHE / LICENSE-MIT : Dual license texts (MIT OR Apache-2.0)
 
 Live Public Alpha Testnet (PQ-Only)
@@ -109,6 +111,10 @@ Live Public Alpha Testnet (PQ-Only)
 - Node 1 RPC     : http://168.110.26.247:8787 (faucet enabled, default wallet endpoint)
 - Node 2 RPC     : http://168.110.39.188:8787
 - Faucet Pubkey  : VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC
+
+External Observer / Sync Node
+-----------------------------
+veylith-node.exe --mode testnet --observer --genesis-committee .\public-alpha-testnet-genesis.json --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 --data-dir .\veylith-observer-data
 
 Quickstart
 ----------

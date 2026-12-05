@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "epoch_rounds": 1024,
+  "faucet_pubkey": "VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC",
+  "committee": [
+    {
+      "validator_id": "17d49c9907eb19dd34fa656853c578c7c44f60d30fef05e492aedd7d5c2b11b6",
+      "pk_commitment": "e43fab6357a0b7e2838173ecd4ddcd79aac15ee17ae9b563c1cac5bf241d74df"
+    },
+    {
+      "validator_id": "e4e88cc8582a9010e5f188bda8b25649749bb7e1c7792827dbb0b2d64bfe97b7",
+      "pk_commitment": "017c2aff8f548908b94de599ba9f746c9ae376a0c6c7cdc731c95072c9d71e41"
+    },
+    {
+      "validator_id": "35f449bcbb035ea70fed3414041d889b38d383ff6a7e3169b41304d897d51aa3",
+      "pk_commitment": "55f1e219f6baf2f5eb7944e5673a821ee1363abafa862c074d0b7440b6f1a878"
+    },
+    {
+      "validator_id": "560e142a94a879b5543d4744eb6316973a6faeeca24495ab0f1084bfed015ad6",
+      "pk_commitment": "89f17fbc9a1985f77e190e5894bbc28221c5d527bebb960adede687f9bbf4bfc"
+    }
+  ]
+}

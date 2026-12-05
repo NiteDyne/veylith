@@ -21,9 +21,10 @@ use veylith_net::{
 use veylith_node::http::{HttpServerOptions, TlsServerConfig};
 use veylith_node::{
     load_or_generate_faucet_key, load_or_generate_onion_key, load_or_generate_pq_faucet_key,
-    load_or_generate_pq_validator_keys, load_or_generate_validator_keys, parse_faucet_secret_hex,
-    parse_pq_faucet_secret_hex, random_os_seed, run_http_server_with_options,
-    try_spawn_p2p_sync_loop, NodeConfig, NodeEngine, NodeMode,
+    load_or_generate_pq_validator_keys, load_or_generate_validator_keys,
+    load_pq_genesis_committee_file, parse_faucet_secret_hex, parse_pq_faucet_secret_hex,
+    random_os_seed, run_http_server_with_options, try_spawn_p2p_sync_loop, NodeConfig, NodeEngine,
+    NodeMode,
 };
 use veylith_storage::{FileLedgerStore, LedgerStore, RedbLedgerStore};
 use zeroize::Zeroizing;
@@ -53,6 +54,8 @@ struct NodeCliConfig {
     data_dir: Option<PathBuf>,
     storage: StorageBackend,
     validator_slots: Option<Vec<usize>>,
+    observer: bool,
+    genesis_committee: Option<PathBuf>,
     epoch_rounds: Option<u64>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
@@ -80,6 +83,8 @@ fn print_usage() {
          \t--tcp-peer <addr>:<hex_pk>      Pinned TCP P2P peer endpoint & static 32B hex onion pubkey (repeatable)\n\
          \t--quic-peer <addr>:<hex_id>     Pinned QUIC peer address & 32B hex mTLS identity fingerprint (repeatable)\n\
          \t--validator-slot <index>        Committee validator index owned by this node (repeatable; multi-operator)\n\
+         \t--observer                      Run as a read-only PQ sync/observer node (no validator signing keys)\n\
+         \t--genesis-committee <path>      Public-only PQ genesis committee JSON file (required for testnet --observer)\n\
          \t--epoch-rounds <u64>            Consensus rounds per epoch (default: 64 demo, 1024 testnet)\n\
          \t--tls-cert <path>               PEM TLS certificate chain for native HTTPS/WSS (requires --tls-key)\n\
          \t--tls-key <path>                PEM TLS private key for native HTTPS/WSS (requires --tls-cert)\n\
@@ -152,6 +157,8 @@ fn parse_args() -> Result<NodeCliConfig, String> {
         data_dir: None,
         storage: StorageBackend::Redb,
         validator_slots: None,
+        observer: false,
+        genesis_committee: None,
         epoch_rounds: None,
         tls_cert: None,
         tls_key: None,
@@ -297,6 +304,15 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                     list.push(slot);
                 }
             }
+            "--observer" => {
+                cfg.observer = true;
+            }
+            "--genesis-committee" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| String::from("--genesis-committee requires <path>"))?;
+                cfg.genesis_committee = Some(PathBuf::from(raw));
+            }
             "--tls-cert" => {
                 let raw = args
                     .next()
@@ -418,6 +434,33 @@ fn parse_args() -> Result<NodeCliConfig, String> {
     if explicit_pq_only && explicit_legacy_v1 {
         return Err(String::from("--pq-only and --legacy-v1 cannot be combined"));
     }
+    if cfg.observer {
+        if !cfg.pq_only_mode {
+            return Err(String::from(
+                "--observer cannot be combined with --legacy-v1",
+            ));
+        }
+        if cfg.validator_slots.is_some() {
+            return Err(String::from(
+                "--observer cannot be combined with --validator-slot",
+            ));
+        }
+        if cfg.enable_faucet || cfg.faucet_secret.is_some() {
+            return Err(String::from(
+                "--observer cannot be combined with --enable-faucet or --faucet-secret",
+            ));
+        }
+        if cfg.mode == NodeMode::Testnet && cfg.genesis_committee.is_none() && !cfg.explicit_seed {
+            return Err(String::from(
+                "--observer in --mode testnet requires --genesis-committee <path>",
+            ));
+        }
+    }
+    if cfg.genesis_committee.is_some() && !cfg.observer {
+        return Err(String::from(
+            "--genesis-committee requires --observer (validators load signing keys from --data-dir)",
+        ));
+    }
     if let Some(ref secret) = cfg.faucet_secret {
         if cfg.pq_only_mode {
             let _ = parse_pq_faucet_secret_hex(secret)?;
@@ -425,7 +468,10 @@ fn parse_args() -> Result<NodeCliConfig, String> {
             let _ = parse_faucet_secret_hex(secret)?;
         }
     }
-    if cfg.mode == NodeMode::Demo {
+    if cfg.p2p_bind.is_none() && (!cfg.peers.is_empty() || !cfg.dns_seeds.is_empty()) {
+        cfg.p2p_bind = Some(String::from("0.0.0.0:0"));
+    }
+    if cfg.mode == NodeMode::Demo && !cfg.observer {
         cfg.enable_faucet = true;
     }
     Ok(cfg)
@@ -578,7 +624,49 @@ fn main() -> ExitCode {
         );
     }
     let mut testnet_faucet_pk: Option<[u8; 32]> = None;
-    let mut engine_res = if cfg.mode == NodeMode::Testnet {
+    let mut engine_res = if cfg.observer {
+        let observer_boot: Result<veylith_node::ValidatedPqGenesisCommittee, String> =
+            if let Some(ref path) = cfg.genesis_committee {
+                load_pq_genesis_committee_file(path)
+            } else {
+                let mut pq_rng = DeterministicRng::from_seed(cfg.seed ^ 0x5051_5641_4C5F_4B45);
+                let committee = (0..4)
+                    .map(|_| {
+                        let kp = veylith_crypto::MlDsa65Keypair::generate(&mut pq_rng);
+                        veylith_consensus::EpochValidator {
+                            burn_commitment: kp.validator_id(),
+                            epoch_slope_root: kp.public_key().pk_commitment(),
+                        }
+                    })
+                    .collect();
+                Ok((committee, None, None))
+            };
+        observer_boot.and_then(|(committee, file_faucet_pk, file_epoch_rounds)| {
+            let resolved_faucet = match (cfg.faucet_pubkey, file_faucet_pk) {
+                (Some(cli_pk), Some(file_pk)) if cli_pk != file_pk => {
+                    return Err(String::from(
+                        "--faucet-pubkey mismatches faucet_pubkey in --genesis-committee",
+                    ));
+                }
+                (Some(cli_pk), _) => Some(cli_pk),
+                (None, Some(file_pk)) => Some(file_pk),
+                (None, None) => None,
+            };
+            let mut obs_cfg = node_cfg;
+            obs_cfg.validator_slots = Some(Vec::new());
+            match (obs_cfg.epoch_rounds, file_epoch_rounds) {
+                (Some(cli_er), Some(file_er)) if cli_er != file_er => {
+                    return Err(format!(
+                        "--epoch-rounds {cli_er} mismatches epoch_rounds {file_er} in --genesis-committee"
+                    ));
+                }
+                (None, Some(file_er)) => obs_cfg.epoch_rounds = Some(file_er),
+                _ => {}
+            }
+            testnet_faucet_pk = resolved_faucet;
+            NodeEngine::new_pq_observer(obs_cfg, store, committee, resolved_faucet)
+        })
+    } else if cfg.mode == NodeMode::Testnet {
         let validators = if !cfg.explicit_seed {
             load_or_generate_validator_keys(cfg.data_dir.as_deref())
         } else {
@@ -804,9 +892,11 @@ fn main() -> ExitCode {
         }
     }
 
-    let mode_label = match cfg.mode {
-        NodeMode::Demo => "demo (local devnet + built-in demo UI)",
-        NodeMode::Testnet => "testnet (demo key routes disabled)",
+    let mode_label = match (cfg.mode, cfg.observer) {
+        (NodeMode::Demo, true) => "demo-observer (read-only PQ sync node)",
+        (NodeMode::Testnet, true) => "testnet-observer (read-only PQ sync node)",
+        (NodeMode::Demo, false) => "demo (local devnet + built-in demo UI)",
+        (NodeMode::Testnet, false) => "testnet (demo key routes disabled)",
     };
     let scheme = if tls_cfg.is_some() { "https" } else { "http" };
     let ws_scheme = if tls_cfg.is_some() { "wss" } else { "ws" };

@@ -58,7 +58,7 @@ jobs:
             cp "target/release/$bin" "dist/stage/$bin"
             chmod +x "dist/stage/$bin"
           done
-          cp scripts/connect-public-testnet.sh scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh LICENSE-APACHE LICENSE-MIT dist/stage/
+          cp scripts/connect-public-testnet.sh scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh specs/public-alpha-testnet-genesis.json LICENSE-APACHE LICENSE-MIT dist/stage/
           chmod +x dist/stage/connect-public-testnet.sh dist/stage/start-alpha-testnet.sh dist/stage/stop-alpha-testnet.sh
           cat <<'EOF' > dist/stage/QUICKSTART.txt
           Veylith Alpha Testnet (Linux x86_64 Prebuilt Bundle)
@@ -79,6 +79,7 @@ jobs:
           - bsc-forensics         : Read-only BSC snapshot forensics and proof builder
           - connect-public-testnet.sh : Launch veylith-desktop connected to the live Public Alpha Testnet (http://168.110.26.247:8787)
           - start-alpha-testnet.sh / stop-alpha-testnet.sh : Launch & stop isolated local 2-node testnet
+          - public-alpha-testnet-genesis.json : Public-only PQ genesis committee for permissionless --observer sync nodes
           - LICENSE-APACHE / LICENSE-MIT : Dual license texts (MIT OR Apache-2.0)
 
           Live Public Alpha Testnet (PQ-Only)
@@ -87,6 +88,10 @@ jobs:
           - Node 1 RPC     : http://168.110.26.247:8787 (faucet enabled, default wallet endpoint)
           - Node 2 RPC     : http://168.110.39.188:8787
           - Faucet Pubkey  : VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC
+
+          External Observer / Sync Node
+          -----------------------------
+          ./veylith-node --mode testnet --observer --genesis-committee ./public-alpha-testnet-genesis.json --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 --data-dir ./veylith-observer-data
 
           Quickstart
           ----------
@@ -182,6 +187,14 @@ jobs:
           - **Node 2 RPC:** http://168.110.39.188:8787
           - **Faucet Pubkey (`--faucet-pubkey`):** `VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC`
           - **Quick Connect:** Extract the bundle and run `connect-public-testnet.bat` (Windows) or `./connect-public-testnet.sh` (Linux), or run `veylith-desktop --node http://168.110.26.247:8787`.
+          - **External Observer / Sync Node:**
+            ```bash
+            ./veylith-node --mode testnet --observer \
+              --genesis-committee ./public-alpha-testnet-genesis.json \
+              --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 \
+              --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 \
+              --data-dir ./veylith-observer-data
+            ```
 
           Testnet VYLT has zero monetary value. Public alpha endpoints currently use plaintext HTTP on raw IP addresses until TLS certificates are provisioned; never reuse real passphrases or keys.
           EOF

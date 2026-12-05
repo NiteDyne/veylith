@@ -34,7 +34,19 @@ cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 faucet --to ali
 cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 balance --name alice
 ```
 
-Permissionless external sync/observer nodes against the public testnet require a public-only genesis committee config and `--observer` CLI mode (tracked in [ROADMAP.md](ROADMAP.md)); until that lands, run an isolated local 2-node testnet below to test full-node operation.
+### Run a Permissionless Sync / Observer Node (Zero Approval Needed)
+
+External operators can sync the live public PQ-only testnet as a read-only observer node (zero validator secret keys, pinned `--tcp-peer` identities, automatic ephemeral P2P port):
+
+```powershell
+cargo run -p veylith-node --release -- --mode testnet --observer `
+  --genesis-committee ./specs/public-alpha-testnet-genesis.json `
+  --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 `
+  --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 `
+  --data-dir ./veylith-observer-data
+```
+
+In prebuilt release bundles, pass `--genesis-committee ./public-alpha-testnet-genesis.json` with `veylith-node`.
 
 ---
 
@@ -43,7 +55,7 @@ Permissionless external sync/observer nodes against the public testnet require a
 Requires Rust (`rustc 1.96.0` verified in workspace):
 
 ```powershell
-# Workspace tests (279 passing) and strict clippy checks (0 warnings)
+# Workspace tests (280 passing) and strict clippy checks (0 warnings)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -127,7 +139,7 @@ quint verify specs/veil_stake.qnt --max-steps=6
 | `crates/veylith-sim` | Deterministic protocol suite, `28`-vector adversarial suite (`ML-DSA-65` consensus, `VeyNote v2` STARK inflation/forgery, cross-suite replay, classical sunset), throughput benchmarks, `128`-bit STARK/FCMP runners, `5,900`-mutation fuzz harness, and interactive 3D network / `VeyDAG` visualizer (`--serve`) |
 | `tools/bsc-forensics` | Offline BSC archive indexer, `eth_getLogs` RPC fetcher, deterministic Hamilton apportionment, and `RestitutionVault` Merkle proof builder |
 | `scripts/` | Public testnet wallet launchers (`connect-public-testnet.sh`, `connect-public-testnet.bat`), local 2-node testnet launchers (`start-alpha-testnet.sh`, `stop-alpha-testnet.sh`, `start-alpha-testnet.bat`, `stop-alpha-testnet.bat`), simulator visualizer launcher (`start-sim-visualizer.bat`), and local Windows release packager (`package-win64.ps1`) |
-| `specs/` | Quint formal specifications (`veydag.qnt`, `veil_stake.qnt`) |
+| `specs/` | Quint formal specifications (`veydag.qnt`, `veil_stake.qnt`) and public alpha testnet genesis committee config (`public-alpha-testnet-genesis.json`) |
 | `.github/workflows/` | GitHub Actions Linux and Windows CI (`ci.yml`) and release packaging (`release.yml`) |
 | [`ROADMAP.md`](ROADMAP.md) | Baseline status, exchange contract, completed Gate 0 and Milestone 1-2 local work, and open external gates |
 
