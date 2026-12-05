@@ -275,7 +275,8 @@ const C_SUM_OUT: usize = C_SUM_IN + 1;
 const C_SPEND_CNT: usize = C_SUM_OUT + 1;
 const C_OUT_CNT: usize = C_SPEND_CNT + 1;
 const C_VAL_BITS: usize = C_OUT_CNT + 1;
-const NOTE_V2_TRACE_WIDTH: usize = C_VAL_BITS + NOTE_V2_VALUE_BITS;
+const C_TX_BIND: usize = C_VAL_BITS + NOTE_V2_VALUE_BITS;
+const NOTE_V2_TRACE_WIDTH: usize = C_TX_BIND + 4;
 
 /// Degree-3 Plonky3 AIR proving full `VeyNote v2` shielded transactions in zero knowledge.
 #[derive(Clone, Copy, Debug, Default)]
@@ -325,6 +326,12 @@ impl<AB: AirBuilder> Air<AB> for VeyNoteV2Air {
         let fee_motes: AB::Expr = pis[22].into();
         let spend_count_pi: AB::Expr = pis[23].into();
         let out_count_pi: AB::Expr = pis[24].into();
+        let tx_bind_pi: [AB::Expr; 4] = [
+            pis[25].into(),
+            pis[26].into(),
+            pis[27].into(),
+            pis[28].into(),
+        ];
 
         let is_pk: AB::Expr = cur[C_IS_PK].into();
         let is_cm: AB::Expr = cur[C_IS_CM].into();
@@ -381,6 +388,7 @@ impl<AB: AirBuilder> Air<AB> for VeyNoteV2Air {
             for k in 0..4 {
                 first.assert_eq(cur[C_NF_DIGEST + k], init_nf[k].clone());
                 first.assert_eq(cur[C_OUT_DIGEST + k], init_out[k].clone());
+                first.assert_eq(cur[C_TX_BIND + k], tx_bind_pi[k].clone());
             }
             first.assert_zero(cur[C_SUM_IN]);
             first.assert_zero(cur[C_SUM_OUT]);
@@ -395,6 +403,7 @@ impl<AB: AirBuilder> Air<AB> for VeyNoteV2Air {
             for k in 0..4 {
                 last.assert_eq(cur[C_NF_DIGEST + k], final_nf[k].clone());
                 last.assert_eq(cur[C_OUT_DIGEST + k], final_out[k].clone());
+                last.assert_eq(cur[C_TX_BIND + k], tx_bind_pi[k].clone());
             }
             last.assert_eq(cur[C_SPEND_CNT], spend_count_pi);
             last.assert_eq(cur[C_OUT_CNT], out_count_pi);
@@ -581,8 +590,11 @@ impl<AB: AirBuilder> Air<AB> for VeyNoteV2Air {
         // OUT_ABSORB -> next output (OUT_CM) | PAD.
         tr.assert_zero(is_out_abs * (n_is_out_cm + n_is_pad.clone() - AB::Expr::ONE));
 
-        // PAD -> PAD forever.
+        // PAD -> PAD forever, and tx_binding_digest stays constant across every row.
         tr.assert_zero(is_pad * (n_is_pad - AB::Expr::ONE));
+        for k in 0..4 {
+            tr.assert_zero(next[C_TX_BIND + k].into() - cur[C_TX_BIND + k].into());
+        }
     }
 }
 
@@ -1012,6 +1024,15 @@ fn build_note_v2_trace(
         row[C_SPEND_CNT] = Goldilocks::new(spend_cnt);
         row[C_OUT_CNT] = Goldilocks::new(out_cnt);
         row_idx += 1;
+    }
+
+    // Pin tx_binding_digest across all trace rows so pis[25..29] is algebraically
+    // enforced by the AIR itself in addition to Fiat-Shamir public-value observation.
+    for r in 0..trace_rows {
+        let base = r * NOTE_V2_TRACE_WIDTH + C_TX_BIND;
+        for k in 0..4 {
+            values[base + k] = Goldilocks::new(tx_binding_digest[k]);
+        }
     }
 
     let public_inputs = NoteV2PublicInputs {

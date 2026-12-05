@@ -4818,6 +4818,40 @@ fn pq_phase2_3_4_full_lifecycle_slash_sunset_and_snapshot_roundtrip() {
         VeyTx::decode_binary(&pq_unshield_tx.encode_binary()).expect("decode PqUnshield"),
         pq_unshield_tx
     );
+    // Mutating PqUnshield recipient without or with recomputed tx_binding_digest must fail
+    // (enforced by explicit C_TX_BIND AIR constraints in VeyNoteV2Air as well as Fiat-Shamir).
+    let mut hijacked_raw = pq_unshield_tx.clone();
+    if let VeyTx::PqUnshield {
+        ref mut transparent_outputs,
+        ..
+    } = hijacked_raw
+    {
+        transparent_outputs[0].to_pubkey = bob_id;
+    }
+    assert!(
+        VerifiedCryptoTx::verify(hijacked_raw.clone()).is_err(),
+        "mutated PqUnshield recipient must fail binding check"
+    );
+    if let VeyTx::PqUnshield {
+        anchor_root,
+        ref shielded_change,
+        ref transparent_outputs,
+        fee_motes,
+        ref mut proof,
+    } = hijacked_raw
+    {
+        let recomputed = compute_pq_unshield_tx_binding(
+            &anchor_root,
+            shielded_change,
+            transparent_outputs,
+            fee_motes,
+        );
+        proof.public_inputs.tx_binding_digest = bytes32_to_fcmp_digest(&recomputed);
+    }
+    assert!(
+        VerifiedCryptoTx::verify(hijacked_raw).is_err(),
+        "mutated PqUnshield recipient with recomputed tx_binding_digest must fail AIR verification"
+    );
     let v_unshield = VerifiedCryptoTx::verify(pq_unshield_tx).expect("verify PqUnshield");
     ledger
         .apply_verified_tx(&v_unshield)
