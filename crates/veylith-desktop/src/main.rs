@@ -207,6 +207,8 @@ pub(crate) struct VeylithApp {
     pub(crate) pq_short_address_registered: bool,
     pub(crate) base_fee_motes: u64,
     pub(crate) private_address: String,
+    pub(crate) full_private_address: String,
+    pub(crate) show_full_private_address: bool,
     pub(crate) balance_motes: u64,
     pub(crate) public_address: String,
     pub(crate) public_balance_motes: u64,
@@ -279,6 +281,8 @@ impl VeylithApp {
             pq_short_address_registered: false,
             base_fee_motes: DEFAULT_FEE_MOTES,
             private_address: String::new(),
+            full_private_address: String::new(),
+            show_full_private_address: false,
             balance_motes: 0,
             public_address: String::new(),
             public_balance_motes: 0,
@@ -316,6 +320,8 @@ impl VeylithApp {
     fn clear_synced_account_view(&mut self) {
         self.notes.clear();
         self.private_address.clear();
+        self.full_private_address.clear();
+        self.show_full_private_address = false;
         self.pq_short_private_address.clear();
         self.pq_short_address_registered = false;
         self.balance_motes = 0;
@@ -344,12 +350,17 @@ impl VeylithApp {
 
     fn apply_snapshot(&mut self, snap: SyncSnapshot) {
         self.clear_pending_confirm();
+        let account_changed = self.active_account.as_deref() != Some(snap.account.as_str());
         self.active_account = Some(snap.account);
+        if account_changed {
+            self.show_full_private_address = false;
+        }
         self.pq_only_mode = snap.pq_only_mode;
         self.pq_short_private_address = snap.pq_short_private_address;
         self.pq_short_address_registered = snap.pq_short_address_registered;
         self.base_fee_motes = snap.base_fee_motes;
         self.private_address = snap.private_address;
+        self.full_private_address = snap.full_private_address;
         self.balance_motes = snap.balance_motes;
         self.public_address = snap.public_address;
         self.public_balance_motes = snap.public_balance_motes;
@@ -454,12 +465,23 @@ impl VeylithApp {
                     }
                     WorkerEvent::PreviewReady(Err(e)) => self.set_status(friendly_error(e), true),
                     WorkerEvent::ShortAddrRegistered(Ok((short_addr, snap))) => {
+                        let confirmed = snap.pq_short_address_registered;
                         self.clear_pending_confirm();
+                        self.show_full_private_address = false;
                         self.apply_snapshot(snap);
-                        self.set_status(
-                            format!("Registered 66-char private address {short_addr}."),
-                            false,
-                        );
+                        if confirmed {
+                            self.set_status(
+                                format!("Registered 66-char private address {short_addr}."),
+                                false,
+                            );
+                        } else {
+                            self.set_status(
+                                format!(
+                                    "Submitted 66-char registration {short_addr}; click Refresh once finalized."
+                                ),
+                                false,
+                            );
+                        }
                     }
                     WorkerEvent::ShortAddrRegistered(Err(e)) => {
                         self.confirm_spend_pass.zeroize();

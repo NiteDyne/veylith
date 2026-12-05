@@ -509,12 +509,18 @@ impl VeylithApp {
                         .add_enabled(!self.busy, egui::Button::new("Get Free Test Coins"))
                         .clicked()
                     {
+                        let before_pub = self.public_balance_motes;
                         self.spawn_task(ctx, "Requesting 100 test VYLT...", move |ctrl| {
                             let res = ctrl
                                 .lock()
                                 .map_err(|_| String::from("Wallet is busy, please try again."))
                                 .and_then(|c| {
                                     c.request_faucet(&acct, 100)?;
+                                    c.wait_for_faucet_credit(
+                                        &acct,
+                                        before_pub,
+                                        std::time::Duration::from_secs(6),
+                                    );
                                     let snap = c.sync_account(&acct)?;
                                     Ok((100, snap))
                                 });
@@ -561,13 +567,48 @@ impl VeylithApp {
                     && self.active_account.is_some()
                     && !self.pq_short_private_address.is_empty()
                     && self.public_balance_motes >= reg_fee;
+                let full_addr = if !self.full_private_address.is_empty() {
+                    self.full_private_address.clone()
+                } else {
+                    addr.clone()
+                };
+                let can_toggle_full = self.pq_short_address_registered || full_addr.len() > 128;
+                let active_copy_addr = if self.show_full_private_address {
+                    full_addr.clone()
+                } else {
+                    addr.clone()
+                };
                 let mut register_clicked = false;
                 nested_frame(pal).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Private Address").size(12.5).color(pal.muted));
+                        let label_text = if self.show_full_private_address {
+                            "Full Private Address"
+                        } else {
+                            "Private Address"
+                        };
+                        ui.label(RichText::new(label_text).size(12.5).color(pal.muted));
                         if ui.small_button("Copy").clicked() {
-                            ctx.copy_text(addr.clone());
-                            self.set_status("Private address copied.", false);
+                            ctx.copy_text(active_copy_addr.clone());
+                            let msg = if self.show_full_private_address {
+                                "Full private address copied."
+                            } else {
+                                "Private address copied."
+                            };
+                            self.set_status(msg, false);
+                        }
+                        if can_toggle_full {
+                            let toggle_label = if self.show_full_private_address {
+                                if self.pq_short_address_registered {
+                                    "Short Address"
+                                } else {
+                                    "Hide Full"
+                                }
+                            } else {
+                                "View Full"
+                            };
+                            if ui.small_button(toggle_label).clicked() {
+                                self.show_full_private_address = !self.show_full_private_address;
+                            }
                         }
                         if show_register_short
                             && ui
@@ -581,16 +622,33 @@ impl VeylithApp {
                         }
                     });
                     ui.add_space(4.0);
-                    let display_addr = format_address_display(&addr);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&display_addr)
-                                .family(FontFamily::Monospace)
-                                .size(11.5)
-                                .color(pal.muted),
-                        )
-                        .wrap(),
-                    );
+                    if self.show_full_private_address {
+                        egui::ScrollArea::vertical()
+                            .id_salt("full_private_addr_scroll")
+                            .max_height(110.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&full_addr)
+                                            .family(FontFamily::Monospace)
+                                            .size(11.0)
+                                            .color(pal.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    } else {
+                        let display_addr = format_address_display(&addr);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&display_addr)
+                                    .family(FontFamily::Monospace)
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
                 if register_clicked {
                     if let Some(acct) = self.active_account.clone() {
@@ -704,6 +762,10 @@ impl VeylithApp {
                             &confirm.account,
                             confirm.fee_motes,
                         )?;
+                        let _ = c.wait_for_pq_address_registered(
+                            &confirm.account,
+                            std::time::Duration::from_secs(8),
+                        );
                         let snap = c.sync_account(&confirm.account)?;
                         Ok((short_addr, snap))
                     });

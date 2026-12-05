@@ -73,6 +73,7 @@ pub struct SyncSnapshot {
     pub pq_only_mode: bool,
     pub base_fee_motes: u64,
     pub private_address: String,
+    pub full_private_address: String,
     pub pq_short_private_address: String,
     pub pq_short_address_registered: bool,
     pub balance_motes: u64,
@@ -461,20 +462,26 @@ impl WalletController {
         } else {
             entry.public_address()?
         };
-        let (private_address, pq_short_private_address, pq_short_address_registered) =
-            if pq_only_mode {
-                let short_id = entry.pq_short_private_address_id()?;
-                let short_addr = format_pq_shielded_address(&short_id);
-                let registered = self.client.is_pq_address_registered(&short_id)?;
-                let display_priv = if registered {
-                    short_addr.clone()
-                } else {
-                    entry.pq_private_address()?
-                };
-                (display_priv, short_addr, registered)
+        let (
+            private_address,
+            full_private_address,
+            pq_short_private_address,
+            pq_short_address_registered,
+        ) = if pq_only_mode {
+            let short_id = entry.pq_short_private_address_id()?;
+            let short_addr = format_pq_shielded_address(&short_id);
+            let full_priv = entry.pq_private_address()?;
+            let registered = self.client.is_pq_address_registered(&short_id)?;
+            let display_priv = if registered {
+                short_addr.clone()
             } else {
-                (entry.formatted_address(), String::new(), false)
+                full_priv.clone()
             };
+            (display_priv, full_priv, short_addr, registered)
+        } else {
+            let addr = entry.formatted_address();
+            (addr.clone(), addr, String::new(), false)
+        };
         let (balance_motes, items) = if pq_only_mode {
             let pq_notes = self.client.fetch_pq_notes()?;
             let scanned = scan_pq_notes(entry, &pq_notes)?;
@@ -552,6 +559,7 @@ impl WalletController {
             pq_only_mode,
             base_fee_motes,
             private_address,
+            full_private_address,
             pq_short_private_address,
             pq_short_address_registered,
             balance_motes,
@@ -617,6 +625,63 @@ impl WalletController {
         let resp = self.client.submit_tx(&tx)?;
         let short_addr = entry.pq_short_private_address()?;
         Ok((short_addr, resp))
+    }
+
+    /// Polls `/api/pq_keys` until `account`'s 66-char PQ address is finalized on-chain or `timeout` elapses.
+    pub fn wait_for_pq_address_registered(
+        &self,
+        account: &str,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| String::from("wallet is locked"))?;
+        let entry = store.get_entry(account)?;
+        let short_id = entry.pq_short_private_address_id()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.client.is_pq_address_registered(&short_id)? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// Polls the account balance until a multi-operator faucet transaction finalizes or `timeout` elapses.
+    pub fn wait_for_faucet_credit(
+        &self,
+        account: &str,
+        before_pub: u64,
+        timeout: std::time::Duration,
+    ) {
+        let Ok(store) = self.store.as_ref().ok_or(()) else {
+            return;
+        };
+        let Ok(entry) = store.get_entry(account) else {
+            return;
+        };
+        let Ok(node_state) = self.client.fetch_state() else {
+            return;
+        };
+        if !node_state.pq_only_mode {
+            return;
+        }
+        let Ok(pub_addr) = entry.pq_public_address() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Ok(acct) = self.client.fetch_transparent_account(&pub_addr) {
+                if acct.balance_motes > before_pub {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
     }
 
     /// Executes an already-confirmed transfer after verifying `auth` and ensuring neither node
@@ -1483,10 +1548,14 @@ mod tests {
         assert_eq!(bob_short.len(), 66);
         assert!(bob_short.starts_with("VYLTZ"));
 
-        // After registration: Bob's sync immediately surfaces his 66-char VYLTZ private address!
+        // After registration: Bob's sync surfaces his 66-char VYLTZ private address while preserving full_private_address.
+        assert!(ctrl
+            .wait_for_pq_address_registered("bob", std::time::Duration::from_secs(2))
+            .expect("wait registered"));
         let b1 = ctrl.sync_account("bob").expect("sync bob 1");
         assert!(b1.pq_short_address_registered);
         assert_eq!(b1.private_address, bob_short);
+        assert!(b1.full_private_address.starts_with("VYLTPQ:"));
 
         // Alice previews and sends privately directly to Bob's 66-char VYLTZ address via ConfirmedTransferRequest.
         let preview = ctrl

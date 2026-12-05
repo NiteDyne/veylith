@@ -1495,6 +1495,120 @@ impl P2pNode {
         self.send_messages_to_known_peers(atts.iter().cloned().map(WireMessage::CheckpointAttest));
     }
 
+    /// Rebroadcasts manifests, transactions, headers, and checkpoint attestations in a single
+    /// batched connection per peer to avoid redundant hybrid PQ handshakes.
+    pub fn rebroadcast_consensus_bundle(
+        &self,
+        manifests: &[BatchManifestEntry],
+        txs: &[VeyTx],
+        headers: &[DagHeader],
+        atts: &[P2pCheckpointAttestation],
+    ) {
+        let mut batch = Vec::with_capacity(
+            manifests
+                .len()
+                .saturating_add(txs.len())
+                .saturating_add(headers.len())
+                .saturating_add(atts.len()),
+        );
+        for (batch_root, tx_digests) in manifests {
+            if !tx_digests.is_empty()
+                && tx_digests.len() <= MAX_BATCH_TX_DIGESTS
+                && compute_batch_root(tx_digests) == *batch_root
+            {
+                batch.push(WireMessage::BatchManifest {
+                    batch_root: *batch_root,
+                    tx_digests: tx_digests.clone(),
+                });
+            }
+        }
+        for tx in txs {
+            batch.push(WireMessage::TxFluff(Box::new(tx.clone())));
+        }
+        for hdr in headers {
+            batch.push(WireMessage::DagHeaderBroadcast(Box::new(hdr.clone())));
+        }
+        for att in atts {
+            batch.push(WireMessage::CheckpointAttest(att.clone()));
+        }
+        if !batch.is_empty() {
+            self.send_messages_to_known_peers(batch);
+        }
+    }
+
+    /// Pre-verifies, records locally, and broadcasts newly produced manifests, headers, and
+    /// checkpoint attestations in one batched connection per peer.
+    pub fn broadcast_consensus_batch(
+        &self,
+        manifests: Vec<BatchManifestEntry>,
+        headers: Vec<DagHeader>,
+        atts: Vec<P2pCheckpointAttestation>,
+    ) {
+        let mut valid_manifests = Vec::new();
+        for (batch_root, tx_digests) in manifests {
+            if !tx_digests.is_empty()
+                && tx_digests.len() <= MAX_BATCH_TX_DIGESTS
+                && compute_batch_root(&tx_digests) == batch_root
+            {
+                valid_manifests.push((manifest_seen_key(batch_root), batch_root, tx_digests));
+            }
+        }
+        let mut valid_headers = Vec::new();
+        for hdr in headers {
+            if let Ok(digest) = PreVerifyGate::preverify_header(&hdr) {
+                valid_headers.push((digest, hdr));
+            }
+        }
+        let mut valid_atts = Vec::new();
+        for att in atts {
+            if let Ok(key) = PreVerifyGate::preverify_checkpoint_attestation(&att) {
+                valid_atts.push((key, att));
+            }
+        }
+        if valid_manifests.is_empty() && valid_headers.is_empty() && valid_atts.is_empty() {
+            return;
+        }
+        let (peers, batch) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let mut msgs = Vec::with_capacity(
+                valid_manifests
+                    .len()
+                    .saturating_add(valid_headers.len())
+                    .saturating_add(valid_atts.len()),
+            );
+            for (seen_key, batch_root, tx_digests) in valid_manifests {
+                if guard.gate.record_seen(seen_key) {
+                    guard.push_manifest(batch_root, tx_digests.clone());
+                    msgs.push(WireMessage::BatchManifest {
+                        batch_root,
+                        tx_digests,
+                    });
+                }
+            }
+            for (digest, hdr) in valid_headers {
+                if guard.gate.record_seen(digest) {
+                    guard.push_header(hdr.clone());
+                    msgs.push(WireMessage::DagHeaderBroadcast(Box::new(hdr)));
+                }
+            }
+            for (key, att) in valid_atts {
+                if guard.gate.record_seen(key) {
+                    guard.push_attestation(att.clone());
+                    msgs.push(WireMessage::CheckpointAttest(att));
+                }
+            }
+            (guard.non_banned_peers(), msgs)
+        };
+        if peers.is_empty() || batch.is_empty() {
+            return;
+        }
+        for peer in &peers {
+            self.sender.relay_wires(peer, batch.clone());
+        }
+    }
+
     /// Returns unique validated checkpoint attestations from `offset`, the updated cursor, and
     /// whether earlier ring-buffered attestations were evicted before `offset`.
     pub fn received_checkpoint_attestations_since_with_cursor(

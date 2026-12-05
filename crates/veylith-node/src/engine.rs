@@ -2105,10 +2105,12 @@ impl NodeEngine {
     ) -> usize {
         const MAX_REMOTE_DIGESTS_PER_SIGNER: usize = 4;
         let local_digest = self.last_signed_checkpoint.as_ref().map(|(d, _)| *d);
-        let max_accept_round = self.next_round.saturating_add(4).min(self.epoch_rounds);
         let mut accepted = 0usize;
         for att in incoming {
-            if att.epoch != self.epoch || att.next_round > max_accept_round {
+            // Accept any valid same-epoch active-committee attestation up to `epoch_rounds`
+            // (still strictly bounded to <= 4 digests per signer) so lagging/restarting peers
+            // do not drop and permanently deduplicate higher-round quorum attestations before catch-up.
+            if att.epoch != self.epoch || att.next_round > self.epoch_rounds {
                 continue;
             }
             if !self.is_active_committee_signer(&att.validator_burn_commitment) {
@@ -7083,18 +7085,12 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                 }
             }
 
-            if !rebroadcast_hdrs.is_empty() {
-                p2p.rebroadcast_headers(&rebroadcast_hdrs);
-            }
-            if !rebroadcast_manifests.is_empty() {
-                p2p.rebroadcast_manifests(&rebroadcast_manifests);
-            }
-            if !rebroadcast_txs.is_empty() {
-                p2p.rebroadcast_txs(&rebroadcast_txs);
-            }
-            if !rebroadcast_atts.is_empty() {
-                p2p.rebroadcast_checkpoint_attestations(&rebroadcast_atts);
-            }
+            p2p.rebroadcast_consensus_bundle(
+                &rebroadcast_manifests,
+                &rebroadcast_txs,
+                &rebroadcast_hdrs,
+                &rebroadcast_atts,
+            );
             if !outgoing_txs.is_empty() {
                 // Broadcast slash proofs directly as well as registering them locally so
                 // Dandelion stem embargo cannot delay equivocation punishment.
@@ -7103,15 +7099,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                     let _ = p2p.submit_local_tx(tx);
                 }
             }
-            for (batch_root, tx_digests) in outgoing_manifests {
-                let _ = p2p.broadcast_manifest(batch_root, tx_digests);
-            }
-            for hdr in outgoing_hdrs {
-                let _ = p2p.broadcast_header(hdr);
-            }
-            for att in outgoing_atts {
-                let _ = p2p.broadcast_checkpoint_attestation(att);
-            }
+            p2p.broadcast_consensus_batch(outgoing_manifests, outgoing_hdrs, outgoing_atts);
             if let Some(ref book_path) = book_path_opt {
                 if last_peer_check.elapsed() >= Duration::from_millis(500) {
                     persist_peer_book_if_changed(book_path, &p2p, &mut last_saved_peers);

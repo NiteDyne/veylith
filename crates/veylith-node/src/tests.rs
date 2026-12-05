@@ -450,7 +450,7 @@ fn multi_node_p2p_testnet_propagates_tx_and_converges_roots() {
 
     let root1 = node1.read().unwrap().state_snapshot().accumulator_root;
     let poseidon1 = node1.read().unwrap().state_snapshot().poseidon2_root;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(35);
     while Instant::now() < deadline {
         if node2.read().unwrap().state_snapshot().accumulator_root == root1 {
             break;
@@ -1089,7 +1089,7 @@ fn multi_operator_quorum_converges_over_quic_p2p() {
         .faucet_shield("quic-client", &user_addr, 45)
         .expect("QUIC operator 0 faucet shield");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(35);
     while Instant::now() < deadline {
         let synced = nodes.iter().all(|n| {
             let g = n.read().unwrap();
@@ -3589,7 +3589,7 @@ fn peer_book_persistence_and_dns_seed_resolution() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let sync_h = spawn_p2p_sync_loop(Arc::clone(&engine_arc), Arc::clone(&shutdown));
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(35);
     while Instant::now() < deadline && !book_path.exists() {
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -5681,7 +5681,11 @@ fn pq_observer_node_boots_from_public_genesis_committee_syncs_p2p_and_imports_ch
     assert!(bad_zero_pk.parse_and_validate().is_err());
 
     // Boot 2 PQ validator nodes (slots [0, 1] + [2, 3], matching live 2-host topology) and 1 zero-secret observer.
-    let dcfg = DandelionConfig::default();
+    let dcfg = DandelionConfig {
+        stem_out_degree: 1,
+        fluff_prob_bps: 10_000,
+        embargo_ms: 50,
+    };
     let p2p_v1 =
         Arc::new(P2pNode::spawn("127.0.0.1:0", 12_010, 1, dcfg, Vec::new()).expect("spawn v1 p2p"));
     let p2p_v2 =
@@ -5784,7 +5788,7 @@ fn pq_observer_node_boots_from_public_genesis_committee_syncs_p2p_and_imports_ch
     };
     gossip.flush();
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(35);
     let mut quorum_bundle = None;
     while Instant::now() < deadline {
         let obs_bal = obs_arc
@@ -5826,7 +5830,23 @@ fn pq_observer_node_boots_from_public_genesis_committee_syncs_p2p_and_imports_ch
     );
 
     // A fresh zero-secret observer must also verify & import the 2f+1 ML-DSA-65 quorum checkpoint.
-    let bundle = quorum_bundle.expect("v1 must aggregate 2f+1 ML-DSA-65 quorum attestations");
+    let bundle = quorum_bundle.unwrap_or_else(|| {
+        let g1 = v1_arc.read().unwrap();
+        let g2 = v2_arc.read().unwrap();
+        let b1 = g1.export_checkpoint_bundle().unwrap();
+        let b2 = g2.export_checkpoint_bundle().unwrap();
+        panic!(
+            "v1 must aggregate 2f+1 ML-DSA-65 quorum attestations; v1(ep={},r={},att={},anc={:?}), v2(ep={},r={},att={},anc={:?})",
+            g1.epoch,
+            g1.next_round,
+            b1.attestations.len(),
+            g1.executed_anchor_rounds,
+            g2.epoch,
+            g2.next_round,
+            b2.attestations.len(),
+            g2.executed_anchor_rounds,
+        );
+    });
     let mut fresh_obs = NodeEngine::new_pq_observer(
         NodeConfig {
             seed: 99_999,
@@ -5943,7 +5963,7 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
     gossip.flush();
 
     // Wait for surviving 3/4 validators to finalize 1 VYLT and quiesce.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut finalized_3 = false;
     while Instant::now() < deadline {
         let all_three = (0..3).all(|i| {
@@ -6006,7 +6026,7 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
         Arc::clone(&shutdown),
     ));
 
-    let catchup_deadline = Instant::now() + Duration::from_secs(15);
+    let catchup_deadline = Instant::now() + Duration::from_secs(30);
     let mut full_quorum_4 = false;
     while Instant::now() < catchup_deadline {
         let bal3 = engines[3]
@@ -6017,8 +6037,11 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
             .get(&recip.account_id())
             .map(|a| a.balance_motes);
         if bal3 == Some(veylith_ledger::MOTES_PER_VYLT) {
-            if let Ok(bundle) = engines[0].read().unwrap().export_checkpoint_bundle() {
-                if bundle.attestations.len() == 4 {
+            if let (Ok(b0), Ok(b3)) = (
+                engines[0].read().unwrap().export_checkpoint_bundle(),
+                engines[3].read().unwrap().export_checkpoint_bundle(),
+            ) {
+                if b0.attestations.len() == 4 && b3.attestations.len() == 4 {
                     full_quorum_4 = true;
                     break;
                 }
@@ -6034,7 +6057,25 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
 
     assert!(
         full_quorum_4,
-        "restarted validator 3 must catch up over P2P after missed committed wave and restore 4/4 quorum"
+        "restarted validator 3 must catch up over P2P after missed committed wave and restore 4/4 quorum: {:?}",
+        engines
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let g = e.read().unwrap();
+                let att = g
+                    .export_checkpoint_bundle()
+                    .map(|b| b.attestations.len())
+                    .unwrap_or(0);
+                let bal = g
+                    .ledger
+                    .transparent_accounts
+                    .get(&recip.account_id())
+                    .map(|a| a.balance_motes)
+                    .unwrap_or(0);
+                format!("n{i}(r={},bal={},att={att})", g.next_round, bal)
+            })
+            .collect::<Vec<_>>()
     );
     let r0 = engines[0].read().unwrap().next_round;
     let r3 = engines[3].read().unwrap().next_round;

@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "bsc-forensics"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -3458,7 +3458,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veylith-consensus"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "rand_core 0.6.4",
  "serde",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-crypto"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-desktop"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "eframe",
  "rand_core 0.6.4",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-explorer"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-ledger"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-net"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-node"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-prover"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "blake3",
  "p3-air",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-sim"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
@@ -3600,7 +3600,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-storage"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "redb",
  "serde",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "veylith-wallet"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "blake3",
  "curve25519-dalek",
