@@ -58,8 +58,8 @@ jobs:
             cp "target/release/$bin" "dist/stage/$bin"
             chmod +x "dist/stage/$bin"
           done
-          cp scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh LICENSE-APACHE LICENSE-MIT dist/stage/
-          chmod +x dist/stage/start-alpha-testnet.sh dist/stage/stop-alpha-testnet.sh
+          cp scripts/connect-public-testnet.sh scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh LICENSE-APACHE LICENSE-MIT dist/stage/
+          chmod +x dist/stage/connect-public-testnet.sh dist/stage/start-alpha-testnet.sh dist/stage/stop-alpha-testnet.sh
           cat <<'EOF' > dist/stage/QUICKSTART.txt
           Veylith Alpha Testnet (Linux x86_64 Prebuilt Bundle)
           ====================================================
@@ -77,13 +77,22 @@ jobs:
           - veylith-wallet        : CLI wallet and transaction builder
           - veylith-sim           : Deterministic protocol and proof simulator
           - bsc-forensics         : Read-only BSC snapshot forensics and proof builder
-          - start-alpha-testnet.sh / stop-alpha-testnet.sh : Launch & stop local 2-node testnet
+          - connect-public-testnet.sh : Launch veylith-desktop connected to the live Public Alpha Testnet (http://168.110.26.247:8787)
+          - start-alpha-testnet.sh / stop-alpha-testnet.sh : Launch & stop isolated local 2-node testnet
+          - LICENSE-APACHE / LICENSE-MIT : Dual license texts (MIT OR Apache-2.0)
+
+          Live Public Alpha Testnet (PQ-Only)
+          -----------------------------------
+          - Block Explorer : http://168.110.26.247:8080/
+          - Node 1 RPC     : http://168.110.26.247:8787 (faucet enabled, default wallet endpoint)
+          - Node 2 RPC     : http://168.110.39.188:8787
+          - Faucet Pubkey  : VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC
 
           Quickstart
           ----------
           1. Verify SHA-256 of this archive against its .sha256 file.
-          2. Run ./start-alpha-testnet.sh to launch 2 local validators, explorer, and wallet GUI.
-          3. Run ./stop-alpha-testnet.sh when finished.
+          2. Run ./connect-public-testnet.sh to open veylith-desktop on the live Public Alpha Testnet and claim test VYLT.
+          3. Or run ./start-alpha-testnet.sh to launch an isolated local 2-node testnet, explorer, and wallet GUI (stop with ./stop-alpha-testnet.sh).
           EOF
           ARCHIVE="veylith-${RELEASE_TAG}-linux-x86_64.tar.gz"
           tar -C dist/stage -czf "dist/$ARCHIVE" .
@@ -165,12 +174,25 @@ jobs:
           case "$TAG" in
             *-alpha*|*-beta*|*-rc*) PRERELEASE_FLAG="--prerelease" ;;
           esac
+          cat <<'EOF' > release-notes.md
+          ### Live Public Alpha Testnet (PQ-Only)
+
+          - **Block Explorer:** http://168.110.26.247:8080/
+          - **Node 1 RPC + Faucet (Desktop / CLI Wallet):** http://168.110.26.247:8787
+          - **Node 2 RPC:** http://168.110.39.188:8787
+          - **Faucet Pubkey (`--faucet-pubkey`):** `VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC`
+          - **Quick Connect:** Extract the bundle and run `connect-public-testnet.bat` (Windows) or `./connect-public-testnet.sh` (Linux), or run `veylith-desktop --node http://168.110.26.247:8787`.
+
+          Testnet VYLT has zero monetary value. Public alpha endpoints currently use plaintext HTTP on raw IP addresses until TLS certificates are provisioned; never reuse real passphrases or keys.
+          EOF
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GH_REPO" --notes-file release-notes.md
             gh release upload "$TAG" dist/* --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" dist/* \
               --repo "$GH_REPO" \
               --title "Veylith $TAG" \
+              --notes-file release-notes.md \
               --generate-notes \
               $PRERELEASE_FLAG
           fi

@@ -7,6 +7,37 @@ Experimental Layer-1 blockchain prototype in Rust running in post-quantum suite-
 
 ---
 
+## Live Public Alpha Testnet (PQ-Only)
+
+A live 2-host, 4-validator-slot PQ-only (`pq_only_mode = true`) alpha testnet is online for wallet and explorer testing:
+
+| Service | Endpoint | Notes |
+| :--- | :--- | :--- |
+| Block Explorer | `http://168.110.26.247:8080/` | Read-only live chain state, notes, and disclosure verifier |
+| Node 1 RPC + Faucet | `http://168.110.26.247:8787` | Validator slots 0-1, faucet enabled, default wallet target |
+| Node 2 RPC | `http://168.110.39.188:8787` | Validator slots 2-3 |
+| P2P Seeds (`--tcp-peer`) | `168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43`<br>`168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40` | Hybrid PQ TCP v3 P2P seeds |
+| Faucet Pubkey (`--faucet-pubkey`) | `VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC` | Suite-v2 `ML-DSA-65` testnet faucet account |
+
+> **Alpha Transport Notice:** The current public alpha endpoints use plaintext HTTP on raw IP addresses until TLS domain certificates are provisioned. Testnet VYLT has zero monetary value; never reuse real passphrases or keys.
+
+### Connect Desktop or CLI Wallet to the Public Testnet
+
+```powershell
+# Desktop GUI wallet (or run connect-public-testnet.bat / ./connect-public-testnet.sh from a release bundle):
+cargo run -p veylith-desktop -- --node http://168.110.26.247:8787 --wallet ./public-testnet-wallet.enc.json
+
+# CLI wallet:
+$env:VEYLITH_WALLET_PASSWORD = "throwaway-testnet-passphrase"
+cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 keygen --name alice
+cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 faucet --to alice --amount 10
+cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 balance --name alice
+```
+
+Permissionless external sync/observer nodes against the public testnet require a public-only genesis committee config and `--observer` CLI mode (tracked in [ROADMAP.md](ROADMAP.md)); until that lands, run an isolated local 2-node testnet below to test full-node operation.
+
+---
+
 ## Build, Test & Run From Source
 
 Requires Rust (`rustc 1.96.0` verified in workspace):
@@ -95,7 +126,7 @@ quint verify specs/veil_stake.qnt --max-steps=6
 | `crates/veylith-explorer` | Read-only TTL-cached block explorer proxying chain state, paginated notes, `/api/account`, `/api/tx`, and full-recipient disclosure verification |
 | `crates/veylith-sim` | Deterministic protocol suite, `28`-vector adversarial suite (`ML-DSA-65` consensus, `VeyNote v2` STARK inflation/forgery, cross-suite replay, classical sunset), throughput benchmarks, `128`-bit STARK/FCMP runners, `5,900`-mutation fuzz harness, and interactive 3D network / `VeyDAG` visualizer (`--serve`) |
 | `tools/bsc-forensics` | Offline BSC archive indexer, `eth_getLogs` RPC fetcher, deterministic Hamilton apportionment, and `RestitutionVault` Merkle proof builder |
-| `scripts/` | Local testnet launchers (`start-alpha-testnet.sh`, `stop-alpha-testnet.sh`, `start-alpha-testnet.bat`, `stop-alpha-testnet.bat`), simulator visualizer launcher (`start-sim-visualizer.bat`), and local Windows release packager (`package-win64.ps1`) |
+| `scripts/` | Public testnet wallet launchers (`connect-public-testnet.sh`, `connect-public-testnet.bat`), local 2-node testnet launchers (`start-alpha-testnet.sh`, `stop-alpha-testnet.sh`, `start-alpha-testnet.bat`, `stop-alpha-testnet.bat`), simulator visualizer launcher (`start-sim-visualizer.bat`), and local Windows release packager (`package-win64.ps1`) |
 | `specs/` | Quint formal specifications (`veydag.qnt`, `veil_stake.qnt`) |
 | `.github/workflows/` | GitHub Actions Linux and Windows CI (`ci.yml`) and release packaging (`release.yml`) |
 | [`ROADMAP.md`](ROADMAP.md) | Baseline status, exchange contract, completed Gate 0 and Milestone 1-2 local work, and open external gates |
@@ -130,7 +161,9 @@ Building from source above is recommended. Prebuilt Linux (`veylith-<tag>-linux-
    # Windows
    certutil -hashfile veylith-<tag>-win64.zip SHA256
    ```
-2. Extract all files into an isolated folder and run `./start-alpha-testnet.sh` (Linux) or `start-alpha-testnet.bat` (Windows) to launch two local validators on `127.0.0.1:8787`/`8788`, the local explorer at `http://127.0.0.1:8080`, and `veylith-desktop`. Run `./stop-alpha-testnet.sh` or `stop-alpha-testnet.bat` to stop them.
+2. Extract all files into an isolated folder:
+   - To connect the GUI wallet directly to the **Live Public Alpha Testnet** (`http://168.110.26.247:8787`), run `./connect-public-testnet.sh` (Linux) or `connect-public-testnet.bat` (Windows).
+   - To run an isolated **Local 2-Node Testnet** on `127.0.0.1:8787`/`8788`, explorer at `http://127.0.0.1:8080`, and `veylith-desktop`, run `./start-alpha-testnet.sh` (Linux) or `start-alpha-testnet.bat` (Windows), and stop it with `./stop-alpha-testnet.sh` or `stop-alpha-testnet.bat`.
 3. Testnet VYLT has zero monetary value; never reuse real passwords or keys.
 
 ---

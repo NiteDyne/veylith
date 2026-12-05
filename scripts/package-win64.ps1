@@ -74,6 +74,7 @@ try {
         Copy-Item -Force $srcBin (Join-Path $stagePath $bin)
     }
 
+    Copy-Item -Force (Join-Path $repoRoot "scripts\connect-public-testnet.bat") (Join-Path $stagePath "connect-public-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-alpha-testnet.bat") (Join-Path $stagePath "start-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\stop-alpha-testnet.bat") (Join-Path $stagePath "stop-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-sim-visualizer.bat") (Join-Path $stagePath "start-sim-visualizer.bat")
@@ -97,14 +98,23 @@ Included Files
 - veylith-wallet.exe     : CLI wallet and transaction builder
 - veylith-sim.exe        : Deterministic protocol, proof, and 3D network simulator (--serve 127.0.0.1:8790)
 - bsc-forensics.exe      : Read-only BSC snapshot forensics and proof builder
-- start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop local 2-node testnet
+- connect-public-testnet.bat : Launch veylith-desktop connected to the live Public Alpha Testnet (http://168.110.26.247:8787)
+- start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop isolated local 2-node testnet
 - start-sim-visualizer.bat : Launch 3D network and VeyDAG visualizer (http://127.0.0.1:8790)
+- LICENSE-APACHE / LICENSE-MIT : Dual license texts (MIT OR Apache-2.0)
+
+Live Public Alpha Testnet (PQ-Only)
+-----------------------------------
+- Block Explorer : http://168.110.26.247:8080/
+- Node 1 RPC     : http://168.110.26.247:8787 (faucet enabled, default wallet endpoint)
+- Node 2 RPC     : http://168.110.39.188:8787
+- Faucet Pubkey  : VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC
 
 Quickstart
 ----------
 1. Verify SHA-256 of this archive against its .sha256 file.
-2. Run start-alpha-testnet.bat to launch 2 local validators, explorer, and wallet GUI.
-3. Run stop-alpha-testnet.bat when finished.
+2. Run connect-public-testnet.bat to open veylith-desktop on the live Public Alpha Testnet and claim test VYLT.
+3. Or run start-alpha-testnet.bat to launch an isolated local 2-node testnet, explorer, and wallet GUI (stop with stop-alpha-testnet.bat).
 4. Run start-sim-visualizer.bat to launch the interactive 3D network and VeyDAG simulator.
 '@
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
