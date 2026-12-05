@@ -1331,6 +1331,22 @@ fn run_attacks(rng: &mut DeterministicRng) {
             .map(|(_, h)| h.clone())
             .collect();
         let mut withheld_for_a = Vec::new();
+        if deliver_manifests_to_a {
+            let (u_m_b, u_txs_b) = b.uncommitted_manifests_and_txs();
+            if !u_txs_b.is_empty() {
+                a.apply_external_gossip_batch(u_txs_b);
+            }
+            if !u_m_b.is_empty() {
+                a.apply_remote_manifests(u_m_b);
+            }
+            let (u_m_a, u_txs_a) = a.uncommitted_manifests_and_txs();
+            if !u_txs_a.is_empty() {
+                b.apply_external_gossip_batch(u_txs_a);
+            }
+            if !u_m_a.is_empty() {
+                b.apply_remote_manifests(u_m_a);
+            }
+        }
         for _ in 0..waves {
             if to_a.is_empty() && to_b.is_empty() {
                 break;
@@ -1574,7 +1590,10 @@ fn run_attacks(rng: &mut DeterministicRng) {
         node_b.apply_remote_manifests(u_m_a);
     }
     if !flush_a.is_empty() {
-        let _ = node_b.apply_remote_headers(flush_a);
+        let (_, _, m_b2, _) = node_b.apply_remote_headers(flush_a);
+        if !m_b2.is_empty() {
+            node_a.apply_remote_manifests(m_b2);
+        }
     }
     let _ = relay_pair(&mut node_a, &mut node_b, 8, true);
 

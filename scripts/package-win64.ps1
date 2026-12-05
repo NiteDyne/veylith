@@ -105,16 +105,18 @@ Included Files
 - public-alpha-testnet-genesis.json : Public-only PQ genesis committee for permissionless --observer sync nodes
 - LICENSE-APACHE / LICENSE-MIT : Dual license texts (MIT OR Apache-2.0)
 
-Live Public Alpha Testnet (PQ-Only)
------------------------------------
+Live Public Alpha Testnet (PQ-Only, 4 Hosts / 4 Validators, f = 1)
+------------------------------------------------------------------
 - Block Explorer : http://168.110.26.247:8080/
-- Node 1 RPC     : http://168.110.26.247:8787 (faucet enabled, default wallet endpoint)
-- Node 2 RPC     : http://168.110.39.188:8787
+- Node 1 RPC     : http://168.110.26.247:8787 (slot 0, faucet enabled, default wallet endpoint)
+- Node 2 RPC     : http://168.110.39.188:8787 (slot 1)
+- Node 3 RPC     : http://129.203.148.246:8787 (slot 2)
+- Node 4 RPC     : http://193.123.165.151:8787 (slot 3)
 - Faucet Pubkey  : VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC
 
 External Observer / Sync Node
 -----------------------------
-veylith-node.exe --mode testnet --observer --genesis-committee .\public-alpha-testnet-genesis.json --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 --data-dir .\veylith-observer-data
+veylith-node.exe --mode testnet --observer --genesis-committee .\public-alpha-testnet-genesis.json --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 --tcp-peer 129.203.148.246:9001:3828aa93f1075536ca3ca4d4697db886e71bd74fc0f0d94f0ee6a2bea796fe65 --tcp-peer 193.123.165.151:9001:76a9af45694623e8aecde9eaa612a6af005eba2350e9786aba9c40790e28076e --data-dir .\veylith-observer-data
 
 Quickstart
 ----------

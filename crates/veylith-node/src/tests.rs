@@ -4100,6 +4100,37 @@ fn multi_operator_four_nodes_aggregate_quorum_checkpoint_for_fifth_node_sync() {
         std::thread::sleep(Duration::from_millis(40));
     }
 
+    // Verify idle quiescence after the tx settles: under bounded wave confirmation, validators
+    // must stabilize at <= 12 within epoch 1 rather than racing through empty rounds.
+    if quorum_bundle.is_some() {
+        let quiesce_deadline = Instant::now() + Duration::from_secs(3);
+        let mut last_round = engines[0].read().expect("lock 0").next_round;
+        let mut stable_ticks = 0usize;
+        while Instant::now() < quiesce_deadline && stable_ticks < 3 {
+            std::thread::sleep(Duration::from_millis(150));
+            let cur = {
+                let g0 = engines[0].read().expect("lock 0");
+                (g0.epoch, g0.next_round)
+            };
+            assert!(
+                cur.0 == 1 && cur.1 <= 12,
+                "idle validators must quiesce after tx finality without empty-round runaway (epoch={}, next_round={})",
+                cur.0,
+                cur.1
+            );
+            if cur.1 == last_round {
+                stable_ticks += 1;
+            } else {
+                last_round = cur.1;
+                stable_ticks = 0;
+            }
+        }
+        assert!(
+            stable_ticks >= 3,
+            "idle validators failed to reach round quiescence within 3s (last_round={last_round})"
+        );
+    }
+
     shutdown.store(true, Ordering::Release);
     for h in loops {
         let _ = h.join();

@@ -3563,8 +3563,44 @@ impl NodeEngine {
         }
         if stored > 0 {
             let _ = self.execute_committed_anchors_and_checkpoint();
+            if self.validator_slots.is_some()
+                && !self.is_epoch_sealed()
+                && self.has_unapplied_local_work()
+            {
+                let target = self.next_wave_cert_round(self.next_round);
+                self.confirm_until_round = self.confirm_until_round.max(target);
+            }
         }
         stored
+    }
+
+    fn next_wave_cert_round(&self, round: u64) -> u64 {
+        let cap = self.epoch_rounds.saturating_sub(1);
+        ((round / veylith_consensus::WAVE_ROUNDS) + 1)
+            .saturating_mul(veylith_consensus::WAVE_ROUNDS)
+            .saturating_add(2)
+            .min(cap)
+    }
+
+    fn has_unapplied_local_work(&self) -> bool {
+        if !self.mempool_digests.is_empty() {
+            return true;
+        }
+        self.dag.headers.values().any(|h| {
+            h.tx_batch_root != empty_batch_root(h.epoch, h.round)
+                && !self.executed_headers.contains(&h.digest())
+                && !self.is_burn_slashed_locally(&h.author_burn_commitment)
+                && self.is_header_locally_available(h)
+                && self
+                    .batch_manifests
+                    .get(&h.tx_batch_root)
+                    .is_some_and(|ds| {
+                        ds.iter().any(|d| {
+                            !self.applied_tx_digests.contains(d)
+                                && !self.discarded_tx_digests.contains(d)
+                        })
+                    })
+        })
     }
 
     fn execute_committed_anchors_and_checkpoint(&mut self) -> Result<usize, String> {
@@ -4711,19 +4747,19 @@ impl NodeEngine {
             } else {
                 self.peek_mempool_batch()
             };
-            let cap = self.epoch_rounds.saturating_sub(1);
             match self.propose_next_round_if_ready_with_manifest(&batch)? {
                 Some((round, hdrs, manifest_opt)) => {
                     if manifest_opt.is_some() && !batch.is_empty() {
                         self.remove_mempool_digests(&batch);
                     }
-                    self.confirm_until_round = self.confirm_until_round.max((round + 4).min(cap));
+                    let target = self.next_wave_cert_round(round);
+                    self.confirm_until_round = self.confirm_until_round.max(target);
                     let manifests = manifest_opt.into_iter().collect();
                     Ok((round, hdrs, manifests))
                 }
                 None => {
-                    self.confirm_until_round =
-                        self.confirm_until_round.max((self.next_round + 4).min(cap));
+                    let target = self.next_wave_cert_round(self.next_round);
+                    self.confirm_until_round = self.confirm_until_round.max(target);
                     Ok((self.next_round.saturating_sub(1), Vec::new(), Vec::new()))
                 }
             }
@@ -4831,36 +4867,59 @@ impl NodeEngine {
             Self::push_bounded_pending_header(&mut self.pending_remote_headers, hdr);
         }
 
+        let _ = self.execute_committed_anchors_and_checkpoint();
+
         if let Some(r) = max_seen_round {
             if r > 0 {
-                self.confirm_until_round = self.confirm_until_round.max((r + 2).min(cap));
+                // Catch up to peers' current round without extending past it on empty headers;
+                // only unexecuted non-empty headers extend the wave-confirmation horizon.
+                self.confirm_until_round = self.confirm_until_round.max(r.min(cap));
             }
         }
         if let Some(r) = max_non_empty_round {
-            self.confirm_until_round = self.confirm_until_round.max((r + 4).min(cap));
+            let target = self.next_wave_cert_round(r);
+            self.confirm_until_round = self.confirm_until_round.max(target);
         }
 
         let mut emitted = Vec::new();
         let mut emitted_manifests = Vec::new();
         if self.validator_slots.is_some() {
-            while self.next_round <= self.confirm_until_round && self.next_round < self.epoch_rounds
-            {
-                let batch = self.peek_mempool_batch();
-                match self.propose_next_round_if_ready_with_manifest(&batch) {
-                    Ok(Some((_, hdrs, manifest_opt))) => {
-                        if manifest_opt.is_some() && !batch.is_empty() {
-                            self.remove_mempool_digests(&batch);
+            for _ in 0..2 {
+                while self.next_round <= self.confirm_until_round
+                    && self.next_round < self.epoch_rounds
+                {
+                    let batch = self.peek_mempool_batch();
+                    match self.propose_next_round_if_ready_with_manifest(&batch) {
+                        Ok(Some((_, hdrs, manifest_opt))) => {
+                            if manifest_opt.is_some() && !batch.is_empty() {
+                                self.remove_mempool_digests(&batch);
+                            }
+                            emitted.extend(hdrs);
+                            if let Some(m) = manifest_opt {
+                                emitted_manifests.push(m);
+                            }
                         }
-                        emitted.extend(hdrs);
-                        if let Some(m) = manifest_opt {
-                            emitted_manifests.push(m);
-                        }
+                        _ => break,
                     }
-                    _ => break,
                 }
+                let _ = self.execute_committed_anchors_and_checkpoint();
+                // If an earlier wave anchor was skipped under async delivery while a mempool tx or
+                // a locally-available non-empty header still carries an unapplied tx, extend by one
+                // wave so it commits, then return to full quiescence once every tx is settled.
+                if !self.is_epoch_sealed()
+                    && self.has_unapplied_local_work()
+                    && self.next_round > self.confirm_until_round
+                    && self.next_round < self.epoch_rounds
+                {
+                    let target = self.next_wave_cert_round(self.next_round);
+                    if target > self.confirm_until_round {
+                        self.confirm_until_round = target;
+                        continue;
+                    }
+                }
+                break;
             }
         }
-        let _ = self.execute_committed_anchors_and_checkpoint();
         if inserted > 0 && emitted.is_empty() {
             let _ = self.persist_consensus_checkpoint();
         }
@@ -5567,9 +5626,8 @@ impl NodeEngine {
                     gossip.manifests = manifests;
                 }
             } else {
-                let cap = self.epoch_rounds.saturating_sub(1);
-                self.confirm_until_round =
-                    self.confirm_until_round.max((self.next_round + 4).min(cap));
+                let target = self.next_wave_cert_round(self.next_round);
+                self.confirm_until_round = self.confirm_until_round.max(target);
                 let batch = self.peek_mempool_batch();
                 if !batch.is_empty() {
                     if let Ok(Some((_, hdrs, manifest_opt))) =
