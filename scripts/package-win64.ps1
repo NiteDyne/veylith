@@ -77,6 +77,8 @@ try {
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-alpha-testnet.bat") (Join-Path $stagePath "start-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\stop-alpha-testnet.bat") (Join-Path $stagePath "stop-alpha-testnet.bat")
     Copy-Item -Force (Join-Path $repoRoot "scripts\start-sim-visualizer.bat") (Join-Path $stagePath "start-sim-visualizer.bat")
+    Copy-Item -Force (Join-Path $repoRoot "LICENSE-APACHE") (Join-Path $stagePath "LICENSE-APACHE")
+    Copy-Item -Force (Join-Path $repoRoot "LICENSE-MIT") (Join-Path $stagePath "LICENSE-MIT")
 
     $quickstart = @'
 Veylith Alpha Testnet (Windows Prebuilt Bundle)

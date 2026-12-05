@@ -58,7 +58,7 @@ jobs:
             cp "target/release/$bin" "dist/stage/$bin"
             chmod +x "dist/stage/$bin"
           done
-          cp scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh dist/stage/
+          cp scripts/start-alpha-testnet.sh scripts/stop-alpha-testnet.sh LICENSE-APACHE LICENSE-MIT dist/stage/
           chmod +x dist/stage/start-alpha-testnet.sh dist/stage/stop-alpha-testnet.sh
           cat <<'EOF' > dist/stage/QUICKSTART.txt
           Veylith Alpha Testnet (Linux x86_64 Prebuilt Bundle)
