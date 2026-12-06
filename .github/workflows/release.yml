@@ -184,13 +184,14 @@ jobs:
           cat <<'EOF' > release-notes.md
           ### Live Public Alpha Testnet (PQ-Only, 4 Hosts / 4 Validators, f = 1)
 
-          - **Block Explorer:** http://168.110.26.247:8080/
-          - **Node 1 RPC + Faucet (Slot 0, Desktop / CLI Wallet):** http://168.110.26.247:8787
-          - **Node 2 RPC (Slot 1):** http://168.110.39.188:8787
-          - **Node 3 RPC (Slot 2):** http://129.203.148.246:8787
-          - **Node 4 RPC (Slot 3):** http://193.123.165.151:8787
+          - **Block Explorer:** https://explorer.veylith.dev/
+          - **Primary RPC + Faucet (Slot 0, Desktop / CLI Wallet):** https://rpc.veylith.dev:8787 (TLS 1.3 `X25519MLKEM768`)
+          - **Node 1 RPC (Slot 0):** https://node1.veylith.dev:8787
+          - **Node 2 RPC (Slot 1):** https://node2.veylith.dev:8787
+          - **Node 3 RPC (Slot 2):** https://node3.veylith.dev:8787
+          - **Node 4 RPC (Slot 3):** https://node4.veylith.dev:8787
           - **Faucet Pubkey (`--faucet-pubkey`):** `VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC`
-          - **Quick Connect:** Extract the bundle and run `connect-public-testnet.bat` (Windows) or `./connect-public-testnet.sh` (Linux), or run `veylith-desktop --node http://168.110.26.247:8787`.
+          - **Quick Connect:** Extract the bundle and run `connect-public-testnet.bat` (Windows) or `./connect-public-testnet.sh` (Linux), or run `veylith-desktop --node https://rpc.veylith.dev:8787`.
           - **External Observer / Sync Node:**
             ```bash
             ./veylith-node --mode testnet --observer \
@@ -202,7 +203,7 @@ jobs:
               --data-dir ./veylith-observer-data
             ```
 
-          Testnet VYLT has zero monetary value. Public alpha endpoints currently use plaintext HTTP on raw IP addresses until TLS certificates are provisioned; never reuse real passphrases or keys.
+          Testnet VYLT has zero monetary value. Public alpha RPC and Explorer endpoints serve native pure-Rust TLS 1.3 (`X25519MLKEM768`, ECDSA P-384); never reuse real passphrases or keys.
           EOF
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GH_REPO" --notes-file release-notes.md
