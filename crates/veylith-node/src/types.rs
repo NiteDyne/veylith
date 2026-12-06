@@ -191,6 +191,8 @@ pub struct NodeStateResponse {
     #[serde(default)]
     pub total_minted_rewards_motes: u64,
     #[serde(default)]
+    pub validator_rewards_pool_motes: u64,
+    #[serde(default)]
     pub validator_tips_motes: u64,
     #[serde(default)]
     pub slash_burned_motes: u64,
@@ -248,6 +250,8 @@ pub struct CheckpointStateSummary {
     pub executed_headers_root: [u8; 32],
     #[serde(default)]
     pub executed_anchor_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_participation: Vec<([u8; 32], u64)>,
     #[serde(default)]
     pub last_wave_cert: Option<WaveCertSummary>,
 }

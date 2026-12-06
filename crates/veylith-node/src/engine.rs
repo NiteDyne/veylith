@@ -216,6 +216,8 @@ struct PersistedConsensusState {
     executed_anchor_count: usize,
     #[serde(default)]
     executed_anchor_rounds: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoint_prior_participation: Vec<([u8; 32], u64)>,
     batch_manifests: Vec<BatchManifestEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_txs: Vec<VeyTx>,
@@ -421,6 +423,7 @@ impl BootstrappedChain {
             state.executed_headers.clear();
             state.executed_anchor_count = 0;
             state.executed_anchor_rounds.clear();
+            state.checkpoint_prior_participation.clear();
             state.round_log.clear();
 
             let loaded_rounds = store
@@ -974,6 +977,8 @@ pub struct NodeEngine {
     executed_headers: HashSet<[u8; 32]>,
     pub(crate) executed_anchor_rounds: BTreeSet<u64>,
     pub(crate) executed_anchor_count: usize,
+    checkpoint_prior_participation: BTreeMap<[u8; 32], u64>,
+    executed_author_rounds: BTreeMap<[u8; 32], BTreeSet<u64>>,
     last_wave_cert: Option<WaveCertSummary>,
     onion_key: OnionKeypair,
     onion_tag_order: VecDeque<[u8; 32]>,
@@ -1550,6 +1555,8 @@ impl NodeEngine {
             executed_headers: HashSet::new(),
             executed_anchor_rounds: BTreeSet::new(),
             executed_anchor_count: 0,
+            checkpoint_prior_participation: BTreeMap::new(),
+            executed_author_rounds: BTreeMap::new(),
             last_wave_cert: None,
             onion_key,
             onion_tag_order: VecDeque::new(),
@@ -1599,6 +1606,9 @@ impl NodeEngine {
             engine.executed_headers = st.executed_headers.into_iter().collect();
             engine.executed_anchor_rounds = st.executed_anchor_rounds.into_iter().collect();
             engine.executed_anchor_count = engine.executed_anchor_rounds.len();
+            engine.checkpoint_prior_participation =
+                st.checkpoint_prior_participation.into_iter().collect();
+            engine.rebuild_executed_author_rounds();
             engine.last_wave_cert = st.last_wave_cert;
             engine.faucet_next_nonce = st.faucet_next_nonce;
             engine.round_log = st.round_log;
@@ -1977,6 +1987,7 @@ impl NodeEngine {
             burned_fees_motes: snapshot.burned_fees_motes,
             executed_headers_root: Self::compute_executed_headers_root(&self.executed_headers),
             executed_anchor_count: self.executed_anchor_count,
+            epoch_participation: self.compute_epoch_participation(),
             last_wave_cert: self.last_wave_cert.clone(),
         };
         const MAX_FRONTIER_EXTEND_ROUNDS: u64 = 18;
@@ -2891,6 +2902,58 @@ impl NodeEngine {
                 bundle.summary.executed_anchor_count
             ));
         }
+        let mut imported_frontier_rounds: BTreeMap<[u8; 32], BTreeSet<u64>> = BTreeMap::new();
+        for hdr in dag.all_headers() {
+            if hdr.epoch == bundle.summary.epoch
+                && hdr.round < bundle.summary.epoch_rounds
+                && imported_executed_headers.contains(&hdr.digest())
+            {
+                imported_frontier_rounds
+                    .entry(hdr.author_burn_commitment)
+                    .or_default()
+                    .insert(hdr.round);
+            }
+        }
+        if bundle.frontier_start_round > 0
+            && !imported_executed_headers.is_empty()
+            && bundle.summary.epoch_participation.is_empty()
+        {
+            return Err(String::from(
+                "pruned checkpoint missing attested epoch_participation counts",
+            ));
+        }
+        let mut imported_prior_participation: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut seen_part_authors = HashSet::new();
+        for &(burn, total_rounds) in &bundle.summary.epoch_participation {
+            if !seen_part_authors.insert(burn) {
+                return Err(String::from(
+                    "checkpoint epoch_participation contains duplicate validator entries",
+                ));
+            }
+            if total_rounds > bundle.summary.epoch_rounds {
+                return Err(format!(
+                    "checkpoint epoch_participation rounds {total_rounds} exceeds epoch_rounds {}",
+                    bundle.summary.epoch_rounds
+                ));
+            }
+            let frontier_cnt = imported_frontier_rounds
+                .get(&burn)
+                .map_or(0u64, |s| s.len() as u64);
+            if total_rounds < frontier_cnt {
+                return Err(format!(
+                    "checkpoint epoch_participation rounds {total_rounds} below verified frontier count {frontier_cnt}"
+                ));
+            }
+            if bundle.frontier_start_round == 0 && total_rounds != frontier_cnt {
+                return Err(format!(
+                    "non-pruned checkpoint epoch_participation {total_rounds} mismatches verified DAG count {frontier_cnt}"
+                ));
+            }
+            let prior = total_rounds - frontier_cnt;
+            if prior > 0 {
+                imported_prior_participation.insert(burn, prior);
+            }
+        }
 
         let reloaded_signed_rounds = if bundle.summary.epoch != self.epoch {
             if let Some(s) = &self.store {
@@ -2939,6 +3002,8 @@ impl NodeEngine {
         self.executed_headers = imported_executed_headers;
         self.executed_anchor_rounds = imported_executed_rounds;
         self.executed_anchor_count = imported_anchor_count;
+        self.checkpoint_prior_participation = imported_prior_participation;
+        self.executed_author_rounds = imported_frontier_rounds;
         self.pending_verified_txs.clear();
         self.pending_tx_order.clear();
         self.recent_applied_txs.clear();
@@ -4180,6 +4245,11 @@ impl NodeEngine {
             executed_headers,
             executed_anchor_count: self.executed_anchor_rounds.len(),
             executed_anchor_rounds,
+            checkpoint_prior_participation: self
+                .checkpoint_prior_participation
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
             batch_manifests,
             pending_txs,
             mempool_digests,
@@ -4540,7 +4610,7 @@ impl NodeEngine {
                         wave_applied_txs.push(vtx.tx().clone());
                     }
                 }
-                wave_executed_hdrs.push(hdr_digest);
+                wave_executed_hdrs.push((hdr_digest, hdr.author_burn_commitment, hdr.round));
             }
 
             let next_wave_cert = if !wave_applied_txs.is_empty() {
@@ -4660,8 +4730,14 @@ impl NodeEngine {
                     Some(tx),
                 );
             }
-            for hdr_digest in wave_executed_hdrs {
+            for (hdr_digest, author, round) in wave_executed_hdrs {
                 self.executed_headers.insert(hdr_digest);
+                if round < self.epoch_rounds {
+                    self.executed_author_rounds
+                        .entry(author)
+                        .or_default()
+                        .insert(round);
+                }
             }
             if saw_slash {
                 self.sync_p2p_committee_keys();
@@ -4705,32 +4781,49 @@ impl NodeEngine {
         Ok(executed_tx_total)
     }
 
-    fn settle_completed_epoch_rewards(&mut self) -> Result<(), String> {
-        if self.ledger.settled_reward_epochs.contains(&self.epoch) {
-            return Ok(());
-        }
-        // Tally validator participation strictly from deterministically committed causal history
-        // so asynchronous delivery of uncommitted tail headers cannot fork epoch reward payouts.
-        let mut authored_rounds: HashMap<[u8; 32], HashSet<u64>> = HashMap::new();
+    fn rebuild_executed_author_rounds(&mut self) {
+        self.executed_author_rounds.clear();
         for hdr in self.dag.all_headers() {
             if hdr.epoch == self.epoch
                 && hdr.round < self.epoch_rounds
                 && self.executed_headers.contains(&hdr.digest())
             {
-                authored_rounds
+                self.executed_author_rounds
                     .entry(hdr.author_burn_commitment)
                     .or_default()
                     .insert(hdr.round);
             }
         }
-        let mut participation: Vec<ValidatorEpochParticipation> = authored_rounds
+    }
+
+    fn compute_epoch_participation(&self) -> Vec<([u8; 32], u64)> {
+        let mut totals: BTreeMap<[u8; 32], u64> = self.checkpoint_prior_participation.clone();
+        for (burn, rounds) in &self.executed_author_rounds {
+            let entry = totals.entry(*burn).or_insert(0);
+            *entry = entry
+                .saturating_add(rounds.len() as u64)
+                .min(self.epoch_rounds);
+        }
+        totals.into_iter().filter(|(_, count)| *count > 0).collect()
+    }
+
+    fn settle_completed_epoch_rewards(&mut self) -> Result<(), String> {
+        if self.ledger.settled_reward_epochs.contains(&self.epoch) {
+            return Ok(());
+        }
+        // Tally validator participation from cumulative committed causal history (including
+        // attested pre-frontier counts carried across bounded checkpoint syncs) so nodes that
+        // recovered mid-epoch compute bit-for-bit identical epoch reward payouts at rollover.
+        let participation: Vec<ValidatorEpochParticipation> = self
+            .compute_epoch_participation()
             .into_iter()
-            .map(|(burn_commitment, rounds)| ValidatorEpochParticipation {
-                burn_commitment,
-                participated_rounds: (rounds.len() as u64).min(self.epoch_rounds),
-            })
+            .map(
+                |(burn_commitment, participated_rounds)| ValidatorEpochParticipation {
+                    burn_commitment,
+                    participated_rounds,
+                },
+            )
             .collect();
-        participation.sort_by_key(|p| p.burn_commitment);
         if participation.is_empty() {
             return Ok(());
         }
@@ -4927,6 +5020,8 @@ impl NodeEngine {
         self.executed_headers.clear();
         self.executed_anchor_rounds.clear();
         self.executed_anchor_count = 0;
+        self.checkpoint_prior_participation.clear();
+        self.executed_author_rounds.clear();
         self.signed_rounds = reloaded_signed_rounds;
         self.checkpoint_cache = None;
         self.remote_checkpoint_attestations.clear();
@@ -7268,6 +7363,7 @@ impl NodeEngine {
             total_slashed_motes: self.ledger.total_slashed_motes,
             base_fee_motes: self.ledger.fee_market.base_fee_motes,
             total_minted_rewards_motes: self.ledger.total_minted_rewards_motes,
+            validator_rewards_pool_motes: self.ledger.validator_rewards_pool_motes,
             validator_tips_motes: self.ledger.validator_tips_motes,
             slash_burned_motes: self.ledger.slash_burned_motes,
             slash_bounty_motes: self.ledger.slash_bounty_motes,

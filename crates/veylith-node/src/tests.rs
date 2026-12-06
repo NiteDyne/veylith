@@ -6413,3 +6413,160 @@ fn natted_pq_observer_catches_up_via_outbound_p2p_pull_sync_without_inbound_peer
         "NATted observer must catch up via outbound P2P pull-sync without validator dialing back"
     );
 }
+
+#[test]
+fn frontier_checkpoint_sync_mid_epoch_settles_identical_epoch_rewards_at_rollover() {
+    use veylith_crypto::{DeterministicRng, TrapdoorValidatorKey};
+    use veylith_storage::RedbLedgerStore;
+
+    let mut rng = DeterministicRng::from_seed(14_301);
+    let cl_vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<veylith_crypto::MlDsa65Keypair> = (0..4usize)
+        .map(|i| {
+            let mut s = [0u8; 32];
+            s[0] = (i as u8) + 81;
+            s[31] = 0xF1;
+            veylith_crypto::MlDsa65Keypair::from_seed(&s).expect("pq val")
+        })
+        .collect();
+    let faucet_kp = veylith_crypto::MlDsa65Keypair::from_seed(&[0xF2; 32]).expect("faucet");
+    let recip = veylith_crypto::MlDsa65Keypair::from_seed(&[0xF3; 32]).expect("recip");
+    let recip_addr = recip.public_key().transparent_address();
+
+    let cfg = NodeConfig {
+        seed: 14_301,
+        mode: NodeMode::Testnet,
+        enable_faucet: true,
+        faucet_cooldown_secs: 0,
+        max_faucet_vylt: 100,
+        validator_slots: None,
+        epoch_rounds: Some(32),
+    };
+    let mut producer = NodeEngine::new_with_store_and_faucet_pq_full(
+        cfg.clone(),
+        None,
+        cl_vals.clone(),
+        pq_vals.clone(),
+        None,
+        Some(faucet_kp.clone()),
+        None,
+        true,
+    )
+    .expect("boot producer");
+
+    // Advance past mid-epoch so a frontier checkpoint prunes >50% of Epoch 1 rounds.
+    producer
+        .faucet_shield("127.0.0.1", &recip_addr, 5)
+        .expect("faucet tx");
+    while producer.next_round < 22 {
+        producer.advance_round(&[]).expect("advance mid-epoch");
+    }
+    let bundle = producer
+        .export_checkpoint_bundle()
+        .expect("export pruned mid-epoch checkpoint");
+    assert!(
+        bundle.frontier_start_round >= 12,
+        "expected pruned frontier_start_round >= 12, got {}",
+        bundle.frontier_start_round
+    );
+    assert_eq!(bundle.summary.epoch_participation.len(), 4);
+
+    // Tampered epoch_participation must be rejected by signature verification.
+    let mut tampered = bundle.clone();
+    tampered.summary.epoch_participation[0].1 = 1;
+    let mut reject_node = NodeEngine::new_with_store_and_faucet_pq_full(
+        cfg.clone(),
+        None,
+        cl_vals.clone(),
+        pq_vals.clone(),
+        None,
+        Some(faucet_kp.clone()),
+        None,
+        true,
+    )
+    .expect("boot reject node");
+    assert!(
+        reject_node.import_verified_checkpoint(tampered).is_err(),
+        "tampered epoch_participation in checkpoint must be rejected"
+    );
+
+    // Import pruned checkpoint into follower backed by RedbLedgerStore, then restart it from disk
+    // to verify checkpoint_prior_participation survives persistence.
+    let dir = std::env::temp_dir().join(format!(
+        "veylith_mid_epoch_rollover_parity_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let store = Arc::new(RedbLedgerStore::open(&dir).expect("open redb"));
+        let mut follower = NodeEngine::new_with_store_and_faucet_pq_full(
+            cfg.clone(),
+            Some(store),
+            cl_vals.clone(),
+            pq_vals.clone(),
+            None,
+            Some(faucet_kp.clone()),
+            None,
+            true,
+        )
+        .expect("boot follower");
+        follower
+            .import_verified_checkpoint(bundle)
+            .expect("import pruned checkpoint");
+    }
+
+    let store2 = Arc::new(RedbLedgerStore::open(&dir).expect("reopen redb"));
+    let mut follower = NodeEngine::new_with_store_and_faucet_pq_full(
+        cfg,
+        Some(store2),
+        cl_vals,
+        pq_vals,
+        None,
+        Some(faucet_kp),
+        None,
+        true,
+    )
+    .expect("restart follower from redb");
+
+    // Advance both producer (full Epoch 1 history) and restarted follower (pruned frontier only)
+    // across Epoch 1 -> Epoch 2 rollover and assert bit-for-bit identical reward settlement.
+    while producer.epoch == 1 {
+        let (_, hdrs) = producer
+            .advance_round_collect_headers(&[])
+            .expect("advance producer toward rollover");
+        let _ = follower.apply_remote_headers(hdrs);
+        if follower.epoch == 1 && follower.next_round < producer.next_round {
+            let _ = follower.advance_round(&[]);
+        }
+    }
+    while follower.epoch == 1 {
+        follower.advance_round(&[]).expect("rollover follower");
+    }
+
+    assert_eq!(producer.epoch, 2);
+    assert_eq!(follower.epoch, 2);
+    assert!(
+        producer.ledger.total_minted_rewards_motes > 0,
+        "producer must settle positive epoch 1 rewards"
+    );
+    assert_eq!(
+        follower.ledger.total_minted_rewards_motes, producer.ledger.total_minted_rewards_motes,
+        "pruned-checkpoint follower must settle identical epoch 1 minted rewards"
+    );
+    assert_eq!(
+        follower.ledger.validator_rewards_pool_motes, producer.ledger.validator_rewards_pool_motes,
+        "pruned-checkpoint follower must settle identical validator_rewards_pool_motes"
+    );
+    assert_eq!(
+        follower.ledger.validator_tips_motes, producer.ledger.validator_tips_motes,
+        "pruned-checkpoint follower must settle identical validator_tips_motes"
+    );
+    assert_eq!(
+        follower.state_snapshot().validator_rewards_pool_motes,
+        follower.ledger.validator_rewards_pool_motes
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
