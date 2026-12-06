@@ -217,6 +217,10 @@ struct PersistedConsensusState {
     #[serde(default)]
     executed_anchor_rounds: Vec<u64>,
     batch_manifests: Vec<BatchManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_txs: Vec<VeyTx>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mempool_digests: Vec<[u8; 32]>,
     applied_tx_digests: Vec<[u8; 32]>,
     discarded_tx_digests: Vec<[u8; 32]>,
     tx_log: Vec<FinalizedTxRecord>,
@@ -915,6 +919,8 @@ struct CheckpointBundleParts {
     executed_anchor_rounds: Vec<u64>,
     executed_header_digests: Vec<String>,
     dag_headers: Vec<DagHeader>,
+    frontier_manifests: Vec<BatchManifestEntry>,
+    frontier_txs: Vec<VeyTx>,
     state_digest: [u8; 32],
     bundle_digest: [u8; 32],
 }
@@ -1601,6 +1607,25 @@ impl NodeEngine {
             for (root, digests) in st.batch_manifests {
                 engine.store_batch_manifest(root, digests);
             }
+            if !st.pending_txs.is_empty() {
+                let verified = VerifiedCryptoTx::verify_batch_parallel(
+                    st.pending_txs.into_iter().take(MAX_PENDING_TXS).collect(),
+                );
+                for vtx in verified.into_iter().flatten() {
+                    if !engine.ledger.pq_only_mode
+                        || vtx.tx().tx_suite_version() >= veylith_ledger::TX_CRYPTO_SUITE_V2_PQ
+                    {
+                        if let Ok(d) = Self::tx_digest(vtx.tx()) {
+                            engine.store_pending_tx(d, vtx);
+                        }
+                    }
+                }
+            }
+            for d in st.mempool_digests {
+                if engine.pending_verified_txs.contains_key(&d) && engine.mempool_set.insert(d) {
+                    engine.mempool_digests.push_back(d);
+                }
+            }
             for d in st.applied_tx_digests {
                 engine.record_applied_digest(d);
             }
@@ -1844,9 +1869,12 @@ impl NodeEngine {
             &[],
             &[],
             dag_headers,
+            &[],
+            &[],
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_checkpoint_bundle_digest_full(
         version: u32,
         summary: &CheckpointStateSummary,
@@ -1855,6 +1883,8 @@ impl NodeEngine {
         executed_anchor_rounds: &[u64],
         executed_header_digests: &[String],
         dag_headers: &[DagHeader],
+        frontier_manifests: &[BatchManifestEntry],
+        frontier_txs: &[VeyTx],
     ) -> Result<[u8; 32], String> {
         let summary_bytes = serde_json::to_vec(summary)
             .map_err(|e| format!("failed serializing checkpoint summary: {e}"))?;
@@ -1865,6 +1895,8 @@ impl NodeEngine {
         if frontier_start_round == 0
             && executed_anchor_rounds.is_empty()
             && executed_header_digests.is_empty()
+            && frontier_manifests.is_empty()
+            && frontier_txs.is_empty()
         {
             return Ok(hash32(
                 b"veylith.node.checkpoint.v1",
@@ -1880,8 +1912,12 @@ impl NodeEngine {
             .map_err(|e| format!("failed serializing checkpoint anchor rounds: {e}"))?;
         let exec_digest_bytes = serde_json::to_vec(executed_header_digests)
             .map_err(|e| format!("failed serializing checkpoint executed digests: {e}"))?;
+        let manifest_bytes = serde_json::to_vec(frontier_manifests)
+            .map_err(|e| format!("failed serializing checkpoint frontier manifests: {e}"))?;
+        let tx_bytes = serde_json::to_vec(frontier_txs)
+            .map_err(|e| format!("failed serializing checkpoint frontier txs: {e}"))?;
         Ok(hash32(
-            b"veylith.node.checkpoint.frontier.v2",
+            b"veylith.node.checkpoint.frontier.v3",
             &[
                 &version.to_le_bytes(),
                 &frontier_start_round.to_le_bytes(),
@@ -1890,6 +1926,8 @@ impl NodeEngine {
                 &anchor_bytes,
                 &exec_digest_bytes,
                 &headers_bytes,
+                &manifest_bytes,
+                &tx_bytes,
             ],
         ))
     }
@@ -1984,6 +2022,36 @@ impl NodeEngine {
         } else {
             (Vec::new(), Vec::new())
         };
+        let mut seen_froots = HashSet::new();
+        let mut seen_ftxs = HashSet::new();
+        let mut frontier_manifests = Vec::new();
+        let mut frontier_txs = Vec::new();
+        for hdr in &dag_headers {
+            if self.executed_headers.contains(&hdr.digest())
+                || hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round)
+                || !seen_froots.insert(hdr.tx_batch_root)
+            {
+                continue;
+            }
+            if let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) {
+                if !digests.is_empty() {
+                    frontier_manifests.push((hdr.tx_batch_root, digests.clone()));
+                    for d in digests {
+                        if !seen_ftxs.insert(*d) {
+                            continue;
+                        }
+                        if let Some(tx) = self
+                            .pending_verified_txs
+                            .get(d)
+                            .map(|v| v.tx())
+                            .or_else(|| self.recent_applied_txs.get(d))
+                        {
+                            frontier_txs.push(tx.clone());
+                        }
+                    }
+                }
+            }
+        }
         let state_digest =
             Self::compute_checkpoint_state_digest(CHECKPOINT_BUNDLE_VERSION, &summary, &snapshot)?;
         let bundle_digest = Self::compute_checkpoint_bundle_digest_full(
@@ -1994,6 +2062,8 @@ impl NodeEngine {
             &executed_anchor_rounds,
             &executed_header_digests,
             &dag_headers,
+            &frontier_manifests,
+            &frontier_txs,
         )?;
         Ok(CheckpointBundleParts {
             summary,
@@ -2002,6 +2072,8 @@ impl NodeEngine {
             executed_anchor_rounds,
             executed_header_digests,
             dag_headers,
+            frontier_manifests,
+            frontier_txs,
             state_digest,
             bundle_digest,
         })
@@ -2047,6 +2119,8 @@ impl NodeEngine {
             executed_anchor_rounds,
             executed_header_digests,
             dag_headers,
+            frontier_manifests,
+            frontier_txs,
             state_digest,
             bundle_digest,
         } = self.checkpoint_bundle_parts()?;
@@ -2149,6 +2223,8 @@ impl NodeEngine {
             executed_anchor_rounds,
             executed_header_digests,
             dag_headers,
+            frontier_manifests,
+            frontier_txs,
             bundle_digest,
             attestations,
         };
@@ -2460,6 +2536,8 @@ impl NodeEngine {
             &bundle.executed_anchor_rounds,
             &bundle.executed_header_digests,
             &bundle.dag_headers,
+            &bundle.frontier_manifests,
+            &bundle.frontier_txs,
         )?;
         if expected_digest != bundle.bundle_digest {
             return Err(String::from("checkpoint bundle BLAKE3 digest mismatch"));
@@ -2867,6 +2945,32 @@ impl NodeEngine {
         self.recent_applied_tx_order.clear();
         self.mempool_digests.clear();
         self.mempool_set.clear();
+        for (root, digests) in bundle.frontier_manifests {
+            if !digests.is_empty()
+                && digests.len() <= MAX_BATCH_TX_DIGESTS
+                && compute_batch_root(&digests) == root
+            {
+                self.store_batch_manifest(root, digests);
+            }
+        }
+        if !bundle.frontier_txs.is_empty() {
+            let verified = VerifiedCryptoTx::verify_batch_parallel(
+                bundle
+                    .frontier_txs
+                    .into_iter()
+                    .take(MAX_PENDING_TXS)
+                    .collect(),
+            );
+            for vtx in verified.into_iter().flatten() {
+                if !self.ledger.pq_only_mode
+                    || vtx.tx().tx_suite_version() >= veylith_ledger::TX_CRYPTO_SUITE_V2_PQ
+                {
+                    if let Ok(d) = Self::tx_digest(vtx.tx()) {
+                        self.store_pending_tx(d, vtx);
+                    }
+                }
+            }
+        }
         self.last_wave_cert = None;
         self.checkpoint_cache = None;
         self.remote_checkpoint_attestations.clear();
@@ -3611,7 +3715,9 @@ impl NodeEngine {
     }
 
     fn is_header_locally_available(&self, hdr: &DagHeader) -> bool {
-        if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round) {
+        if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round)
+            || self.executed_headers.contains(&hdr.digest())
+        {
             return true;
         }
         let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) else {
@@ -3943,6 +4049,12 @@ impl NodeEngine {
             .iter()
             .filter_map(|r| self.batch_manifests.get(r).map(|d| (*r, d.clone())))
             .collect();
+        let pending_txs: Vec<VeyTx> = self
+            .pending_tx_order
+            .iter()
+            .filter_map(|d| self.pending_verified_txs.get(d).map(|v| v.tx().clone()))
+            .collect();
+        let mempool_digests: Vec<[u8; 32]> = self.mempool_digests.iter().copied().collect();
         let applied_tx_digests: Vec<[u8; 32]> = self.applied_tx_order.iter().copied().collect();
         let discarded_tx_digests: Vec<[u8; 32]> = self.discarded_tx_order.iter().copied().collect();
         let tx_log: Vec<FinalizedTxRecord> = self.tx_log.iter().cloned().collect();
@@ -3968,6 +4080,8 @@ impl NodeEngine {
             executed_anchor_count: self.executed_anchor_rounds.len(),
             executed_anchor_rounds,
             batch_manifests,
+            pending_txs,
+            mempool_digests,
             applied_tx_digests,
             discarded_tx_digests,
             tx_log,
@@ -7303,6 +7417,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
     let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
     let mut last_peer_check = Instant::now() - Duration::from_secs(5);
     let mut last_pull_sync = Instant::now();
+    let booted_from_persisted = engine.read().map(|e| e.next_round > 0).unwrap_or(false);
     let mut initial_pull_done = false;
     let mut pull_peer_cursor = 0usize;
     let pull_inflight = Arc::new(AtomicBool::new(false));
@@ -7336,7 +7451,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
 
             let (cur_epoch, cur_round, is_observer, needs_pull) = sync_status;
             let should_pull = (!initial_pull_done
-                && (is_observer || cur_round > 0)
+                && (is_observer || booted_from_persisted)
                 && last_pull_sync.elapsed() >= Duration::from_millis(500))
                 || (is_observer && last_pull_sync.elapsed() >= Duration::from_secs(2))
                 || (needs_pull && last_pull_sync.elapsed() >= Duration::from_secs(2));

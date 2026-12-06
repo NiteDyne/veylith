@@ -1,6 +1,6 @@
 # Veylith Roadmap
 
-> **Current Release:** `v0.13.1-alpha` (Experimental / Unaudited Prototype)
+> **Current Release:** `v0.13.2-alpha` (Experimental / Unaudited Prototype)
 > **Scope Boundary:** No third-party cryptography or security audits have been performed yet, and hosted testnet tokens have zero monetary value. See [README.md](README.md) for build and test instructions.
 
 ---

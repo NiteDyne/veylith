@@ -280,6 +280,10 @@ pub struct CheckpointSyncBundle {
     pub executed_header_digests: Vec<String>,
     #[serde(default)]
     pub dag_headers: Vec<DagHeader>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier_manifests: Vec<veylith_consensus::BatchManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier_txs: Vec<veylith_ledger::VeyTx>,
     pub bundle_digest: [u8; 32],
     #[serde(default)]
     pub attestations: Vec<CheckpointAttestation>,
