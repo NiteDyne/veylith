@@ -40,8 +40,28 @@ pub(crate) use wire::{
 };
 pub use wire::{
     decode_wire_message, decode_wire_message_with_policy, encode_wire_message, EncryptedPeerStream,
-    P2pCheckpointAttestation, WireMessage, MAX_P2P_FRAME_BYTES,
+    P2pCheckpointAttestation, WireMessage, MAX_P2P_CHECKPOINT_BUNDLE_BYTES, MAX_P2P_FRAME_BYTES,
 };
+
+/// Callback supplied by the host node engine to serve bounded `SyncRequest` frames over P2P.
+pub type SyncResponder = Arc<dyn Fn(u64, u64) -> Vec<WireMessage> + Send + Sync>;
+
+/// Verified consensus frames and optional checkpoint bundle returned by `P2pNode::pull_sync_from_peer`.
+#[derive(Clone, Debug, Default)]
+pub struct PullSyncOutcome {
+    pub checkpoint_bundle: Option<Vec<u8>>,
+    pub manifests: Vec<BatchManifestEntry>,
+    pub txs: Vec<VeyTx>,
+    pub headers: Vec<DagHeader>,
+    pub attestations: Vec<P2pCheckpointAttestation>,
+}
+
+/// Maximum response frames written or read in a single P2P pull-sync exchange.
+pub const MAX_SYNC_RESPONSE_FRAMES: usize = 96;
+/// Minimum interval enforced per source IP between `SyncRequest` responses.
+const SYNC_REQUEST_COOLDOWN: Duration = Duration::from_millis(400);
+/// Maximum wall-clock duration permitted for a single client `pull_sync_from_peer` round-trip.
+const PULL_SYNC_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Wire transport protocol used by `P2pNode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -178,6 +198,8 @@ pub(crate) struct NodeInner {
     received_manifests: VecDeque<BatchManifestEntry>,
     received_attestation_base: usize,
     received_attestations: VecDeque<P2pCheckpointAttestation>,
+    sync_responder: Option<SyncResponder>,
+    sync_req_last_from: HashMap<IpAddr, Instant>,
     pub(crate) pq_only_mode: Arc<AtomicBool>,
 }
 
@@ -950,6 +972,8 @@ impl P2pNode {
             received_manifests: VecDeque::new(),
             received_attestation_base: 0,
             received_attestations: VecDeque::new(),
+            sync_responder: None,
+            sync_req_last_from: HashMap::new(),
             pq_only_mode: Arc::new(AtomicBool::new(false)),
         }));
         let pq_only_mode = inner
@@ -1616,6 +1640,153 @@ impl P2pNode {
         }
     }
 
+    /// Registers a bounded callback invoked to answer inbound `WireMessage::SyncRequest` polls.
+    pub fn set_sync_responder(&self, responder: SyncResponder) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.sync_responder = Some(responder);
+        }
+    }
+
+    /// Pulls missing consensus delta frames or a compact checkpoint bundle from `peer` over an
+    /// outbound mutually-authenticated TCP connection (works through NAT without port forwarding).
+    pub fn pull_sync_from_peer(
+        &self,
+        peer: SocketAddr,
+        epoch: u64,
+        from_round: u64,
+    ) -> Result<PullSyncOutcome, NetError> {
+        let OutboundSender::Tcp {
+            identity,
+            pinned_peers,
+            tofu_peers,
+            inner,
+            ..
+        } = &self.sender
+        else {
+            return Ok(PullSyncOutcome::default());
+        };
+        let norm = canonical_sock_addr(peer);
+        let expected_pin = pinned_peers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&norm).copied());
+        let mut conn =
+            match EncryptedPeerStream::connect_authenticated(&peer, identity, expected_pin) {
+                Ok(s) => s,
+                Err(NetError::InvalidHandshake) => {
+                    penalize_identity_mismatch(inner, pinned_peers, peer);
+                    if let Ok(mut g) = inner.lock() {
+                        g.record_dial_result(peer, false);
+                    }
+                    return Err(NetError::InvalidHandshake);
+                }
+                Err(e) => {
+                    if matches!(e, NetError::Io(_) | NetError::Timeout) {
+                        if let Ok(mut g) = inner.lock() {
+                            g.record_dial_result(peer, false);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+        if let Err(err) = quic::check_peer_identity_against_pins(
+            peer,
+            conn.peer_v4_pin(),
+            pinned_peers,
+            tofu_peers,
+            true,
+        ) {
+            penalize_identity_mismatch(inner, pinned_peers, peer);
+            if let Ok(mut g) = inner.lock() {
+                g.record_dial_result(peer, false);
+            }
+            return Err(err);
+        }
+        conn.write_msg(&WireMessage::SyncRequest { epoch, from_round })?;
+
+        let pq_only = self.pq_only_mode.load(Ordering::Acquire);
+        let deadline = Instant::now() + PULL_SYNC_DEADLINE;
+        let mut out = PullSyncOutcome::default();
+        for _ in 0..=MAX_SYNC_RESPONSE_FRAMES {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match conn.read_msg_with_policy(pq_only) {
+                Ok(WireMessage::SyncEnd) => break,
+                Ok(WireMessage::CheckpointBundle(bytes)) => {
+                    if out.checkpoint_bundle.is_none() {
+                        out.checkpoint_bundle = Some(bytes);
+                    }
+                }
+                Ok(WireMessage::BatchManifest {
+                    batch_root,
+                    tx_digests,
+                }) => {
+                    if !tx_digests.is_empty()
+                        && tx_digests.len() <= MAX_BATCH_TX_DIGESTS
+                        && compute_batch_root(&tx_digests) == batch_root
+                    {
+                        out.manifests.push((batch_root, tx_digests));
+                    }
+                }
+                Ok(WireMessage::TxFluff(tx)) | Ok(WireMessage::TxStem(tx)) => {
+                    if (!pq_only || tx.tx_suite_version() >= veylith_ledger::TX_CRYPTO_SUITE_V2_PQ)
+                        && PreVerifyGate::preverify_tx(&tx).is_ok()
+                    {
+                        out.txs.push(*tx);
+                    }
+                }
+                Ok(WireMessage::DagHeaderBroadcast(hdr)) => {
+                    if (!pq_only
+                        || hdr.crypto_suite >= veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA)
+                        && PreVerifyGate::preverify_header(&hdr).is_ok()
+                    {
+                        out.headers.push(*hdr);
+                    }
+                }
+                Ok(WireMessage::CheckpointAttest(att)) => {
+                    if (!pq_only || att.pq_sig.is_some())
+                        && PreVerifyGate::preverify_checkpoint_attestation(&att).is_ok()
+                    {
+                        out.attestations.push(att);
+                    }
+                }
+                Ok(
+                    WireMessage::PeerExchange(_)
+                    | WireMessage::OnionRelay(_)
+                    | WireMessage::SyncRequest { .. },
+                ) => {}
+                Err(NetError::Timeout | NetError::Io(_)) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if let Ok(mut g) = inner.lock() {
+            g.record_dial_result(peer, true);
+        }
+        Ok(out)
+    }
+
+    /// Pulls missing state from the next non-banned peer in round-robin order.
+    pub fn pull_sync_from_any_peer(
+        &self,
+        epoch: u64,
+        from_round: u64,
+        cursor: &mut usize,
+    ) -> Option<(SocketAddr, Result<PullSyncOutcome, NetError>)> {
+        let peers = self
+            .inner
+            .lock()
+            .map(|g| g.non_banned_peers())
+            .unwrap_or_default();
+        if peers.is_empty() {
+            return None;
+        }
+        let idx = *cursor % peers.len();
+        *cursor = cursor.wrapping_add(1);
+        let peer = peers[idx];
+        Some((peer, self.pull_sync_from_peer(peer, epoch, from_round)))
+    }
+
     /// Returns unique validated checkpoint attestations from `offset`, the updated cursor, and
     /// whether earlier ring-buffered attestations were evicted before `offset`.
     pub fn received_checkpoint_attestations_since_with_cursor(
@@ -2150,6 +2321,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                 false
             }
         }
+        WireMessage::SyncRequest { .. }
+        | WireMessage::SyncEnd
+        | WireMessage::CheckpointBundle(_) => false,
     }
 }
 
@@ -2163,6 +2337,13 @@ impl InboundStream {
         match self {
             Self::Tcp(s) => s.read_msg_with_policy(pq_only),
             Self::Obfs(s) => s.read_msg_with_policy(pq_only),
+        }
+    }
+
+    fn write_msg(&mut self, msg: &WireMessage) -> Result<(), NetError> {
+        match self {
+            Self::Tcp(s) => s.write_msg(msg),
+            Self::Obfs(s) => s.write_msg(msg),
         }
     }
 }
@@ -2390,6 +2571,50 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
             }
             Err(_) => break,
         };
+
+        if let WireMessage::SyncRequest { epoch, from_round } = msg {
+            let responder_opt = {
+                let Ok(mut guard) = inner.lock() else {
+                    break;
+                };
+                let ip = canonical_ip(peer_addr.ip());
+                let now = Instant::now();
+                let allowed = guard
+                    .sync_req_last_from
+                    .get(&ip)
+                    .is_none_or(|prev| now.duration_since(*prev) >= SYNC_REQUEST_COOLDOWN);
+                if allowed {
+                    if guard.sync_req_last_from.len() >= MAX_KNOWN_PEERS * 4 {
+                        guard
+                            .sync_req_last_from
+                            .retain(|_, ts| now.duration_since(*ts) < SYNC_REQUEST_COOLDOWN * 10);
+                    }
+                    guard.sync_req_last_from.insert(ip, now);
+                    guard.sync_responder.clone()
+                } else {
+                    None
+                }
+            };
+            let frames = responder_opt
+                .map(|cb| cb(epoch, from_round))
+                .unwrap_or_default();
+            let mut write_failed = false;
+            for frame in frames.into_iter().take(MAX_SYNC_RESPONSE_FRAMES) {
+                if encrypted.write_msg(&frame).is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if !write_failed && encrypted.write_msg(&WireMessage::SyncEnd).is_err() {
+                break;
+            }
+            if write_failed {
+                break;
+            }
+            last_activity = Instant::now();
+            consecutive_noops = 0;
+            continue;
+        }
 
         if dispatch_inbound_wire_message(msg, peer_addr, &inner, &sender) {
             last_activity = Instant::now();

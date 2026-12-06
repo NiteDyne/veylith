@@ -663,6 +663,7 @@ pub struct VeyDag {
     needed_parents_by_ref: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
     known_equivocators: HashSet<[u8; 32]>,
     max_admitted_round: u64,
+    checkpoint_frontier_round: u64,
     pub committed_anchors: Vec<CommittedAnchor>,
     pub committed_rounds: Vec<u64>,
     pub pq_only_mode: bool,
@@ -715,6 +716,7 @@ impl VeyDag {
             needed_parents_by_ref: BTreeMap::new(),
             known_equivocators: HashSet::new(),
             max_admitted_round: 0,
+            checkpoint_frontier_round: 0,
             committed_anchors: Vec::new(),
             committed_rounds: Vec::new(),
             pq_only_mode: false,
@@ -724,6 +726,49 @@ impl VeyDag {
     /// Enables irreversible `pq_only_mode` rejecting classical v1 (`DAG_HEADER_SUITE_V1_TRAPDOOR`) headers.
     pub fn enable_pq_only_mode(&mut self) {
         self.pq_only_mode = true;
+    }
+
+    /// Returns the starting round of a quorum-seeded checkpoint frontier (`0` for full-epoch DAGs).
+    #[must_use]
+    pub fn checkpoint_frontier_round(&self) -> u64 {
+        self.checkpoint_frontier_round
+    }
+
+    /// Seeds a fresh `VeyDag` at a quorum-verified checkpoint frontier so subsequent rounds can
+    /// validate parents without carrying all historical epoch headers from round 0.
+    pub fn seed_checkpoint_frontier(
+        &mut self,
+        committed_rounds: &[u64],
+        frontier_round: u64,
+    ) -> Result<(), ConsensusError> {
+        if !self.headers.is_empty() || !self.committed_rounds.is_empty() {
+            return Err(ConsensusError::InvalidParent);
+        }
+        if frontier_round >= self.epoch_rounds {
+            return Err(ConsensusError::RoundOutOfBounds {
+                round: frontier_round,
+                epoch_rounds: self.epoch_rounds,
+            });
+        }
+        let mut prev: Option<u64> = None;
+        for &r in committed_rounds {
+            if r >= self.epoch_rounds || r % WAVE_ROUNDS != 0 {
+                return Err(ConsensusError::RoundOutOfBounds {
+                    round: r,
+                    epoch_rounds: self.epoch_rounds,
+                });
+            }
+            if let Some(p) = prev {
+                if r <= p {
+                    return Err(ConsensusError::InvalidParent);
+                }
+            }
+            prev = Some(r);
+        }
+        self.committed_rounds = committed_rounds.to_vec();
+        self.checkpoint_frontier_round = frontier_round;
+        self.max_admitted_round = frontier_round;
+        Ok(())
     }
 
     /// Byzantine quorum threshold `floor((n + f) / 2) + 1` for `f = floor((n - 1) / 3)`.
@@ -830,6 +875,27 @@ impl VeyDag {
         &mut self,
         header: DagHeader,
     ) -> Result<Option<SlashEvidence>, ConsensusError> {
+        self.insert_header_inner(header, false)
+    }
+
+    /// Inserts a header from a `2f+1`-attested checkpoint frontier. Verifies full cryptographic
+    /// signatures, committee membership, parent cardinality, and equivocation; permits pre-frontier
+    /// parent references only on the single base round `checkpoint_frontier_round`.
+    pub fn insert_checkpoint_frontier_header(
+        &mut self,
+        header: DagHeader,
+    ) -> Result<Option<SlashEvidence>, ConsensusError> {
+        if header.round < self.checkpoint_frontier_round {
+            return Err(ConsensusError::InvalidParent);
+        }
+        self.insert_header_inner(header, true)
+    }
+
+    fn insert_header_inner(
+        &mut self,
+        header: DagHeader,
+        allow_frontier_base_parents: bool,
+    ) -> Result<Option<SlashEvidence>, ConsensusError> {
         if !is_supported_dag_header_suite(header.crypto_suite) {
             return Err(ConsensusError::UnsupportedCryptoSuite(header.crypto_suite));
         }
@@ -919,7 +985,10 @@ impl VeyDag {
                     got: header.parents.len(),
                 });
             }
-            if missing_parent {
+            let frontier_base_exempt = allow_frontier_base_parents
+                && self.checkpoint_frontier_round > 0
+                && header.round == self.checkpoint_frontier_round;
+            if missing_parent && !frontier_base_exempt {
                 // Record missing parent digests only for frontier-adjacent rounds (<= max_admitted_round + 1)
                 // from non-equivocating authors with no admitted header at (round, author), or when this
                 // header is itself transitively needed by a non-equivocating descendant. This blocks

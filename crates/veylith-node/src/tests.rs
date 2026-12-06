@@ -6115,3 +6115,275 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
         "validators must remain quiescent (next_round={r0})"
     );
 }
+
+#[test]
+fn pq_frontier_checkpoint_stays_bounded_and_restores_across_restart() {
+    let mut rng = veylith_crypto::DeterministicRng::from_seed(14_101);
+    let cl_vals: Vec<veylith_crypto::TrapdoorValidatorKey> = (0..4)
+        .map(|_| veylith_crypto::TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<veylith_crypto::MlDsa65Keypair> = (0..4)
+        .map(|i| {
+            let mut s = [0u8; 32];
+            s[0] = (i as u8) + 61;
+            s[31] = 0xD1;
+            veylith_crypto::MlDsa65Keypair::from_seed(&s).expect("pq val")
+        })
+        .collect();
+    let faucet_kp = veylith_crypto::MlDsa65Keypair::from_seed(&[0xD2; 32]).expect("faucet");
+    let recip = veylith_crypto::MlDsa65Keypair::from_seed(&[0xD3; 32]).expect("recip");
+    let recip_addr = recip.public_key().transparent_address();
+
+    let mut eng = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 14_101,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: Some(128),
+        },
+        None,
+        cl_vals,
+        pq_vals.clone(),
+        None,
+        Some(faucet_kp.clone()),
+        None,
+        true,
+    )
+    .expect("boot pq single-node engine");
+
+    // Advance well past CHECKPOINT_FRONTIER_ROUNDS (6) so frontier pruning activates.
+    for _ in 0..2 {
+        eng.faucet_shield_with_status_deferred("127.0.0.1", &recip_addr, 1)
+            .expect("pq faucet claim");
+    }
+    assert!(
+        eng.next_round > CHECKPOINT_FRONTIER_ROUNDS + 2,
+        "expected next_round > {}, got {}",
+        CHECKPOINT_FRONTIER_ROUNDS + 2,
+        eng.next_round
+    );
+
+    let bundle = eng
+        .export_checkpoint_bundle()
+        .expect("export frontier checkpoint");
+    assert!(
+        bundle.frontier_start_round > 0,
+        "expected pruned frontier_start_round > 0 at next_round={}",
+        eng.next_round
+    );
+    assert!(
+        bundle.dag_headers.len() <= (CHECKPOINT_FRONTIER_ROUNDS as usize + 4) * 4,
+        "pruned checkpoint carried too many headers: {}",
+        bundle.dag_headers.len()
+    );
+    assert!(!bundle.executed_anchor_rounds.is_empty());
+    assert!(!bundle.executed_header_digests.is_empty());
+    let encoded_bytes = serde_json::to_vec(&bundle).expect("serialize frontier bundle");
+    assert!(
+        encoded_bytes.len() < 1024 * 1024,
+        "compact frontier PQ checkpoint should stay well under 1 MiB, got {} bytes",
+        encoded_bytes.len()
+    );
+
+    // Import into a fresh zero-secret PQ observer backed by RedbLedgerStore, then reload from disk.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "veylith_frontier_ckpt_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_path = tmp_dir.join("ledger.redb");
+    let store: Arc<dyn veylith_storage::LedgerStore> =
+        Arc::new(veylith_storage::RedbLedgerStore::open(&db_path).expect("open redb"));
+    let genesis_committee: Vec<veylith_consensus::EpochValidator> = pq_vals
+        .iter()
+        .map(|kp| veylith_consensus::EpochValidator {
+            burn_commitment: kp.validator_id(),
+            epoch_slope_root: kp.public_key().pk_commitment(),
+        })
+        .collect();
+    let mut obs = NodeEngine::new_pq_observer(
+        NodeConfig {
+            seed: 14_199,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(Vec::new()),
+            epoch_rounds: Some(128),
+        },
+        Some(Arc::clone(&store)),
+        genesis_committee.clone(),
+        Some(faucet_kp.account_id()),
+    )
+    .expect("boot pq observer");
+
+    obs.import_verified_checkpoint(bundle.clone())
+        .expect("observer must import pruned frontier checkpoint");
+    assert_eq!(obs.next_round, bundle.summary.next_round);
+    assert_eq!(
+        obs.ledger
+            .transparent_accounts
+            .get(&recip.account_id())
+            .map(|a| a.balance_motes),
+        Some(2 * veylith_ledger::MOTES_PER_VYLT)
+    );
+    drop(obs);
+    drop(store);
+
+    // Reopen RedbLedgerStore and verify frontier-seeded PersistedConsensusState reloads without error.
+    let store2: Arc<dyn veylith_storage::LedgerStore> =
+        Arc::new(veylith_storage::RedbLedgerStore::open(&db_path).expect("reopen redb"));
+    let reloaded = NodeEngine::new_pq_observer(
+        NodeConfig {
+            seed: 14_199,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(Vec::new()),
+            epoch_rounds: Some(128),
+        },
+        Some(store2),
+        genesis_committee,
+        Some(faucet_kp.account_id()),
+    )
+    .expect("frontier-imported observer must reload across restart");
+    assert_eq!(reloaded.next_round, bundle.summary.next_round);
+    assert_eq!(
+        reloaded
+            .ledger
+            .transparent_accounts
+            .get(&recip.account_id())
+            .map(|a| a.balance_motes),
+        Some(2 * veylith_ledger::MOTES_PER_VYLT)
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn natted_pq_observer_catches_up_via_outbound_p2p_pull_sync_without_inbound_peers() {
+    let mut rng = veylith_crypto::DeterministicRng::from_seed(14_201);
+    let cl_vals: Vec<veylith_crypto::TrapdoorValidatorKey> = (0..4)
+        .map(|_| veylith_crypto::TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<veylith_crypto::MlDsa65Keypair> = (0..4)
+        .map(|i| {
+            let mut s = [0u8; 32];
+            s[0] = (i as u8) + 71;
+            s[31] = 0xE1;
+            veylith_crypto::MlDsa65Keypair::from_seed(&s).expect("pq val")
+        })
+        .collect();
+    let faucet_kp = veylith_crypto::MlDsa65Keypair::from_seed(&[0xE2; 32]).expect("faucet");
+    let recip = veylith_crypto::MlDsa65Keypair::from_seed(&[0xE3; 32]).expect("recip");
+    let recip_addr = recip.public_key().transparent_address();
+
+    let dcfg = veylith_net::DandelionConfig {
+        fluff_prob_bps: 10_000,
+        ..veylith_net::DandelionConfig::default()
+    };
+    let p2p_val =
+        Arc::new(P2pNode::spawn("127.0.0.1:0", 14_210, 1, dcfg, Vec::new()).expect("val p2p"));
+    p2p_val.enable_pq_only_mode();
+
+    let mut eng_val = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 14_201,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: Some(128),
+        },
+        None,
+        cl_vals,
+        pq_vals.clone(),
+        None,
+        Some(faucet_kp.clone()),
+        None,
+        true,
+    )
+    .expect("boot pq validator");
+    eng_val.attach_p2p(Arc::clone(&p2p_val));
+    for _ in 0..4 {
+        eng_val
+            .faucet_shield_with_status_deferred("127.0.0.1", &recip_addr, 1)
+            .expect("pq faucet");
+    }
+    let target_round = eng_val.next_round;
+    assert!(
+        target_round > 12,
+        "expected target_round > 12 to exercise CheckpointBundle P2P pull-sync, got {target_round}"
+    );
+    let val_arc = Arc::new(RwLock::new(eng_val));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let h_val = spawn_p2p_sync_loop(Arc::clone(&val_arc), Arc::clone(&shutdown));
+
+    // Boot a zero-secret PQ observer whose address is NEVER added to p2p_val (simulating home NAT).
+    let p2p_obs = Arc::new(
+        P2pNode::spawn("127.0.0.1:0", 14_211, 1, dcfg, vec![p2p_val.local_addr()])
+            .expect("obs p2p"),
+    );
+    p2p_obs.enable_pq_only_mode();
+    p2p_obs
+        .pin_tcp_peer(p2p_val.local_addr(), p2p_val.tcp_peer_pin())
+        .expect("pin val on obs");
+
+    let genesis_committee: Vec<veylith_consensus::EpochValidator> = pq_vals
+        .iter()
+        .map(|kp| veylith_consensus::EpochValidator {
+            burn_commitment: kp.validator_id(),
+            epoch_slope_root: kp.public_key().pk_commitment(),
+        })
+        .collect();
+    let mut eng_obs = NodeEngine::new_pq_observer(
+        NodeConfig {
+            seed: 14_299,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: Some(Vec::new()),
+            epoch_rounds: Some(128),
+        },
+        None,
+        genesis_committee,
+        Some(faucet_kp.account_id()),
+    )
+    .expect("boot natted observer");
+    eng_obs.attach_p2p(Arc::clone(&p2p_obs));
+    let obs_arc = Arc::new(RwLock::new(eng_obs));
+    let h_obs = spawn_p2p_sync_loop(Arc::clone(&obs_arc), Arc::clone(&shutdown));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut synced = false;
+    while Instant::now() < deadline {
+        let g = obs_arc.read().unwrap();
+        let bal = g
+            .ledger
+            .transparent_accounts
+            .get(&recip.account_id())
+            .map(|a| a.balance_motes);
+        if g.next_round >= target_round && bal == Some(4 * veylith_ledger::MOTES_PER_VYLT) {
+            synced = true;
+            break;
+        }
+        drop(g);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    shutdown.store(true, Ordering::Release);
+    let _ = h_obs.join();
+    let _ = h_val.join();
+
+    assert!(
+        synced,
+        "NATted observer must catch up via outbound P2P pull-sync without validator dialing back"
+    );
+}

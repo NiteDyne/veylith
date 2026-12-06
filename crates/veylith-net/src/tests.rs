@@ -1713,6 +1713,8 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         received_manifests: VecDeque::new(),
         received_attestation_base: 0,
         received_attestations: VecDeque::new(),
+        sync_responder: None,
+        sync_req_last_from: HashMap::new(),
         pq_only_mode: Arc::new(AtomicBool::new(false)),
     }));
     let shutdown = Arc::new(AtomicBool::new(false));

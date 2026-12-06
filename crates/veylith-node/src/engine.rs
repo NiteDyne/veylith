@@ -34,7 +34,7 @@ use veylith_ledger::{
 };
 use veylith_net::{
     current_unix_secs, save_peer_book_filtered, BridgeDirectory, BridgeTicket,
-    P2pCheckpointAttestation, P2pNode,
+    P2pCheckpointAttestation, P2pNode, WireMessage, MAX_P2P_CHECKPOINT_BUNDLE_BYTES,
 };
 use veylith_prover::{
     prove_batch, verify_batch, BatchTransitionRow, CONJECTURED_SOUNDNESS_BITS,
@@ -209,6 +209,8 @@ struct PersistedConsensusState {
     epoch_rounds: u64,
     next_round: u64,
     confirm_until_round: u64,
+    #[serde(default)]
+    frontier_start_round: u64,
     dag_headers: Vec<DagHeader>,
     executed_headers: Vec<[u8; 32]>,
     executed_anchor_count: usize,
@@ -410,6 +412,7 @@ impl BootstrappedChain {
             state.epoch_rounds = epoch_rounds;
             state.next_round = 0;
             state.confirm_until_round = 0;
+            state.frontier_start_round = 0;
             state.dag_headers.clear();
             state.executed_headers.clear();
             state.executed_anchor_count = 0;
@@ -462,28 +465,38 @@ impl BootstrappedChain {
         if is_pq {
             dag.enable_pq_only_mode();
         }
+        if state.frontier_start_round > 0 {
+            let mut sorted_rounds = state.executed_anchor_rounds.clone();
+            sorted_rounds.sort_unstable();
+            sorted_rounds.dedup();
+            dag.seed_checkpoint_frontier(&sorted_rounds, state.frontier_start_round)
+                .map_err(|e| format!("persisted dag frontier seed failed: {e}"))?;
+        }
         state
             .dag_headers
             .sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
         for hdr in state.dag_headers.drain(..) {
-            let _ = dag
-                .insert_header(hdr)
-                .map_err(|e| format!("persisted dag header restore failed: {e}"))?;
+            let res = if state.frontier_start_round > 0 {
+                dag.insert_checkpoint_frontier_header(hdr)
+            } else {
+                dag.insert_header(hdr)
+            };
+            let _ = res.map_err(|e| format!("persisted dag header restore failed: {e}"))?;
         }
         if state.executed_anchor_rounds.is_empty() && state.executed_anchor_count > 0 {
-            if state.executed_anchor_count > dag.committed_anchors.len() {
+            if state.executed_anchor_count > dag.committed_rounds.len() {
                 return Err(String::from(
                     "persisted executed_anchor_count exceeds rebuilt DAG anchors",
                 ));
             }
             state.executed_anchor_rounds = dag
-                .committed_anchors
+                .committed_rounds
                 .iter()
                 .take(state.executed_anchor_count)
-                .map(|a| a.round)
+                .copied()
                 .collect();
         }
-        if state.executed_anchor_rounds.len() > dag.committed_anchors.len()
+        if state.executed_anchor_rounds.len() > dag.committed_rounds.len()
             || !state
                 .executed_anchor_rounds
                 .iter()
@@ -895,13 +908,16 @@ pub fn load_or_generate_onion_key(data_dir: Option<&Path>) -> Result<OnionKeypai
     Ok(key)
 }
 
-type CheckpointBundleParts = (
-    CheckpointStateSummary,
-    LedgerSnapshot,
-    Vec<DagHeader>,
-    [u8; 32],
-    [u8; 32],
-);
+struct CheckpointBundleParts {
+    summary: CheckpointStateSummary,
+    snapshot: LedgerSnapshot,
+    frontier_start_round: u64,
+    executed_anchor_rounds: Vec<u64>,
+    executed_header_digests: Vec<String>,
+    dag_headers: Vec<DagHeader>,
+    state_digest: [u8; 32],
+    bundle_digest: [u8; 32],
+}
 
 /// Stateful 4-validator VeyDAG + Ledger devnet/testnet engine.
 pub struct NodeEngine {
@@ -1813,10 +1829,31 @@ impl NodeEngine {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn compute_checkpoint_bundle_digest(
         version: u32,
         summary: &CheckpointStateSummary,
         snapshot: &LedgerSnapshot,
+        dag_headers: &[DagHeader],
+    ) -> Result<[u8; 32], String> {
+        Self::compute_checkpoint_bundle_digest_full(
+            version,
+            summary,
+            snapshot,
+            0,
+            &[],
+            &[],
+            dag_headers,
+        )
+    }
+
+    pub(crate) fn compute_checkpoint_bundle_digest_full(
+        version: u32,
+        summary: &CheckpointStateSummary,
+        snapshot: &LedgerSnapshot,
+        frontier_start_round: u64,
+        executed_anchor_rounds: &[u64],
+        executed_header_digests: &[String],
         dag_headers: &[DagHeader],
     ) -> Result<[u8; 32], String> {
         let summary_bytes = serde_json::to_vec(summary)
@@ -1825,12 +1862,33 @@ impl NodeEngine {
             .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?;
         let headers_bytes = serde_json::to_vec(dag_headers)
             .map_err(|e| format!("failed serializing checkpoint DAG headers: {e}"))?;
+        if frontier_start_round == 0
+            && executed_anchor_rounds.is_empty()
+            && executed_header_digests.is_empty()
+        {
+            return Ok(hash32(
+                b"veylith.node.checkpoint.v1",
+                &[
+                    &version.to_le_bytes(),
+                    &summary_bytes,
+                    &snapshot_bytes,
+                    &headers_bytes,
+                ],
+            ));
+        }
+        let anchor_bytes = serde_json::to_vec(executed_anchor_rounds)
+            .map_err(|e| format!("failed serializing checkpoint anchor rounds: {e}"))?;
+        let exec_digest_bytes = serde_json::to_vec(executed_header_digests)
+            .map_err(|e| format!("failed serializing checkpoint executed digests: {e}"))?;
         Ok(hash32(
-            b"veylith.node.checkpoint.v1",
+            b"veylith.node.checkpoint.frontier.v2",
             &[
                 &version.to_le_bytes(),
+                &frontier_start_round.to_le_bytes(),
                 &summary_bytes,
                 &snapshot_bytes,
+                &anchor_bytes,
+                &exec_digest_bytes,
                 &headers_bytes,
             ],
         ))
@@ -1883,10 +1941,28 @@ impl NodeEngine {
             executed_anchor_count: self.executed_anchor_count,
             last_wave_cert: self.last_wave_cert.clone(),
         };
+        const MAX_FRONTIER_EXTEND_ROUNDS: u64 = 18;
+        let target_frontier = quorum_next_round.saturating_sub(CHECKPOINT_FRONTIER_ROUNDS);
+        let frontier_start_round = if target_frontier == 0 {
+            0
+        } else {
+            let last_exec_anchor = self
+                .executed_anchor_rounds
+                .iter()
+                .next_back()
+                .copied()
+                .unwrap_or(0);
+            let desired = last_exec_anchor
+                .saturating_add(1)
+                .min(target_frontier)
+                .max(quorum_next_round.saturating_sub(MAX_FRONTIER_EXTEND_ROUNDS))
+                .max(self.dag.checkpoint_frontier_round());
+            desired.min(target_frontier)
+        };
         let mut dag_headers: Vec<DagHeader> = self
             .dag
             .all_headers()
-            .filter(|h| h.round < quorum_next_round)
+            .filter(|h| h.round >= frontier_start_round && h.round < quorum_next_round)
             .cloned()
             .collect();
         dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
@@ -1899,15 +1975,36 @@ impl NodeEngine {
                 dag_headers.len()
             ));
         }
+        let (executed_anchor_rounds, executed_header_digests) = if frontier_start_round > 0 {
+            let anchors: Vec<u64> = self.executed_anchor_rounds.iter().copied().collect();
+            let mut digests: Vec<[u8; 32]> = self.executed_headers.iter().copied().collect();
+            digests.sort_unstable();
+            let hex_digests: Vec<String> = digests.iter().map(|d| encode_hex(d)).collect();
+            (anchors, hex_digests)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let state_digest =
             Self::compute_checkpoint_state_digest(CHECKPOINT_BUNDLE_VERSION, &summary, &snapshot)?;
-        let bundle_digest = Self::compute_checkpoint_bundle_digest(
+        let bundle_digest = Self::compute_checkpoint_bundle_digest_full(
             CHECKPOINT_BUNDLE_VERSION,
             &summary,
             &snapshot,
+            frontier_start_round,
+            &executed_anchor_rounds,
+            &executed_header_digests,
             &dag_headers,
         )?;
-        Ok((summary, snapshot, dag_headers, state_digest, bundle_digest))
+        Ok(CheckpointBundleParts {
+            summary,
+            snapshot,
+            frontier_start_round,
+            executed_anchor_rounds,
+            executed_header_digests,
+            dag_headers,
+            state_digest,
+            bundle_digest,
+        })
     }
 
     fn validator_bond_for_burn(
@@ -1943,8 +2040,16 @@ impl NodeEngine {
     /// Exports an authenticated bounded `CheckpointSyncBundle` (`GET /api/checkpoint`),
     /// merging local validator attestations with verified P2P-gossiped peer attestations.
     pub fn export_checkpoint_bundle(&self) -> Result<CheckpointSyncBundle, String> {
-        let (summary, snapshot, dag_headers, state_digest, bundle_digest) =
-            self.checkpoint_bundle_parts()?;
+        let CheckpointBundleParts {
+            summary,
+            snapshot,
+            frontier_start_round,
+            executed_anchor_rounds,
+            executed_header_digests,
+            dag_headers,
+            state_digest,
+            bundle_digest,
+        } = self.checkpoint_bundle_parts()?;
         let mut merged: HashMap<[u8; 32], CheckpointAttestation> = HashMap::new();
         if let Some(remote) = self.remote_checkpoint_attestations.get(&state_digest) {
             for (burn, att) in remote {
@@ -2040,6 +2145,9 @@ impl NodeEngine {
             version: CHECKPOINT_BUNDLE_VERSION,
             summary,
             snapshot,
+            frontier_start_round,
+            executed_anchor_rounds,
+            executed_header_digests,
             dag_headers,
             bundle_digest,
             attestations,
@@ -2060,7 +2168,11 @@ impl NodeEngine {
     pub fn collect_local_checkpoint_attestations(
         &mut self,
     ) -> Result<(Vec<P2pCheckpointAttestation>, bool), String> {
-        let (summary, _, _, state_digest, _) = self.checkpoint_bundle_parts()?;
+        let CheckpointBundleParts {
+            summary,
+            state_digest,
+            ..
+        } = self.checkpoint_bundle_parts()?;
         if let Some((prev_digest, prev_atts)) = &self.last_signed_checkpoint {
             if *prev_digest == state_digest {
                 return Ok((prev_atts.clone(), false));
@@ -2340,10 +2452,13 @@ impl NodeEngine {
                 "checkpoint bundle size {encoded_len} exceeds maximum {MAX_CHECKPOINT_BUNDLE_BYTES}"
             ));
         }
-        let expected_digest = Self::compute_checkpoint_bundle_digest(
+        let expected_digest = Self::compute_checkpoint_bundle_digest_full(
             bundle.version,
             &bundle.summary,
             &bundle.snapshot,
+            bundle.frontier_start_round,
+            &bundle.executed_anchor_rounds,
+            &bundle.executed_header_digests,
             &bundle.dag_headers,
         )?;
         if expected_digest != bundle.bundle_digest {
@@ -2594,16 +2709,70 @@ impl NodeEngine {
                 bundle.dag_headers.len()
             ));
         }
+        if bundle.frontier_start_round > bundle.summary.next_round {
+            return Err(format!(
+                "checkpoint frontier_start_round {} exceeds next_round {}",
+                bundle.frontier_start_round, bundle.summary.next_round
+            ));
+        }
+        let frontier_mode = bundle.frontier_start_round > 0;
+        let mut imported_executed_rounds = BTreeSet::new();
+        let mut imported_executed_headers = HashSet::new();
+        if frontier_mode {
+            if bundle.executed_header_digests.len() > max_dag_headers {
+                return Err(format!(
+                    "checkpoint executed_header_digests count {} exceeds maximum {max_dag_headers}",
+                    bundle.executed_header_digests.len()
+                ));
+            }
+            for hex_d in &bundle.executed_header_digests {
+                let d = decode_hex32(hex_d).ok_or_else(|| {
+                    String::from("invalid hex digest in checkpoint executed_header_digests")
+                })?;
+                if !imported_executed_headers.insert(d) {
+                    return Err(String::from(
+                        "duplicate digest in checkpoint executed_header_digests",
+                    ));
+                }
+            }
+            for &r in &bundle.executed_anchor_rounds {
+                if r >= bundle.summary.next_round {
+                    return Err(format!(
+                        "checkpoint executed anchor round {r} out of bounds for next_round {}",
+                        bundle.summary.next_round
+                    ));
+                }
+                if !imported_executed_rounds.insert(r) {
+                    return Err(String::from(
+                        "duplicate round in checkpoint executed_anchor_rounds",
+                    ));
+                }
+            }
+            dag.seed_checkpoint_frontier(
+                &bundle.executed_anchor_rounds,
+                bundle.frontier_start_round,
+            )
+            .map_err(|e| format!("checkpoint DAG frontier seed failed: {e}"))?;
+        }
         let mut dag_headers = bundle.dag_headers;
         dag_headers.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
         for hdr in dag_headers {
-            if hdr.epoch != bundle.summary.epoch || hdr.round >= self.epoch_rounds {
+            if hdr.epoch != bundle.summary.epoch
+                || hdr.round >= self.epoch_rounds
+                || (frontier_mode
+                    && (hdr.round < bundle.frontier_start_round
+                        || hdr.round >= bundle.summary.next_round))
+            {
                 return Err(String::from(
                     "checkpoint DAG header epoch/round out of bounds",
                 ));
             }
-            if dag
-                .insert_header(hdr)
+            let insert_res = if frontier_mode {
+                dag.insert_checkpoint_frontier_header(hdr)
+            } else {
+                dag.insert_header(hdr)
+            };
+            if insert_res
                 .map_err(|e| format!("checkpoint DAG header verification failed: {e}"))?
                 .is_some()
             {
@@ -2622,12 +2791,12 @@ impl NodeEngine {
             ));
         }
 
-        let mut imported_executed_rounds = BTreeSet::new();
-        let mut imported_executed_headers = HashSet::new();
-        for anc in &dag.committed_anchors {
-            imported_executed_rounds.insert(anc.round);
-            for hdr_digest in dag.ordered_causal_history(anc.digest) {
-                imported_executed_headers.insert(hdr_digest);
+        if !frontier_mode {
+            for anc in &dag.committed_anchors {
+                imported_executed_rounds.insert(anc.round);
+                for hdr_digest in dag.ordered_causal_history(anc.digest) {
+                    imported_executed_headers.insert(hdr_digest);
+                }
             }
         }
         if Self::compute_executed_headers_root(&imported_executed_headers)
@@ -2719,6 +2888,121 @@ impl NodeEngine {
         }
         self.persist_consensus_checkpoint()?;
         Ok(())
+    }
+
+    /// Returns `true` when this node is running as a zero-key read-only observer.
+    #[must_use]
+    pub fn is_observer(&self) -> bool {
+        self.validator_slots.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// Returns `(epoch, next_round, is_observer, needs_pull_sync)` for the background P2P loop.
+    #[must_use]
+    pub fn p2p_sync_status(&self) -> (u64, u64, bool, bool) {
+        let remote_far_ahead = self
+            .remote_checkpoint_rounds
+            .values()
+            .any(|&r| r >= self.next_round.saturating_add(3));
+        let needs_pull = self.needs_state_sync
+            || self.p2p_sync_gaps > 0
+            || !self.pending_next_epoch_headers.is_empty()
+            || remote_far_ahead;
+        (self.epoch, self.next_round, self.is_observer(), needs_pull)
+    }
+
+    /// Builds a bounded list of `WireMessage` frames answering a peer's `SyncRequest`.
+    /// Serves a compact `2f+1`-attested `CheckpointBundle` when the requester is far behind
+    /// (or on an older epoch), otherwise streams missing manifests, transactions, headers, and attestations.
+    pub fn build_p2p_sync_response(&self, req_epoch: u64, req_from_round: u64) -> Vec<WireMessage> {
+        const DELTA_PULL_MAX_ROUND_GAP: u64 = 12;
+        const MAX_PULL_HEADERS: usize = 48;
+        const MAX_PULL_MANIFESTS: usize = 16;
+        const MAX_PULL_TXS: usize = 24;
+
+        if self.epoch < req_epoch || (self.epoch == req_epoch && self.next_round <= req_from_round)
+        {
+            return Vec::new();
+        }
+        let frontier_floor = self.dag.checkpoint_frontier_round();
+        let prefer_checkpoint = self.epoch > req_epoch
+            || req_from_round < frontier_floor
+            || self.next_round.saturating_sub(req_from_round) > DELTA_PULL_MAX_ROUND_GAP;
+        if prefer_checkpoint {
+            if let Ok(bundle) = self.export_checkpoint_bundle() {
+                if bundle.attestations.len() >= self.dag.quorum() {
+                    if let Ok(bytes) = serde_json::to_vec(&bundle) {
+                        if !bytes.is_empty() && bytes.len() <= MAX_P2P_CHECKPOINT_BUNDLE_BYTES {
+                            return vec![WireMessage::CheckpointBundle(bytes)];
+                        }
+                    }
+                }
+            }
+            if self.epoch > req_epoch || req_from_round < frontier_floor {
+                return Vec::new();
+            }
+        }
+
+        let start_round = req_from_round.saturating_sub(1).max(frontier_floor);
+        let mut hdrs: Vec<DagHeader> = self
+            .dag
+            .all_headers()
+            .filter(|h| h.round >= start_round && h.round < self.next_round)
+            .cloned()
+            .collect();
+        hdrs.sort_by_key(|h| (h.round, h.author_burn_commitment, h.digest()));
+        hdrs.truncate(MAX_PULL_HEADERS);
+
+        let mut seen_roots = HashSet::new();
+        let mut seen_txs = HashSet::new();
+        let mut out_manifests = Vec::new();
+        let mut out_txs = Vec::new();
+        for hdr in &hdrs {
+            if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round)
+                || !seen_roots.insert(hdr.tx_batch_root)
+            {
+                continue;
+            }
+            if out_manifests.len() >= MAX_PULL_MANIFESTS {
+                break;
+            }
+            if let Some(digests) = self.batch_manifests.get(&hdr.tx_batch_root) {
+                if !digests.is_empty() {
+                    out_manifests.push(WireMessage::BatchManifest {
+                        batch_root: hdr.tx_batch_root,
+                        tx_digests: digests.clone(),
+                    });
+                    for d in digests {
+                        if out_txs.len() >= MAX_PULL_TXS {
+                            break;
+                        }
+                        if !seen_txs.insert(*d) {
+                            continue;
+                        }
+                        if let Some(tx) = self
+                            .pending_verified_txs
+                            .get(d)
+                            .map(|v| v.tx())
+                            .or_else(|| self.recent_applied_txs.get(d))
+                        {
+                            out_txs.push(WireMessage::TxFluff(Box::new(tx.clone())));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut frames = Vec::with_capacity(out_manifests.len() + out_txs.len() + hdrs.len() + 4);
+        frames.extend(out_manifests);
+        frames.extend(out_txs);
+        for hdr in hdrs {
+            frames.push(WireMessage::DagHeaderBroadcast(Box::new(hdr)));
+        }
+        if let Some((_, atts)) = &self.last_signed_checkpoint {
+            for att in atts.iter().take(4) {
+                frames.push(WireMessage::CheckpointAttest(att.clone()));
+            }
+        }
+        frames
     }
 
     /// Returns the number of configured P2P peers (`0` when running standalone).
@@ -3678,6 +3962,7 @@ impl NodeEngine {
             epoch_rounds: self.epoch_rounds,
             next_round: self.next_round,
             confirm_until_round: self.confirm_until_round,
+            frontier_start_round: self.dag.checkpoint_frontier_round(),
             dag_headers,
             executed_headers,
             executed_anchor_count: self.executed_anchor_rounds.len(),
@@ -7017,26 +7302,99 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
     let mut ckpt_cursor = 0usize;
     let mut last_rebroadcast = Instant::now() - Duration::from_secs(1);
     let mut last_peer_check = Instant::now() - Duration::from_secs(5);
+    let mut last_pull_sync = Instant::now();
+    let mut initial_pull_done = false;
+    let mut pull_peer_cursor = 0usize;
+    let pull_inflight = Arc::new(AtomicBool::new(false));
+    let (pull_tx, pull_rx) = std::sync::mpsc::channel::<veylith_net::PullSyncOutcome>();
+    let mut responder_registered = false;
     let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
     while !shutdown.load(Ordering::Acquire) {
-        let (p2p_opt, book_path_opt) = engine
+        let (p2p_opt, book_path_opt, sync_status) = engine
             .read()
             .ok()
-            .map(|e| (e.p2p_node(), e.peer_book_path().map(Path::to_path_buf)))
-            .unwrap_or((None, None));
+            .map(|e| {
+                (
+                    e.p2p_node(),
+                    e.peer_book_path().map(Path::to_path_buf),
+                    e.p2p_sync_status(),
+                )
+            })
+            .unwrap_or((None, None, (1, 0, false, false)));
         if let Some(p2p) = p2p_opt {
-            let (raw_txs, next_tx_cursor, tx_dropped) =
+            if !responder_registered {
+                let eng_ref = Arc::clone(&engine);
+                p2p.set_sync_responder(Arc::new(move |req_epoch, req_from_round| {
+                    eng_ref
+                        .read()
+                        .ok()
+                        .map(|g| g.build_p2p_sync_response(req_epoch, req_from_round))
+                        .unwrap_or_default()
+                }));
+                responder_registered = true;
+            }
+
+            let (cur_epoch, cur_round, is_observer, needs_pull) = sync_status;
+            let should_pull = (!initial_pull_done
+                && (is_observer || cur_round > 0)
+                && last_pull_sync.elapsed() >= Duration::from_millis(500))
+                || (is_observer && last_pull_sync.elapsed() >= Duration::from_secs(2))
+                || (needs_pull && last_pull_sync.elapsed() >= Duration::from_secs(2));
+            if should_pull && p2p.peer_count() > 0 && !pull_inflight.swap(true, Ordering::AcqRel) {
+                last_pull_sync = Instant::now();
+                initial_pull_done = true;
+                let p2p_bg = Arc::clone(&p2p);
+                let inflight_bg = Arc::clone(&pull_inflight);
+                let tx_bg = pull_tx.clone();
+                let mut cursor_bg = pull_peer_cursor;
+                pull_peer_cursor = pull_peer_cursor.wrapping_add(1);
+                let _ = std::thread::Builder::new()
+                    .name(String::from("veylith-p2p-pull"))
+                    .spawn(move || {
+                        if let Some((_, Ok(outcome))) =
+                            p2p_bg.pull_sync_from_any_peer(cur_epoch, cur_round, &mut cursor_bg)
+                        {
+                            let _ = tx_bg.send(outcome);
+                        }
+                        inflight_bg.store(false, Ordering::Release);
+                    });
+            }
+
+            let mut pulled_manifests = Vec::new();
+            let mut pulled_txs = Vec::new();
+            let mut pulled_hdrs = Vec::new();
+            let mut pulled_atts = Vec::new();
+            while let Ok(outcome) = pull_rx.try_recv() {
+                if let Some(raw_bundle) = outcome.checkpoint_bundle {
+                    if let Ok(bundle) = serde_json::from_slice::<CheckpointSyncBundle>(&raw_bundle)
+                    {
+                        if let Ok(mut guard) = engine.write() {
+                            let _ = guard.import_verified_checkpoint(bundle);
+                        }
+                    }
+                }
+                pulled_manifests.extend(outcome.manifests);
+                pulled_txs.extend(outcome.txs);
+                pulled_hdrs.extend(outcome.headers);
+                pulled_atts.extend(outcome.attestations);
+            }
+
+            let (mut raw_txs, next_tx_cursor, tx_dropped) =
                 p2p.received_txs_since_with_cursor(tx_cursor);
-            let (raw_manifests, next_manifest_cursor, manifest_dropped) =
+            let (mut raw_manifests, next_manifest_cursor, manifest_dropped) =
                 p2p.received_manifests_since_with_cursor(manifest_cursor);
-            let (raw_hdrs, next_hdr_cursor, hdr_dropped) =
+            let (mut raw_hdrs, next_hdr_cursor, hdr_dropped) =
                 p2p.received_headers_since_with_cursor(hdr_cursor);
-            let (raw_atts, next_ckpt_cursor, _ckpt_dropped) =
+            let (mut raw_atts, next_ckpt_cursor, _ckpt_dropped) =
                 p2p.received_checkpoint_attestations_since_with_cursor(ckpt_cursor);
             tx_cursor = next_tx_cursor;
             manifest_cursor = next_manifest_cursor;
             hdr_cursor = next_hdr_cursor;
             ckpt_cursor = next_ckpt_cursor;
+            raw_manifests.extend(pulled_manifests);
+            raw_txs.extend(pulled_txs);
+            raw_hdrs.extend(pulled_hdrs);
+            raw_atts.extend(pulled_atts);
             let gap_detected = tx_dropped || manifest_dropped || hdr_dropped;
             if gap_detected {
                 eprintln!(

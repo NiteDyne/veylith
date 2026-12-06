@@ -108,7 +108,23 @@ where
     impl<'de, const M: usize> serde::de::Visitor<'de> for ExactVisitor<M> {
         type Value = Box<[u8; M]>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "exactly {M} bytes for {}", self.0)
+            write!(
+                f,
+                "exactly {M} bytes (or {} hex chars) for {}",
+                M * 2,
+                self.0
+            )
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            if v.len() != M * 2 {
+                return Err(E::invalid_length(v.len(), &self));
+            }
+            let decoded = crate::decode_hex(v)
+                .ok_or_else(|| E::custom(format!("invalid hex for {}", self.0)))?;
+            decoded
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| E::invalid_length(v.len() / 2, &self))
         }
         fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
             if v.len() != M {
@@ -139,7 +155,7 @@ where
                 .map_err(|_| serde::de::Error::invalid_length(M, &self))
         }
     }
-    deserializer.deserialize_seq(ExactVisitor::<N>(label))
+    deserializer.deserialize_any(ExactVisitor::<N>(label))
 }
 
 /// Returns `true` iff `id` lies in the post-quantum `ML-DSA-65` 255-bit BLAKE3 namespace
@@ -253,7 +269,11 @@ impl MlDsa65PublicKey {
 
 impl Serialize for MlDsa65PublicKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.bytes.as_slice().serialize(serializer)
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&crate::encode_hex(&*self.bytes))
+        } else {
+            self.bytes.as_slice().serialize(serializer)
+        }
     }
 }
 
@@ -304,7 +324,11 @@ impl MlDsa65Signature {
 
 impl Serialize for MlDsa65Signature {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.bytes.as_slice().serialize(serializer)
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&crate::encode_hex(&*self.bytes))
+        } else {
+            self.bytes.as_slice().serialize(serializer)
+        }
     }
 }
 

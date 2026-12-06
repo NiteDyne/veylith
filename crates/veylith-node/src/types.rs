@@ -228,6 +228,8 @@ pub struct WaveCertSummary {
 pub const CHECKPOINT_BUNDLE_VERSION: u32 = 1;
 /// Maximum serialized byte size permitted for `CheckpointSyncBundle` responses and imports (8 MiB).
 pub const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+/// Number of trailing DAG rounds retained in pruned frontier checkpoints (2 full 3-round waves).
+pub const CHECKPOINT_FRONTIER_ROUNDS: u64 = 6;
 
 /// Authenticated chain summary included in `CheckpointSyncBundle`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +272,12 @@ pub struct CheckpointSyncBundle {
     pub version: u32,
     pub summary: CheckpointStateSummary,
     pub snapshot: LedgerSnapshot,
+    #[serde(default)]
+    pub frontier_start_round: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_anchor_rounds: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_header_digests: Vec<String>,
     #[serde(default)]
     pub dag_headers: Vec<DagHeader>,
     pub bundle_digest: [u8; 32],

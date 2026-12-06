@@ -27,6 +27,8 @@ use crate::{NetError, MAX_PEX_PEERS};
 
 /// Maximum serialized P2P wire frame size in bytes (2 MiB).
 pub const MAX_P2P_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum serialized `CheckpointBundle` byte payload inside a single P2P frame.
+pub const MAX_P2P_CHECKPOINT_BUNDLE_BYTES: usize = MAX_P2P_FRAME_BYTES - 64;
 /// Maximum wall-clock time permitted to finish reading a single P2P frame (anti-Slowloris).
 pub(crate) const MAX_P2P_FRAME_DURATION: Duration = Duration::from_secs(3);
 /// Overhead appended to encrypted wire ciphertext (32-byte keyed BLAKE3 MAC tag).
@@ -100,6 +102,12 @@ pub enum WireMessage {
     },
     /// Validator Schnorr attestation for a deterministic `CheckpointSyncBundle` digest.
     CheckpointAttest(P2pCheckpointAttestation),
+    /// Outbound pull-sync request asking a peer for missing consensus delta or checkpoint from `(epoch, from_round)`.
+    SyncRequest { epoch: u64, from_round: u64 },
+    /// End-of-stream marker terminating a `SyncRequest` response burst on the same connection.
+    SyncEnd,
+    /// Compact verified `CheckpointSyncBundle` JSON payload returned strictly in response to `SyncRequest`.
+    CheckpointBundle(Vec<u8>),
 }
 
 /// Encodes a `WireMessage` into canonical compact binary framing (eliminating ASCII JSON tags).
@@ -213,6 +221,26 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, NetError> {
                 w.write_bytes32(&att.sig_s);
                 Ok(w.into_vec())
             }
+        }
+        WireMessage::SyncRequest { epoch, from_round } => {
+            let mut w = BinWriter::with_capacity(1 + 8 + 8);
+            w.write_u8(8);
+            w.write_u64(*epoch);
+            w.write_u64(*from_round);
+            Ok(w.into_vec())
+        }
+        WireMessage::SyncEnd => Ok(vec![9]),
+        WireMessage::CheckpointBundle(payload) => {
+            if payload.is_empty() || payload.len() > MAX_P2P_CHECKPOINT_BUNDLE_BYTES {
+                return Err(NetError::Serialization(format!(
+                    "CheckpointBundle size {} out of range 1..={MAX_P2P_CHECKPOINT_BUNDLE_BYTES}",
+                    payload.len()
+                )));
+            }
+            let mut w = BinWriter::with_capacity(1 + 4 + payload.len());
+            w.write_u8(10);
+            w.write_bytes(payload);
+            Ok(w.into_vec())
         }
     }
 }
@@ -397,6 +425,40 @@ pub fn decode_wire_message_with_policy(
                     sig,
                 ),
             ))
+        }
+        8 => {
+            let mut r = BinReader::new(body);
+            let epoch = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let from_round = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            Ok(WireMessage::SyncRequest { epoch, from_round })
+        }
+        9 => {
+            if !body.is_empty() {
+                return Err(NetError::Serialization(String::from(
+                    "SyncEnd must carry empty body",
+                )));
+            }
+            Ok(WireMessage::SyncEnd)
+        }
+        10 => {
+            let mut r = BinReader::new(body);
+            let payload = r
+                .read_bytes(MAX_P2P_CHECKPOINT_BUNDLE_BYTES)
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            if payload.is_empty() {
+                return Err(NetError::Serialization(String::from(
+                    "CheckpointBundle cannot be empty",
+                )));
+            }
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            Ok(WireMessage::CheckpointBundle(payload))
         }
         _ => Err(NetError::Serialization(format!(
             "unknown binary WireMessage tag {tag}"
