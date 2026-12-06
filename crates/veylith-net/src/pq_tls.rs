@@ -82,6 +82,7 @@ impl SupportedKxGroup for X25519MlKem768KxGroup {
 }
 
 static PQ_TLS_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+static PQ_ONLY_TLS_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
 
 /// Returns the shared `rustls` `CryptoProvider` prioritizing `X25519MLKEM768` (`0x11EC`) for
 /// TLS 1.3 connections, with classical `ring` groups retained as fallback for external browsers.
@@ -97,6 +98,17 @@ pub fn pq_tls_crypto_provider() -> Arc<CryptoProvider> {
     }))
 }
 
+/// Returns a strict PQ-only `rustls` `CryptoProvider` whose sole key-exchange group is
+/// `X25519MLKEM768` (`0x11EC`). Used by inter-node QUIC P2P so active MITMs cannot silently
+/// downgrade node-to-node links to classical ECDHE.
+pub fn pq_only_tls_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::clone(PQ_ONLY_TLS_PROVIDER.get_or_init(|| {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![&X25519_MLKEM768_KX];
+        Arc::new(provider)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +117,9 @@ mod tests {
     fn tls_x25519_mlkem768_kx_roundtrip_and_invalid_share_rejection() {
         let provider = pq_tls_crypto_provider();
         assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        let pq_only = pq_only_tls_crypto_provider();
+        assert_eq!(pq_only.kx_groups.len(), 1);
+        assert_eq!(pq_only.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
         assert!(provider.kx_groups[0].usable_for_version(ProtocolVersion::TLSv1_3));
         assert!(!provider.kx_groups[0].usable_for_version(ProtocolVersion::TLSv1_2));
 

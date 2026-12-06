@@ -46,8 +46,8 @@ use crate::poseidon2_air::{
     POSEIDON_WIDTH,
 };
 use crate::{
-    default_stark_config, deserialize_bounded_proof_json, ProverError, RawStarkProof,
-    GOLDILOCKS_MODULUS, MAX_PROOF_JSON_BYTES,
+    default_stark_config_for_circuit, deserialize_bounded_proof_json, verify_canonical_proof_json,
+    ProverError, RawStarkProof, CIRCUIT_DOMAIN_NOTE_V2, GOLDILOCKS_MODULUS, MAX_PROOF_JSON_BYTES,
 };
 
 /// Maximum number of FCMP spends in a single `VeyNote v2` transaction proof.
@@ -60,8 +60,8 @@ pub const NOTE_V2_VALUE_BITS: usize = 59;
 pub const MAX_NOTE_V2_VALUE: u64 = (1u64 << NOTE_V2_VALUE_BITS) - 1;
 /// Rows consumed per created `VeyNote v2` output (`OUT_CM + OUT_ABSORB`).
 pub const NOTE_V2_ROWS_PER_OUTPUT: usize = 2;
-/// Minimum STARK trace height (`2^7 = 128`, satisfying `HidingFriPcs` hiding budget `120 <= 128`).
-pub const MIN_NOTE_V2_TRACE_ROWS: usize = 128;
+/// Minimum STARK trace height (`2^8 = 256`, satisfying `HidingFriPcs` hiding budget `132 <= 256`).
+pub const MIN_NOTE_V2_TRACE_ROWS: usize = 256;
 /// Maximum STARK trace height (`2^10 = 1,024`, supporting `8` spends + `8` outputs = `304` active rows).
 pub const MAX_NOTE_V2_TRACE_ROWS: usize = 1_024;
 /// Domain tag for the in-circuit 256-bit Poseidon2-12 rolling output commitment sponge.
@@ -191,15 +191,25 @@ impl NoteV2TransferProof {
     }
 }
 
-/// Converts a 32-byte BLAKE3 digest into 4 canonical Goldilocks field elements (`< 2^63 < p`).
+/// Converts a 32-byte BLAKE3 digest into 4 canonical Goldilocks field elements via BLAKE3 XOF
+/// rejection sampling (`< GOLDILOCKS_MODULUS`), preserving full 256-bit preimage/collision entropy.
 #[must_use]
 pub fn bytes32_to_fcmp_digest(bytes: &[u8; 32]) -> FcmpDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veylith.fcmp.bytes32_to_digest.v2");
+    hasher.update(bytes);
+    let mut xof = hasher.finalize_xof();
     let mut out = [0u64; 4];
-    for (i, chunk) in bytes.chunks_exact(8).enumerate() {
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(chunk);
-        // Mask top bit to guarantee strictly canonical `< 2^63 < GOLDILOCKS_MODULUS`.
-        out[i] = u64::from_le_bytes(arr) & ((1u64 << 63) - 1);
+    let mut buf = [0u8; 8];
+    for slot in &mut out {
+        loop {
+            xof.fill(&mut buf);
+            let candidate = u64::from_le_bytes(buf);
+            if candidate < GOLDILOCKS_MODULUS {
+                *slot = candidate;
+                break;
+            }
+        }
     }
     out
 }
@@ -497,6 +507,10 @@ impl<AB: AirBuilder> Air<AB> for VeyNoteV2Air {
                 * is_lvl31.clone()
                 * (cur[C_LEVEL].into() - AB::Expr::from_u64((FCMP_TREE_DEPTH - 1) as u64)),
         );
+        builder.assert_zero(is_lvl31.clone() * (AB::Expr::ONE - is_merkle.clone()));
+        for &p_in_cell in &cur[0..POSEIDON_WIDTH] {
+            builder.assert_zero(is_pad.clone() * p_in_cell.into());
+        }
 
         // 5. Transition constraints (every equation strictly degree <= 3).
         let mut tr = builder.when_transition();
@@ -907,6 +921,7 @@ fn build_note_v2_trace(
         spend_cnt += 1;
     }
 
+    let mut seen_outputs = HashSet::with_capacity(outputs.len());
     for (o_idx, o) in outputs.iter().enumerate() {
         validate_digest("output.owner_pk", &o.owner_pk)?;
         if o.value > MAX_NOTE_V2_VALUE {
@@ -922,6 +937,11 @@ fn build_note_v2_trace(
             )));
         }
         let cm = compute_note_commitment(o.owner_pk, o.value, 0, o.rho, o.rcm);
+        if !seen_outputs.insert(cm) {
+            return Err(ProverError::InvalidPublicInputs(String::from(
+                "duplicate output commitment in note_v2 proof",
+            )));
+        }
         output_commitments.push(cm);
 
         // 1. OUT_CM row.
@@ -1078,7 +1098,7 @@ pub fn prove_note_v2_transfer(
         fee_motes,
         tx_binding_digest,
     )?;
-    let config = default_stark_config();
+    let config = default_stark_config_for_circuit(CIRCUIT_DOMAIN_NOTE_V2);
     let raw_proof = prove(&config, &VeyNoteV2Air, trace, &pis_vec)
         .map_err(|e| ProverError::ProvingFailed(format!("{e:?}")))?;
     let proof_json = serde_json::to_vec(&raw_proof)
@@ -1158,6 +1178,14 @@ pub fn verify_note_v2_transfer(proof: &NoteV2TransferProof) -> Result<(), Prover
             )));
         }
     }
+    let mut seen_outputs = HashSet::with_capacity(proof.output_commitments.len());
+    for cm in &proof.output_commitments {
+        if !seen_outputs.insert(*cm) {
+            return Err(ProverError::InvalidPublicInputs(String::from(
+                "duplicate output commitment in note_v2 proof",
+            )));
+        }
+    }
     let expected_nf = compute_fcmp_nullifier_digest(pis.init_nf_digest, &proof.nullifiers)?;
     if expected_nf != pis.final_nf_digest {
         return Err(ProverError::InvalidPublicInputs(String::from(
@@ -1186,7 +1214,8 @@ pub fn verify_note_v2_transfer(proof: &NoteV2TransferProof) -> Result<(), Prover
 
     let raw_proof: RawStarkProof = serde_json::from_slice(&proof.proof_json)
         .map_err(|e| ProverError::SerializationFailed(e.to_string()))?;
-    let config = default_stark_config();
+    verify_canonical_proof_json(&raw_proof, &proof.proof_json)?;
+    let config = default_stark_config_for_circuit(CIRCUIT_DOMAIN_NOTE_V2);
     if config.is_zk() == 0 {
         return Err(ProverError::VerificationFailed(String::from(
             "STARK PCS must operate in zero-knowledge hiding mode",
@@ -1335,7 +1364,85 @@ mod tests {
         bad_out.output_commitments[0][0] ^= 1;
         assert!(verify_note_v2_transfer(&bad_out).is_err());
         let mut bad_rows = unshield_proof;
-        bad_rows.public_inputs.trace_rows = 256;
+        bad_rows.public_inputs.trace_rows = MIN_NOTE_V2_TRACE_ROWS * 2;
         assert!(verify_note_v2_transfer(&bad_rows).is_err());
+    }
+
+    #[test]
+    fn note_v2_max_capacity_fits_p2p_cap_and_rejects_non_canonical_json_and_dup_outputs() {
+        let mut tree = FcmpTree::new();
+        let sk = [11, 22, 33, 44];
+        let pk = derive_owner_pk(sk);
+
+        let mut spend_witnesses = Vec::with_capacity(MAX_NOTE_V2_SPENDS);
+        for i in 0..MAX_NOTE_V2_SPENDS as u64 {
+            let cm = compute_note_commitment(pk, 100_000, 0, 100 + i, 200 + i);
+            let idx = tree.append(cm).expect("append note");
+            spend_witnesses.push((i, idx));
+        }
+        let spends: Vec<FcmpSpendWitness> = spend_witnesses
+            .into_iter()
+            .map(|(i, idx)| FcmpSpendWitness {
+                spend_sk: sk,
+                value: 100_000,
+                asset_tag: 0,
+                rho: 100 + i,
+                rcm: 200 + i,
+                path: tree.prove(idx).expect("prove path"),
+            })
+            .collect();
+        let outputs: Vec<NoteV2OutputWitness> = (0..MAX_NOTE_V2_OUTPUTS as u64)
+            .map(|i| NoteV2OutputWitness {
+                owner_pk: pk,
+                value: if i == 0 { 90_000 } else { 100_000 },
+                rho: 500 + i,
+                rcm: 600 + i,
+            })
+            .collect();
+
+        // Duplicate output commitment must be rejected before proving.
+        let mut dup_outputs = outputs.clone();
+        dup_outputs[1] = dup_outputs[0].clone();
+        assert!(prove_note_v2_transfer(
+            &spends,
+            &dup_outputs,
+            tree.root(),
+            0,
+            0,
+            20_000,
+            bytes32_to_fcmp_digest(&[0x44; 32]),
+        )
+        .is_err());
+
+        let proof = prove_note_v2_transfer(
+            &spends,
+            &outputs,
+            tree.root(),
+            0,
+            0,
+            10_000,
+            bytes32_to_fcmp_digest(&[0x55; 32]),
+        )
+        .expect("prove max 8x8 note_v2");
+        assert!(
+            proof.proof_bytes_len() <= MAX_PROOF_JSON_BYTES,
+            "max-capacity note_v2 proof ({} bytes) exceeded MAX_PROOF_JSON_BYTES ({MAX_PROOF_JSON_BYTES})",
+            proof.proof_bytes_len()
+        );
+        verify_note_v2_transfer(&proof).expect("verify max 8x8 note_v2");
+
+        // Non-canonical JSON (trailing space / pretty formatting) must be rejected to block txid malleability.
+        let mut padded = proof.clone();
+        padded.proof_json.push(b' ');
+        assert!(
+            verify_note_v2_transfer(&padded).is_err(),
+            "whitespace-padded proof_json must be rejected"
+        );
+        let mut ws_prefix = proof;
+        ws_prefix.proof_json.insert(0, b'\n');
+        assert!(
+            verify_note_v2_transfer(&ws_prefix).is_err(),
+            "leading-newline proof_json must be rejected"
+        );
     }
 }

@@ -940,6 +940,26 @@ impl VeyDag {
                             .or_insert_with(|| header.parents.clone());
                     }
                 }
+                // Even if parents are missing, a valid second signature for (round, author) is
+                // cryptographic equivocation proof: record the equivocator and emit SlashEvidence
+                // immediately without admitting the orphan header into the DAG.
+                if let Some(existing) = self
+                    .headers
+                    .get(&(header.round, header.author_burn_commitment))
+                    .cloned()
+                {
+                    let existing_digest = existing.digest();
+                    if existing_digest != digest {
+                        self.known_equivocators
+                            .insert(header.author_burn_commitment);
+                        return Ok(Some(Self::build_slash_evidence(
+                            &existing,
+                            &header,
+                            existing_digest,
+                            digest,
+                        )));
+                    }
+                }
                 return Err(ConsensusError::InvalidParent);
             }
         }
@@ -1007,55 +1027,12 @@ impl VeyDag {
                         .push(digest);
                     self.try_commit_anchors();
                 }
-                if header.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA
-                    && existing.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA
-                {
-                    if let (Some((pk_e, sig_e)), Some((_, sig_h))) =
-                        (existing.pq_sig, header.pq_sig)
-                    {
-                        let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
-                            (existing_digest, sig_e, digest, sig_h)
-                        } else {
-                            (digest, sig_h, existing_digest, sig_e)
-                        };
-                        return Ok(Some(SlashEvidence {
-                            slash_tx: VeyTx::PqSlash {
-                                validator_id: header.author_burn_commitment,
-                                pq_pubkey: pk_e,
-                                epoch: header.epoch,
-                                round: header.round,
-                                digest_a,
-                                sig_a,
-                                digest_b,
-                                sig_b,
-                            },
-                        }));
-                    }
-                }
-                let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
-                    (
-                        existing_digest,
-                        existing.round_sig,
-                        digest,
-                        header.round_sig,
-                    )
-                } else {
-                    (
-                        digest,
-                        header.round_sig,
-                        existing_digest,
-                        existing.round_sig,
-                    )
-                };
-                return Ok(Some(SlashEvidence {
-                    slash_tx: VeyTx::Slash {
-                        burn_commitment: header.author_burn_commitment,
-                        digest_a,
-                        sig_a: Box::new(sig_a),
-                        digest_b,
-                        sig_b: Box::new(sig_b),
-                    },
-                }));
+                return Ok(Some(Self::build_slash_evidence(
+                    &existing,
+                    &header,
+                    existing_digest,
+                    digest,
+                )));
             }
             return Ok(None);
         }
@@ -1070,6 +1047,63 @@ impl VeyDag {
         self.author_round_digests.insert(key, vec![digest]);
         self.try_commit_anchors();
         Ok(None)
+    }
+
+    fn build_slash_evidence(
+        existing: &DagHeader,
+        header: &DagHeader,
+        existing_digest: [u8; 32],
+        digest: [u8; 32],
+    ) -> SlashEvidence {
+        if header.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA
+            && existing.crypto_suite == DAG_HEADER_SUITE_V2_MLDSA
+        {
+            if let (Some((pk_e, sig_e)), Some((_, sig_h))) =
+                (existing.pq_sig.as_ref(), header.pq_sig.as_ref())
+            {
+                let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
+                    (existing_digest, sig_e.clone(), digest, sig_h.clone())
+                } else {
+                    (digest, sig_h.clone(), existing_digest, sig_e.clone())
+                };
+                return SlashEvidence {
+                    slash_tx: VeyTx::PqSlash {
+                        validator_id: header.author_burn_commitment,
+                        pq_pubkey: pk_e.clone(),
+                        epoch: header.epoch,
+                        round: header.round,
+                        digest_a,
+                        sig_a,
+                        digest_b,
+                        sig_b,
+                    },
+                };
+            }
+        }
+        let (digest_a, sig_a, digest_b, sig_b) = if existing_digest < digest {
+            (
+                existing_digest,
+                existing.round_sig.clone(),
+                digest,
+                header.round_sig.clone(),
+            )
+        } else {
+            (
+                digest,
+                header.round_sig.clone(),
+                existing_digest,
+                existing.round_sig.clone(),
+            )
+        };
+        SlashEvidence {
+            slash_tx: VeyTx::Slash {
+                burn_commitment: header.author_burn_commitment,
+                digest_a,
+                sig_a: Box::new(sig_a),
+                digest_b,
+                sig_b: Box::new(sig_b),
+            },
+        }
     }
 
     fn causal_digests(&self, anchor_digest: [u8; 32]) -> HashSet<[u8; 32]> {
@@ -2838,10 +2872,9 @@ mod tests {
                 vec![r0_0.digest(), r0_1.digest(), dk.digest()],
                 0x98 + k,
             );
-            assert_eq!(
-                dag2.insert_header(h1k.clone()),
-                Err(ConsensusError::InvalidParent)
-            );
+            // Pre-parent equivocation detection emits SlashEvidence immediately without admitting h1k.
+            assert!(dag2.insert_header(h1k.clone()).unwrap().is_some());
+            assert!(!dag2.headers_by_digest.contains_key(&h1k.digest()));
             let _ = dag2.insert_header(dk).unwrap();
             let _ = dag2.insert_header(h1k);
         }

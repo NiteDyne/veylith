@@ -133,6 +133,9 @@ impl TrapdoorValidatorKey {
         }
         let idx = usize::try_from(round).ok()?;
         let k_er = Zeroizing::new(self.round_slope(schedule.epoch, round));
+        if *k_er == Scalar::ZERO {
+            return None;
+        }
         let slope_commitment = RistrettoPoint::mul_base(&k_er).compress().to_bytes();
         let slope_proof = schedule.tree.prove(idx)?;
         let c = hash_to_scalar(
@@ -146,6 +149,9 @@ impl TrapdoorValidatorKey {
                 &header_digest,
             ],
         );
+        if c == Scalar::ZERO {
+            return None;
+        }
         let y = self.nf_burn_secret + c * (*k_er);
         Some(RoundTrapdoorSig {
             epoch: schedule.epoch,

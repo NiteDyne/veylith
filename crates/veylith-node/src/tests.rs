@@ -263,8 +263,11 @@ fn wallet_scan_rejects_fake_memo_spoofing_and_non_native_masp_mixing() {
     let (commit_btc, range_btc) = RangeProof64::prove_asset(&mut rng, btc, 500, blind_btc);
     let memo_btc = encrypt_asset_note_memo(shared_btc, &stealth_btc, btc, 500, blind_btc, "btc");
     let btc_note = ShieldedOutput::new_asset(btc, stealth_btc, commit_btc, range_btc, memo_btc);
-    let btc_open = veylith_crypto::prove_blinding_excess(
+    let btc_open = veylith_crypto::prove_asset_pedersen_opening(
         &mut rng,
+        btc,
+        &btc_note.value_commit,
+        500,
         blind_btc,
         &LedgerState::compute_bridge_mint_binding(&btc_note, 500),
     );
@@ -3309,7 +3312,14 @@ fn multi_operator_p2p_equivocation_relays_slash_tx_and_converges() {
         .collect();
 
     let mesh_deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_announce = Instant::now() - Duration::from_secs(1);
     while Instant::now() < mesh_deadline && p2ps.iter().any(|p| p.known_peers().len() < 3) {
+        if last_announce.elapsed() >= Duration::from_millis(250) {
+            for p in &p2ps {
+                p.announce_peers();
+            }
+            last_announce = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -3492,7 +3502,12 @@ fn checkpoint_sync_bundle_roundtrip_and_tamper_rejection() {
 
     let mut rogue_signer = bundle.clone();
     let rogue_val = veylith_crypto::TrapdoorValidatorKey::generate(&mut rng);
-    let (rr, rs) = rogue_val.sign_checkpoint(&mut rng, &rogue_signer.bundle_digest);
+    let rogue_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+        rogue_signer.summary.epoch,
+        rogue_signer.summary.next_round,
+        &rogue_signer.bundle_digest,
+    );
+    let (rr, rs) = rogue_val.sign_checkpoint(&mut rng, &rogue_payload);
     rogue_signer.attestations[0] = CheckpointAttestation {
         validator_burn_commitment: rogue_val.burn_commitment,
         sig_r: rr,
@@ -4044,7 +4059,7 @@ fn multi_operator_four_nodes_aggregate_quorum_checkpoint_for_fifth_node_sync() {
         p.set_peers(peers);
         for (j, peer_p2p) in p2ps.iter().enumerate() {
             if j != i {
-                p.pin_tcp_peer(peer_p2p.local_addr(), peer_p2p.onion_pubkey())
+                p.pin_tcp_peer(peer_p2p.local_addr(), peer_p2p.tcp_peer_pin())
                     .expect("pin peer tcp pubkey");
             }
         }
@@ -4435,11 +4450,16 @@ fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_a
         &tampered.snapshot,
     )
     .expect("state digest");
+    let sd_tampered_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+        tampered.summary.epoch,
+        tampered.summary.next_round,
+        &sd_tampered,
+    );
     tampered.attestations = producer
         .validators
         .iter()
         .map(|v| {
-            let (r, s) = v.sign_checkpoint(&mut rng_re, &sd_tampered);
+            let (r, s) = v.sign_checkpoint(&mut rng_re, &sd_tampered_payload);
             CheckpointAttestation {
                 validator_burn_commitment: v.burn_commitment,
                 sig_r: r,
@@ -4467,7 +4487,12 @@ fn pass5_checkpoint_rejects_inflated_next_round_and_ws_fragment_tightens_limit_a
     let mut spam = Vec::new();
     for i in 0..40u64 {
         let d = veylith_crypto::hash32(b"byz.spam.ckpt", &[&i.to_le_bytes()]);
-        let (r, s) = byz.sign_checkpoint(&mut rng, &d);
+        let spam_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+            producer.epoch,
+            producer.next_round,
+            &d,
+        );
+        let (r, s) = byz.sign_checkpoint(&mut rng, &spam_payload);
         spam.push(P2pCheckpointAttestation {
             epoch: producer.epoch,
             next_round: producer.next_round,
@@ -4569,7 +4594,12 @@ fn checkpoint_blocks_single_validator_quorum_bypass_frontier_skip_and_ws_non_bin
         &forged.snapshot,
     )
     .expect("recompute forged state digest");
-    let (r, s) = byz.sign_checkpoint(&mut rng, &forged_state_digest);
+    let forged_sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+        forged.summary.epoch,
+        forged.summary.next_round,
+        &forged_state_digest,
+    );
+    let (r, s) = byz.sign_checkpoint(&mut rng, &forged_sign_payload);
     forged.attestations = vec![CheckpointAttestation {
         validator_burn_commitment: byz.burn_commitment,
         sig_r: r,
@@ -5699,7 +5729,7 @@ fn pq_observer_node_boots_from_public_genesis_committee_syncs_p2p_and_imports_ch
         for (j, other) in peers_all.iter().enumerate() {
             if i != j {
                 others.push(other.local_addr());
-                p.pin_tcp_peer(other.local_addr(), other.onion_pubkey())
+                p.pin_tcp_peer(other.local_addr(), other.tcp_peer_pin())
                     .expect("pin peer");
             }
         }
@@ -5912,7 +5942,7 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
         for (j, other) in p2ps.iter().enumerate() {
             if i != j {
                 others.push(other.local_addr());
-                p.pin_tcp_peer(other.local_addr(), other.onion_pubkey())
+                p.pin_tcp_peer(other.local_addr(), other.tcp_peer_pin())
                     .expect("pin peer");
             }
         }
@@ -5991,9 +6021,9 @@ fn offline_validator_catches_up_after_missed_committed_wave_over_p2p() {
     let mut peers3 = Vec::new();
     for p in &p2ps {
         peers3.push(p.local_addr());
-        p2p3.pin_tcp_peer(p.local_addr(), p.onion_pubkey())
+        p2p3.pin_tcp_peer(p.local_addr(), p.tcp_peer_pin())
             .expect("pin peer on 3");
-        p.pin_tcp_peer(p2p3.local_addr(), p2p3.onion_pubkey())
+        p.pin_tcp_peer(p2p3.local_addr(), p2p3.tcp_peer_pin())
             .expect("pin 3 on peer");
         let mut cur = p.known_peers();
         cur.push(p2p3.local_addr());

@@ -4,6 +4,11 @@
 use std::ops::{Add, Mul, Sub};
 use std::sync::OnceLock;
 
+use p3_field::{PrimeCharacteristicRing, PrimeField64};
+use p3_goldilocks::{
+    default_goldilocks_poseidon2_12, Goldilocks as P3Goldilocks, Poseidon2Goldilocks,
+};
+use p3_symmetric::Permutation;
 use serde::{Deserialize, Serialize};
 
 use crate::MerkleProof;
@@ -13,9 +18,6 @@ pub const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
 
 const WIDTH: usize = 12;
 const RATE: usize = 8;
-const EXTERNAL_HALF_ROUNDS: usize = 4;
-const INTERNAL_ROUNDS: usize = 22;
-const INTERNAL_DIAG: [u64; WIDTH] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
 
 /// Element of the prime field `F_p` where `p = 2^64 - 2^32 + 1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -40,6 +42,15 @@ impl Goldilocks {
     /// Reduces `v` modulo `GOLDILOCKS_MODULUS`.
     pub const fn new(v: u64) -> Self {
         Self(v % GOLDILOCKS_MODULUS)
+    }
+
+    /// Returns `Some(Self(v))` iff `v` is already canonical (`v < GOLDILOCKS_MODULUS`).
+    pub const fn try_from_u64(v: u64) -> Option<Self> {
+        if v < GOLDILOCKS_MODULUS {
+            Some(Self(v))
+        } else {
+            None
+        }
     }
 
     /// Returns the canonical `u64` representative in `[0, GOLDILOCKS_MODULUS)`.
@@ -113,126 +124,47 @@ impl Mul for Goldilocks {
     }
 }
 
-struct RoundConstants {
-    external_begin: [[Goldilocks; WIDTH]; EXTERNAL_HALF_ROUNDS],
-    internal: [Goldilocks; INTERNAL_ROUNDS],
-    external_end: [[Goldilocks; WIDTH]; EXTERNAL_HALF_ROUNDS],
+static P3_POSEIDON2_12: OnceLock<Poseidon2Goldilocks<WIDTH>> = OnceLock::new();
+
+fn p3_poseidon2_12() -> &'static Poseidon2Goldilocks<WIDTH> {
+    P3_POSEIDON2_12.get_or_init(default_goldilocks_poseidon2_12)
 }
 
-static ROUND_CONSTANTS: OnceLock<RoundConstants> = OnceLock::new();
-
-fn compute_round_constants() -> RoundConstants {
-    let mut xof = blake3::Hasher::new();
-    xof.update(b"veylith.poseidon2.goldilocks.w12.rc.v1");
-    let mut reader = xof.finalize_xof();
-
-    let mut next_fe = || -> Goldilocks {
-        let mut buf = [0u8; 8];
-        loop {
-            reader.fill(&mut buf);
-            let candidate = u64::from_le_bytes(buf);
-            if candidate < GOLDILOCKS_MODULUS {
-                return Goldilocks(candidate);
-            }
-        }
-    };
-
-    let mut external_begin = [[Goldilocks::ZERO; WIDTH]; EXTERNAL_HALF_ROUNDS];
-    for round in &mut external_begin {
-        for slot in round {
-            *slot = next_fe();
-        }
-    }
-    let mut internal = [Goldilocks::ZERO; INTERNAL_ROUNDS];
-    for slot in &mut internal {
-        *slot = next_fe();
-    }
-    let mut external_end = [[Goldilocks::ZERO; WIDTH]; EXTERNAL_HALF_ROUNDS];
-    for round in &mut external_end {
-        for slot in round {
-            *slot = next_fe();
-        }
-    }
-
-    RoundConstants {
-        external_begin,
-        internal,
-        external_end,
-    }
-}
-
-fn round_constants() -> &'static RoundConstants {
-    ROUND_CONSTANTS.get_or_init(compute_round_constants)
-}
-
-#[inline]
-fn mds_4x4(chunk: &mut [Goldilocks; 4]) {
-    // Circulant MDS matrix circ(2, 3, 1, 1) from Poseidon2 specification.
-    let [x0, x1, x2, x3] = *chunk;
-    let two = Goldilocks(2);
-    let three = Goldilocks(3);
-    chunk[0] = two * x0 + three * x1 + x2 + x3;
-    chunk[1] = x0 + two * x1 + three * x2 + x3;
-    chunk[2] = x0 + x1 + two * x2 + three * x3;
-    chunk[3] = three * x0 + x1 + x2 + two * x3;
-}
-
-#[inline]
-fn external_mds(state: &mut [Goldilocks; WIDTH]) {
-    for block in 0..3 {
-        let base = block * 4;
-        let mut chunk = [
-            state[base],
-            state[base + 1],
-            state[base + 2],
-            state[base + 3],
-        ];
-        mds_4x4(&mut chunk);
-        state[base..base + 4].copy_from_slice(&chunk);
-    }
-    for j in 0..4 {
-        let col_sum = state[j] + state[j + 4] + state[j + 8];
-        state[j] = state[j] + col_sum;
-        state[j + 4] = state[j + 4] + col_sum;
-        state[j + 8] = state[j + 8] + col_sum;
-    }
-}
-
-#[inline]
-fn internal_mds(state: &mut [Goldilocks; WIDTH]) {
-    let mut sum = Goldilocks::ZERO;
-    for s in state.iter() {
-        sum = sum + *s;
-    }
-    for (i, s) in state.iter_mut().enumerate() {
-        *s = *s * Goldilocks(INTERNAL_DIAG[i]) + sum;
-    }
-}
-
-/// Applies the width-12 Poseidon2 permutation over Goldilocks in place.
+/// Applies the canonical Plonky3 width-12 Poseidon2 permutation over Goldilocks in place.
+///
+/// Uses `p3_goldilocks::default_goldilocks_poseidon2_12()` so `veylith-crypto` matches
+/// `veylith-prover::poseidon2_air` round constants, external circulant MDS, and internal
+/// diagonal matrix bit-for-bit.
 pub fn poseidon2_permute(state: &mut [Goldilocks; WIDTH]) {
-    let rc = round_constants();
+    let mut p3_state =
+        core::array::from_fn(|i| P3Goldilocks::from_u64(state[i].0 % GOLDILOCKS_MODULUS));
+    p3_poseidon2_12().permute_mut(&mut p3_state);
+    for i in 0..WIDTH {
+        state[i] = Goldilocks(p3_state[i].as_canonical_u64());
+    }
+}
 
-    external_mds(state);
+/// Hashes `inputs` with canonical `domain_tag < GOLDILOCKS_MODULUS` using a Poseidon2 sponge.
+///
+/// Returns `None` if `domain_tag >= GOLDILOCKS_MODULUS` to prevent modular domain aliasing.
+pub fn try_poseidon2_hash(domain_tag: u64, inputs: &[Goldilocks]) -> Option<[Goldilocks; 4]> {
+    let domain_fe = Goldilocks::try_from_u64(domain_tag)?;
+    let mut state = [Goldilocks::ZERO; WIDTH];
+    state[RATE] = domain_fe;
+    state[RATE + 1] = Goldilocks::new(inputs.len() as u64);
 
-    for round_rc in &rc.external_begin {
-        for i in 0..WIDTH {
-            state[i] = (state[i] + round_rc[i]).sbox();
+    if inputs.is_empty() {
+        poseidon2_permute(&mut state);
+    } else {
+        for chunk in inputs.chunks(RATE) {
+            for (i, &val) in chunk.iter().enumerate() {
+                state[i] = state[i] + val;
+            }
+            poseidon2_permute(&mut state);
         }
-        external_mds(state);
     }
 
-    for &rc_0 in &rc.internal {
-        state[0] = (state[0] + rc_0).sbox();
-        internal_mds(state);
-    }
-
-    for round_rc in &rc.external_end {
-        for i in 0..WIDTH {
-            state[i] = (state[i] + round_rc[i]).sbox();
-        }
-        external_mds(state);
-    }
+    Some([state[0], state[1], state[2], state[3]])
 }
 
 /// Hashes `inputs` with `domain_tag` using a Poseidon2 sponge, returning 4 Goldilocks elements.
@@ -677,5 +609,23 @@ mod tests {
         // Empty-level flood must fail on the very first empty level during streaming deserialization.
         let empty_flood: Vec<Vec<[u8; 32]>> = (0..128).map(|_| Vec::new()).collect();
         assert!(Poseidon2Accumulator::deserialize(AccDe(empty_flood)).is_err());
+    }
+
+    #[test]
+    fn poseidon2_permute_matches_plonky3_goldilocks_12_bit_for_bit() {
+        assert_eq!(Goldilocks::try_from_u64(GOLDILOCKS_MODULUS), None);
+        assert_eq!(
+            Goldilocks::try_from_u64(GOLDILOCKS_MODULUS - 1),
+            Some(Goldilocks(GOLDILOCKS_MODULUS - 1))
+        );
+        assert_eq!(try_poseidon2_hash(GOLDILOCKS_MODULUS, &[]), None);
+
+        let mut ours = core::array::from_fn(|i| Goldilocks::new((i as u64 + 1) * 0x0123_4567_89ab));
+        let mut reference = core::array::from_fn(|i| P3Goldilocks::from_u64(ours[i].as_u64()));
+        poseidon2_permute(&mut ours);
+        default_goldilocks_poseidon2_12().permute_mut(&mut reference);
+        for i in 0..WIDTH {
+            assert_eq!(ours[i].as_u64(), reference[i].as_canonical_u64());
+        }
     }
 }

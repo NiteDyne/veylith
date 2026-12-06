@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    decompress_non_identity, hash32, hash_to_scalar, hash_wide, random_nonzero_scalar,
-    DeterministicRng,
+    decompress_non_identity, hash32, hash_to_scalar, hash_wide, hedged_nonzero_scalar,
+    random_nonzero_scalar, DeterministicRng,
 };
 
 /// Verified 32-byte unbiased VRF output `beta = BLAKE3(gamma)`.
@@ -104,13 +104,12 @@ impl VrfKeypair {
         let gamma_pt = self.secret * h_pt;
         let gamma = gamma_pt.compress().to_bytes();
 
-        let mut hedged_rand = Zeroizing::new([0u8; 32]);
-        rng.fill_bytes(&mut *hedged_rand);
-        let secret_bytes = Zeroizing::new(self.secret.to_bytes());
-        let k = Zeroizing::new(hash_to_scalar(
-            b"veylith.vrf.nonce.v1",
-            &[&*secret_bytes, &self.public, &h_bytes, &*hedged_rand],
-        ));
+        let k = hedged_nonzero_scalar(
+            rng,
+            b"veylith.vrf.nonce.v2",
+            &self.secret,
+            &[&self.public, &h_bytes],
+        );
         let u_bytes = RistrettoPoint::mul_base(&k).compress().to_bytes();
         let v_bytes = (*k * h_pt).compress().to_bytes();
 

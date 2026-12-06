@@ -1215,8 +1215,11 @@ fn run_attacks(rng: &mut DeterministicRng) {
         btc_rp,
         encrypt_asset_note_memo(btc_sh, &btc_st, btc_asset, btc_amt, btc_b, "btc"),
     );
-    let btc_open = prove_blinding_excess(
+    let btc_open = veylith_crypto::prove_asset_pedersen_opening(
         rng,
+        btc_asset,
+        &btc_note.value_commit,
+        btc_amt,
         btc_b,
         &LedgerState::compute_bridge_mint_binding(&btc_note, btc_amt),
     );
@@ -2538,8 +2541,9 @@ fn verify_attack_checks_23_to_28_pq_phases(rng: &mut DeterministicRng, victim_ro
     let cl_hdr = make_dag_header(&cl_val, &cl_sched, 0, vec![], [0x55; 32]);
     let err28b = dag.insert_header(cl_hdr).unwrap_err();
     assert_eq!(err28b, ConsensusError::ClassicalSuiteSunset);
+    let ckpt_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 2, &[0x77u8; 32]);
     let ckpt_sig = val_pq
-        .sign(rng, MLDSA65_CHECKPOINT_DOMAIN, &[0x77u8; 32])
+        .sign(rng, MLDSA65_CHECKPOINT_DOMAIN, &ckpt_payload)
         .expect("pq ckpt sig");
     let pq_att =
         P2pCheckpointAttestation::new_pq(1, 2, [0x77u8; 32], val_id, val_pq.public_key(), ckpt_sig);

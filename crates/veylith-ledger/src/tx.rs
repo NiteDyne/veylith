@@ -821,6 +821,10 @@ pub fn compute_register_pq_address_binding(
     hasher.finalize32()
 }
 
+/// Maximum canonical binary-encoded `VeyTx` length (`1,900 KiB`, strictly below `MAX_P2P_FRAME_BYTES = 2 MiB`
+/// so no transaction admitted via RPC can deadlock P2P gossip or consensus sync).
+pub const MAX_ENCODED_TX_BYTES: usize = 1_900 * 1024;
+
 impl VeyTx {
     /// Returns the cryptographic suite version byte governing this transaction variant.
     pub fn tx_suite_version(&self) -> u8 {
@@ -1041,9 +1045,14 @@ impl VeyTx {
         Self::decode_binary_with_policy(bytes, false)
     }
 
-    /// Decodes a canonical compact binary `VeyTx`, rejecting classical v1 tags (`0..=6`) at
-    /// byte 0 before any classical body decoding when `pq_only` is true.
+    /// Decodes a canonical compact binary `VeyTx`, rejecting oversized payloads or classical v1
+    /// tags (`0..=6`) at byte 0 before any classical body decoding when `pq_only` is true.
     pub fn decode_binary_with_policy(bytes: &[u8], pq_only: bool) -> Result<Self, LedgerError> {
+        if bytes.len() > MAX_ENCODED_TX_BYTES {
+            return Err(LedgerError::CorruptSnapshot(
+                "binary VeyTx exceeds MAX_ENCODED_TX_BYTES",
+            ));
+        }
         let mut r = codec::BinReader::new(bytes);
         let tx = codec::read_tx_with_policy(&mut r, pq_only)?;
         r.finish()?;

@@ -421,6 +421,9 @@ pub fn decrypt_note_memo(
     if text_len > MAX_MEMO_TEXT_LEN {
         return None;
     }
+    if plain[73 + text_len..].iter().any(|&b| b != 0) {
+        return None;
+    }
     let note_text = std::str::from_utf8(&plain[73..73 + text_len])
         .ok()?
         .to_owned();

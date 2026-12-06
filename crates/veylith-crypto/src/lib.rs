@@ -272,13 +272,8 @@ pub(crate) fn hedged_nonzero_scalar(
 }
 
 pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
+    use subtle::ConstantTimeEq;
+    a.ct_eq(b).into()
 }
 
 pub(crate) fn decompress_non_identity(bytes: &[u8; 32]) -> Option<RistrettoPoint> {

@@ -9,7 +9,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use curve25519_dalek::{ristretto::CompressedRistretto, scalar::Scalar};
 use rand_core::{OsRng, RngCore};
@@ -29,42 +29,63 @@ use crate::{
 
 const MAX_HANDSHAKE_PAD: usize = 64;
 const MAX_FRAME_PAD: usize = 128;
-const OBFS_CLIENT_KEY_MATERIAL_LEN: usize = 32 + HYBRID_KEM_PUBLIC_KEY_LEN;
+const OBFS_MAX_CLOCK_SKEW_SECS: u64 = 600;
+const OBFS_CLIENT_KEY_MATERIAL_LEN: usize = 32 + 8 + HYBRID_KEM_PUBLIC_KEY_LEN;
 const OBFS_SERVER_KEY_MATERIAL_LEN: usize = 32 + HYBRID_KEM_CIPHERTEXT_LEN;
 pub(crate) const OBFS_CLIENT_HDR_LEN: usize = 16 + OBFS_CLIENT_KEY_MATERIAL_LEN + 16 + 1;
 pub(crate) const OBFS_SERVER_HDR_LEN: usize = 16 + OBFS_SERVER_KEY_MATERIAL_LEN + 16 + 1;
-const MAX_OBFS_REPLAY_TAGS: usize = 32_768;
+const MAX_OBFS_REPLAY_TAGS: usize = 65_536;
 
 /// Alias for static bridge node keypair (`Ristretto255`, zeroized on drop).
 pub type BridgeKeypair = OnionKeypair;
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[derive(Default)]
 struct ObfsReplayState {
-    order: VecDeque<[u8; 16]>,
+    order: VecDeque<([u8; 16], u64)>,
     set: HashSet<[u8; 16]>,
 }
 
-/// Bounded FIFO replay cache rejecting captured obfuscated client handshakes.
+/// Bounded time-windowed replay cache rejecting captured obfuscated client handshakes.
+/// Entries are evicted only after their `2 * OBFS_MAX_CLOCK_SKEW_SECS` validity window expires;
+/// if the active window is saturated, new handshakes fail closed rather than evicting live tags.
 #[derive(Clone, Default)]
 pub struct ObfsReplayFilter {
     inner: Arc<Mutex<ObfsReplayState>>,
 }
 
 impl ObfsReplayFilter {
-    /// Records an authenticated client tag if unseen; returns `false` on replay.
+    /// Records an authenticated client tag if unseen at the current wall-clock time; returns `false` on replay.
     pub fn record_fresh(&self, tag: [u8; 16]) -> bool {
+        self.record_fresh_at(tag, now_unix_secs())
+    }
+
+    /// Records an authenticated client tag at `now_secs`, sweeping expired tags before insertion.
+    pub fn record_fresh_at(&self, tag: [u8; 16], now_secs: u64) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
-        if !guard.set.insert(tag) {
-            return false;
-        }
-        if guard.order.len() >= MAX_OBFS_REPLAY_TAGS {
-            if let Some(evicted) = guard.order.pop_front() {
-                guard.set.remove(&evicted);
+        while let Some((_, exp)) = guard.order.front() {
+            if *exp <= now_secs {
+                if let Some((expired_tag, _)) = guard.order.pop_front() {
+                    guard.set.remove(&expired_tag);
+                }
+            } else {
+                break;
             }
         }
-        guard.order.push_back(tag);
+        if guard.set.contains(&tag) || guard.order.len() >= MAX_OBFS_REPLAY_TAGS {
+            return false;
+        }
+        guard.set.insert(tag);
+        let expires_at = now_secs.saturating_add(OBFS_MAX_CLOCK_SKEW_SECS.saturating_mul(2));
+        guard.order.push_back((tag, expires_at));
         true
     }
 }
@@ -96,13 +117,15 @@ fn client_auth_tag(
     bridge_pk: &[u8; 32],
     nonce: &[u8; 16],
     client_ephem: &[u8; 32],
+    ts_secs: u64,
     client_kem_pk: &[u8; HYBRID_KEM_PUBLIC_KEY_LEN],
     masked_pad_len: u8,
 ) -> [u8; 16] {
     let mut h = blake3::Hasher::new_keyed(bridge_pk);
-    h.update(b"veylith.obfs.client_auth.v3");
+    h.update(b"veylith.obfs.client_auth.v4");
     h.update(nonce);
     h.update(client_ephem);
+    h.update(&ts_secs.to_le_bytes());
     h.update(client_kem_pk);
     h.update(&[masked_pad_len]);
     let digest = h.finalize();
@@ -116,6 +139,7 @@ fn server_auth_tag(
     shared_static: &[u8; 32],
     client_nonce: &[u8; 16],
     client_ephem: &[u8; 32],
+    ts_secs: u64,
     client_kem_pk: &[u8; HYBRID_KEM_PUBLIC_KEY_LEN],
     srv_nonce: &[u8; 16],
     srv_ephem: &[u8; 32],
@@ -123,9 +147,10 @@ fn server_auth_tag(
     masked_srv_pad_len: u8,
 ) -> [u8; 16] {
     let mut h = blake3::Hasher::new_keyed(shared_static);
-    h.update(b"veylith.obfs.srv_auth.v4");
+    h.update(b"veylith.obfs.srv_auth.v5");
     h.update(client_nonce);
     h.update(client_ephem);
+    h.update(&ts_secs.to_le_bytes());
     h.update(client_kem_pk);
     h.update(srv_nonce);
     h.update(srv_ephem);
@@ -272,6 +297,7 @@ impl ObfsBridgeStream {
 
         let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(1500))
             .map_err(|e| NetError::Io(e.to_string()))?;
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
 
         let mut nonce = [0u8; 16];
@@ -285,9 +311,11 @@ impl ObfsBridgeStream {
         })?;
         let client_kem_pk_bytes = client_kem_kp.public_key().to_byte_array();
 
+        let ts_secs = now_unix_secs();
+        let ts_le = ts_secs.to_le_bytes();
         let (mask_stream, pad_mask) = compute_obfs_mask_stream(
             bridge_pk,
-            b"veylith.obfs.client_mask.v2",
+            b"veylith.obfs.client_mask.v3",
             &nonce,
             OBFS_CLIENT_KEY_MATERIAL_LEN,
         );
@@ -295,8 +323,11 @@ impl ObfsBridgeStream {
         for i in 0..32 {
             masked_km[i] = e_pub[i] ^ mask_stream[i];
         }
+        for i in 0..8 {
+            masked_km[32 + i] = ts_le[i] ^ mask_stream[32 + i];
+        }
         for i in 0..HYBRID_KEM_PUBLIC_KEY_LEN {
-            masked_km[32 + i] = client_kem_pk_bytes[i] ^ mask_stream[32 + i];
+            masked_km[40 + i] = client_kem_pk_bytes[i] ^ mask_stream[40 + i];
         }
         let mut rand_byte = [0u8; 1];
         OsRng.fill_bytes(&mut rand_byte);
@@ -306,6 +337,7 @@ impl ObfsBridgeStream {
             bridge_pk,
             &nonce,
             &e_pub,
+            ts_secs,
             &client_kem_pk_bytes,
             masked_pad_len,
         );
@@ -353,6 +385,7 @@ impl ObfsBridgeStream {
             &shared_static,
             &nonce,
             &e_pub,
+            ts_secs,
             &client_kem_pk_bytes,
             &srv_nonce,
             &s_pub,
@@ -380,20 +413,25 @@ impl ObfsBridgeStream {
                 "bridge server hybrid KEM decapsulation failed",
             ))
         })?;
+        let mut srv_pad = vec![0u8; srv_pad_len];
         if srv_pad_len > 0 {
-            let mut drain = vec![0u8; srv_pad_len];
-            read_exact_with_deadline(&mut stream, &mut drain, deadline)?;
+            read_exact_with_deadline(&mut stream, &mut srv_pad, deadline)?;
         }
 
         let shared_ephem = Zeroizing::new((*e_sk * s_pt).compress().to_bytes());
         let mut th = blake3::Hasher::new();
-        th.update(b"veylith.obfs.transcript.v2");
+        th.update(b"veylith.obfs.transcript.v3");
         th.update(&nonce);
         th.update(&e_pub);
+        th.update(&ts_le);
         th.update(&client_kem_pk_bytes);
+        th.update(&(pad.len() as u32).to_le_bytes());
+        th.update(&pad);
         th.update(&srv_nonce);
         th.update(&s_pub);
         th.update(&kem_ct_bytes);
+        th.update(&(srv_pad.len() as u32).to_le_bytes());
+        th.update(&srv_pad);
         let transcript_hash = *th.finalize().as_bytes();
         let keys = derive_bridge_session_keys(
             true,
@@ -416,6 +454,7 @@ impl ObfsBridgeStream {
         bridge_key: &BridgeKeypair,
         replay_filter: Option<&ObfsReplayFilter>,
     ) -> Result<Self, NetError> {
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
         let bridge_pk = bridge_key.public();
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
@@ -431,7 +470,7 @@ impl ObfsBridgeStream {
         nonce.copy_from_slice(&hdr[0..16]);
         let (mask_stream, pad_mask) = compute_obfs_mask_stream(
             &bridge_pk,
-            b"veylith.obfs.client_mask.v2",
+            b"veylith.obfs.client_mask.v3",
             &nonce,
             OBFS_CLIENT_KEY_MATERIAL_LEN,
         );
@@ -439,9 +478,14 @@ impl ObfsBridgeStream {
         for i in 0..32 {
             e_pub[i] = hdr[16 + i] ^ mask_stream[i];
         }
+        let mut ts_le = [0u8; 8];
+        for i in 0..8 {
+            ts_le[i] = hdr[16 + 32 + i] ^ mask_stream[32 + i];
+        }
+        let ts_secs = u64::from_le_bytes(ts_le);
         let mut client_kem_pk_bytes = [0u8; HYBRID_KEM_PUBLIC_KEY_LEN];
         for i in 0..HYBRID_KEM_PUBLIC_KEY_LEN {
-            client_kem_pk_bytes[i] = hdr[16 + 32 + i] ^ mask_stream[32 + i];
+            client_kem_pk_bytes[i] = hdr[16 + 40 + i] ^ mask_stream[40 + i];
         }
         let tag_off = 16 + OBFS_CLIENT_KEY_MATERIAL_LEN;
         let mut got_tag = [0u8; 16];
@@ -449,15 +493,20 @@ impl ObfsBridgeStream {
         let masked_pad_len = hdr[tag_off + 16];
         let pad_len = usize::from(masked_pad_len ^ pad_mask);
 
-        // Authenticate client MAC before decompressing untrusted curve or ML-KEM bytes to avoid probe timing side channels.
+        // Authenticate client MAC before checking timestamp or decompressing untrusted curve/KEM bytes.
         let exp_tag = client_auth_tag(
             &bridge_pk,
             &nonce,
             &e_pub,
+            ts_secs,
             &client_kem_pk_bytes,
             masked_pad_len,
         );
         if !ct_eq_16(&exp_tag, &got_tag) || pad_len >= MAX_HANDSHAKE_PAD {
+            return Err(NetError::InvalidHandshake);
+        }
+        let now_secs = now_unix_secs();
+        if now_secs.abs_diff(ts_secs) > OBFS_MAX_CLOCK_SKEW_SECS {
             return Err(NetError::InvalidHandshake);
         }
         let Some(e_pt) = CompressedRistretto(e_pub)
@@ -469,13 +518,13 @@ impl ObfsBridgeStream {
         let client_kem_pk = HybridKemPublicKey::from_bytes(&client_kem_pk_bytes)
             .map_err(|_| NetError::InvalidHandshake)?;
         if let Some(filter) = replay_filter {
-            if !filter.record_fresh(got_tag) {
+            if !filter.record_fresh_at(got_tag, now_secs) {
                 return Err(NetError::InvalidHandshake);
             }
         }
+        let mut client_pad = vec![0u8; pad_len];
         if pad_len > 0 {
-            let mut drain = vec![0u8; pad_len];
-            read_exact_with_deadline(&mut stream, &mut drain, deadline)?;
+            read_exact_with_deadline(&mut stream, &mut client_pad, deadline)?;
         }
 
         let mut srv_nonce = [0u8; 16];
@@ -511,6 +560,7 @@ impl ObfsBridgeStream {
             &shared_static,
             &nonce,
             &e_pub,
+            ts_secs,
             &client_kem_pk_bytes,
             &srv_nonce,
             &s_pub,
@@ -533,13 +583,18 @@ impl ObfsBridgeStream {
 
         let shared_ephem = Zeroizing::new((*s_sk * e_pt).compress().to_bytes());
         let mut th = blake3::Hasher::new();
-        th.update(b"veylith.obfs.transcript.v2");
+        th.update(b"veylith.obfs.transcript.v3");
         th.update(&nonce);
         th.update(&e_pub);
+        th.update(&ts_le);
         th.update(&client_kem_pk_bytes);
+        th.update(&(client_pad.len() as u32).to_le_bytes());
+        th.update(&client_pad);
         th.update(&srv_nonce);
         th.update(&s_pub);
         th.update(&kem_ct_bytes);
+        th.update(&(srv_pad.len() as u32).to_le_bytes());
+        th.update(&srv_pad);
         let transcript_hash = *th.finalize().as_bytes();
         let keys = derive_bridge_session_keys(
             false,

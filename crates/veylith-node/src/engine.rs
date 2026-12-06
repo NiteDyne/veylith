@@ -1981,7 +1981,11 @@ impl NodeEngine {
                     } else if let Ok(sig) = pq_v.sign(
                         &mut OsRng,
                         veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
-                        &state_digest,
+                        &veylith_crypto::checkpoint_attestation_sign_payload(
+                            summary.epoch,
+                            summary.next_round,
+                            &state_digest,
+                        ),
                     ) {
                         merged.insert(
                             vid,
@@ -2012,7 +2016,12 @@ impl NodeEngine {
                         },
                     );
                 } else {
-                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &state_digest);
+                    let sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+                        summary.epoch,
+                        summary.next_round,
+                        &state_digest,
+                    );
+                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &sign_payload);
                     merged.insert(
                         v.burn_commitment,
                         CheckpointAttestation {
@@ -2057,6 +2066,11 @@ impl NodeEngine {
                 return Ok((prev_atts.clone(), false));
             }
         }
+        let sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+            summary.epoch,
+            summary.next_round,
+            &state_digest,
+        );
         let mut atts = Vec::new();
         for idx in self.local_signer_indices() {
             if self.dag.pq_only_mode {
@@ -2066,7 +2080,7 @@ impl NodeEngine {
                         if let Ok(sig) = pq_v.sign(
                             &mut OsRng,
                             veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
-                            &state_digest,
+                            &sign_payload,
                         ) {
                             atts.push(P2pCheckpointAttestation::new_pq(
                                 summary.epoch,
@@ -2081,7 +2095,7 @@ impl NodeEngine {
                 }
             } else if let Some(v) = self.validators.get(idx) {
                 if self.is_active_committee_signer(&v.burn_commitment) {
-                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &state_digest);
+                    let (sig_r, sig_s) = v.sign_checkpoint(&mut OsRng, &sign_payload);
                     atts.push(P2pCheckpointAttestation {
                         epoch: summary.epoch,
                         next_round: summary.next_round,
@@ -2516,9 +2530,14 @@ impl NodeEngine {
                         ));
                     }
                 }
+                let expected_sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+                    bundle.summary.epoch,
+                    bundle.summary.next_round,
+                    &expected_state_digest,
+                );
                 if !pq_pk.verify(
                     veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
-                    &expected_state_digest,
+                    &expected_sign_payload,
                     pq_sig,
                 ) {
                     return Err(String::from(
@@ -2531,9 +2550,14 @@ impl NodeEngine {
                         "PQ validator ID used with classical checkpoint attestation",
                     ));
                 }
+                let expected_sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+                    bundle.summary.epoch,
+                    bundle.summary.next_round,
+                    &expected_state_digest,
+                );
                 if !verify_checkpoint_sig(
                     &att.validator_burn_commitment,
-                    &expected_state_digest,
+                    &expected_sign_payload,
                     &att.sig_r,
                     &att.sig_s,
                 ) {
@@ -5218,7 +5242,16 @@ impl NodeEngine {
     }
 
     pub(crate) fn tx_digest(tx: &VeyTx) -> Result<[u8; 32], String> {
+        const _: () =
+            assert!(veylith_ledger::MAX_ENCODED_TX_BYTES < veylith_net::MAX_P2P_FRAME_BYTES);
         let raw = tx.encode_binary();
+        if raw.len() > veylith_ledger::MAX_ENCODED_TX_BYTES {
+            return Err(format!(
+                "encoded transaction ({} bytes) exceeds MAX_ENCODED_TX_BYTES ({})",
+                raw.len(),
+                veylith_ledger::MAX_ENCODED_TX_BYTES
+            ));
+        }
         Ok(hash32(b"veylith.tx.id.v1", &[&raw]))
     }
 
@@ -6161,6 +6194,7 @@ impl NodeEngine {
             p2p_peers: self.p2p_peer_count(),
             faucet_enabled: self.faucet_enabled,
             onion_pubkey: Some(encode_hex(&self.onion_pubkey())),
+            tcp_peer_pin: Some(encode_hex(&self.active_onion_keypair().peer_v4_pin())),
             onion_kem_pubkey: Some(encode_hex(
                 &self.active_onion_keypair().kem_public().to_byte_array(),
             )),
@@ -7057,7 +7091,10 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                         outgoing_manifests.extend(gossip.manifests);
                         outgoing_hdrs.extend(gossip.headers);
                     }
-                    if !raw_hdrs.is_empty() || received_manifests_or_txs {
+                    if !raw_hdrs.is_empty()
+                        || received_manifests_or_txs
+                        || (should_rebroadcast && guard.has_unapplied_local_work())
+                    {
                         let (_, hdrs, manifests, slash_txs) = guard.apply_remote_headers(raw_hdrs);
                         outgoing_manifests.extend(manifests);
                         outgoing_hdrs.extend(hdrs);

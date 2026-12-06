@@ -17,7 +17,10 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::pq_kem::{
     HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey, HYBRID_KEM_CIPHERTEXT_LEN,
 };
-use crate::{hash_to_scalar, hedged_nonzero_scalar, is_valid_non_identity_point, DeterministicRng};
+use crate::pq_sig::{MlDsa65Keypair, MlDsa65PublicKey};
+use crate::{
+    hash32, hash_to_scalar, hedged_nonzero_scalar, is_valid_non_identity_point, DeterministicRng,
+};
 
 /// Classical Ristretto255 Sphinx wire version (`v1`).
 pub const ONION_VERSION: u8 = 1;
@@ -91,6 +94,7 @@ pub struct OnionKeypair {
     secret: Scalar,
     public: [u8; 32],
     kem: HybridKemKeypair,
+    peer_mldsa: MlDsa65Keypair,
 }
 
 impl Drop for OnionKeypair {
@@ -102,7 +106,7 @@ impl Drop for OnionKeypair {
 
 fn derive_onion_material_from_master_seed(
     master_seed: &[u8; 32],
-) -> (Scalar, [u8; 32], HybridKemKeypair) {
+) -> (Scalar, [u8; 32], HybridKemKeypair, MlDsa65Keypair) {
     let mut counter = 0u32;
     let secret = loop {
         let ctr_bytes = counter.to_le_bytes();
@@ -120,11 +124,36 @@ fn derive_onion_material_from_master_seed(
     h.update(master_seed);
     let kem_seed = Zeroizing::new(*h.finalize().as_bytes());
     let kem = HybridKemKeypair::from_seed_infallible(&kem_seed);
-    (secret, public, kem)
+
+    let mut dsa_ctr = 0u32;
+    let peer_mldsa = loop {
+        let mut dh = blake3::Hasher::new_derive_key("veylith.p2p.peer_mldsa65.v4");
+        dh.update(master_seed);
+        if dsa_ctr > 0 {
+            dh.update(&dsa_ctr.to_le_bytes());
+        }
+        let dsa_seed = Zeroizing::new(*dh.finalize().as_bytes());
+        if let Ok(kp) = MlDsa65Keypair::from_seed(&dsa_seed) {
+            break kp;
+        }
+        dsa_ctr = dsa_ctr.wrapping_add(1);
+    };
+
+    (secret, public, kem, peer_mldsa)
+}
+
+/// Computes the 32-byte post-quantum v4 peer identity pin binding both classical and `ML-DSA-65`
+/// static peer identities (`BLAKE3(classical_pk || mldsa_pk_commitment)`).
+#[must_use]
+pub fn compute_peer_v4_pin(classical_pk: &[u8; 32], mldsa_pk_commitment: &[u8; 32]) -> [u8; 32] {
+    hash32(
+        b"veylith.p2p.peer_pin.v4",
+        &[classical_pk, mldsa_pk_commitment],
+    )
 }
 
 impl OnionKeypair {
-    /// Generates a fresh Ristretto255 + hybrid ML-KEM-768 onion identity keypair using `rng`.
+    /// Generates a fresh Ristretto255 + hybrid ML-KEM-768 + ML-DSA-65 peer identity keypair.
     pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
         let mut master_seed = Zeroizing::new([0u8; 32]);
         loop {
@@ -133,12 +162,14 @@ impl OnionKeypair {
                 break;
             }
         }
-        let (secret, public, kem) = derive_onion_material_from_master_seed(&master_seed);
+        let (secret, public, kem, peer_mldsa) =
+            derive_onion_material_from_master_seed(&master_seed);
         Self {
             master_seed: *master_seed,
             secret,
             public,
             kem,
+            peer_mldsa,
         }
     }
 
@@ -163,23 +194,44 @@ impl OnionKeypair {
         &self.kem
     }
 
+    /// Returns a reference to this node's paired FIPS 204 `ML-DSA-65` peer authentication keypair.
+    pub fn peer_mldsa_keypair(&self) -> &MlDsa65Keypair {
+        &self.peer_mldsa
+    }
+
+    /// Returns this node's FIPS 204 `ML-DSA-65` peer authentication public key (`1,952` bytes).
+    pub fn peer_mldsa_public(&self) -> MlDsa65PublicKey {
+        self.peer_mldsa.public_key()
+    }
+
+    /// Returns the 32-byte BLAKE3 commitment to this node's `ML-DSA-65` peer authentication key.
+    pub fn peer_mldsa_pk_commitment(&self) -> [u8; 32] {
+        self.peer_mldsa.public_key().pk_commitment()
+    }
+
+    /// Returns the 32-byte v4 post-quantum peer identity pin (`BLAKE3(classical_pk || mldsa_pk_commitment)`).
+    pub fn peer_v4_pin(&self) -> [u8; 32] {
+        compute_peer_v4_pin(&self.public, &self.peer_mldsa_pk_commitment())
+    }
+
     /// Exports the independent 32-byte master seed wrapped in `Zeroizing`.
     pub fn to_master_seed(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.master_seed)
     }
 
-    /// Reconstructs an `OnionKeypair` (both Ristretto255 and `HybridKemKeypair`) from a non-zero
-    /// 32-byte master seed.
+    /// Reconstructs an `OnionKeypair` (Ristretto255, `HybridKemKeypair`, and `MlDsa65Keypair`)
+    /// from a non-zero 32-byte master seed.
     pub fn from_master_seed(master_seed: &[u8; 32]) -> Result<Self, OnionError> {
         if *master_seed == [0u8; 32] {
             return Err(OnionError::InvalidPublicKey);
         }
-        let (secret, public, kem) = derive_onion_material_from_master_seed(master_seed);
+        let (secret, public, kem, peer_mldsa) = derive_onion_material_from_master_seed(master_seed);
         Ok(Self {
             master_seed: *master_seed,
             secret,
             public,
             kem,
+            peer_mldsa,
         })
     }
 

@@ -10,9 +10,11 @@
 //! - `fcmp`: in-circuit depth-32 Poseidon2-12 Full-Chain Membership Proof AIR (`VeyFcmpAir`).
 //!
 //! Both circuits instantiate zero-knowledge `HidingFriPcs` + `MerkleTreeHidingMmcs` over Goldilocks
-//! (`log_blowup = 2`, `num_queries = 56`, `query_proof_of_work_bits = 16`,
-//! `batch_proof_of_work_bits = 10`, `commit_proof_of_work_bits = 10`,
-//! `ood_proof_of_work_bits = 16`, `128`-bit conjectured FRI and OOD security).
+//! with a degree-3 (`192`-bit `CubicTrinomialExtensionField`) challenge field
+//! (`log_blowup = 3`, `num_queries = 60`, `query_proof_of_work_bits = 16`,
+//! `batch_proof_of_work_bits = 12`, `commit_proof_of_work_bits = 12`,
+//! `ood_proof_of_work_bits = 16`, `>= 128`-bit composite conjectured security and
+//! `>= 100`-bit proven Johnson-bound security across all AIRs).
 
 use std::fmt;
 
@@ -31,10 +33,10 @@ pub use note_v2::{
 };
 
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
-use p3_challenger::DuplexChallenger;
+use p3_challenger::{CanObserve, DuplexChallenger};
 use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
-use p3_field::extension::BinomialExtensionField;
+use p3_field::extension::CubicTrinomialExtensionField;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_fri::{FriParameters, HidingFriPcs};
 use p3_goldilocks::{default_goldilocks_poseidon2_12, Goldilocks, Poseidon2Goldilocks};
@@ -57,12 +59,18 @@ pub type BatchDigest = [u64; 4];
 pub const DOMAIN_BATCH_SPONGE_A: u64 = 0x5659_4C54_5F42_5405;
 /// Domain tag for `VeyBatchAir` Phase B (output commitment) Poseidon2-12 absorption.
 pub const DOMAIN_BATCH_SPONGE_B: u64 = 0x5659_4C54_5F42_5406;
+/// Circuit domain separator pre-absorbed into the Fiat-Shamir challenger for `VeyBatchAir`.
+pub const CIRCUIT_DOMAIN_BATCH: u64 = 0x5659_4C54_4349_5201;
+/// Circuit domain separator pre-absorbed into the Fiat-Shamir challenger for `VeyFcmpAir`.
+pub const CIRCUIT_DOMAIN_FCMP: u64 = 0x5659_4C54_4349_5202;
+/// Circuit domain separator pre-absorbed into the Fiat-Shamir challenger for `VeyNoteV2Air`.
+pub const CIRCUIT_DOMAIN_NOTE_V2: u64 = 0x5659_4C54_4349_5203;
 
 /// Goldilocks prime modulus `p = 2^64 - 2^32 + 1`.
 pub const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
-/// Minimum padded STARK trace height (`2^7 = 128` rows, satisfying `HidingFriPcs` hiding budget
-/// `2 * (num_queries + ext_deg * num_points) = 2 * (56 + 2 * 2) = 120 <= 128`).
-pub const MIN_BATCH_TRACE_ROWS: usize = 128;
+/// Minimum padded STARK trace height (`2^8 = 256` rows, satisfying `HidingFriPcs` hiding budget
+/// `2 * (num_queries + ext_deg * num_points) = 2 * (60 + 3 * 2) = 132 <= 256`).
+pub const MIN_BATCH_TRACE_ROWS: usize = 256;
 /// Maximum trace height (`2^14 = 16,384` rows), guaranteeing `MAX_BATCH_ROWS * 2^FEE_VALUE_BITS < 2^54`.
 pub const MAX_BATCH_ROWS: usize = 16_384;
 /// Maximum transaction transitions per batch (`MAX_BATCH_ROWS / 2 = 8,192` txs at 2 absorb rows/tx).
@@ -76,22 +84,23 @@ pub const FEE_VALUE_BITS: usize = 40;
 pub const MAX_OUT_MOTES: u64 = 1u64 << OUT_VALUE_BITS;
 /// Maximum exclusive fee value (`2^40`).
 pub const MAX_FEE_MOTES: u64 = 1u64 << FEE_VALUE_BITS;
-/// FRI blowup factor (`log_blowup = 2` -> `4x` LDE domain).
-pub const FRI_LOG_BLOWUP: usize = 2;
-/// FRI query count (`num_queries = 56`).
-pub const FRI_NUM_QUERIES: usize = 56;
+/// FRI blowup factor (`log_blowup = 3` -> `8x` LDE domain, `rho = 1/8`).
+pub const FRI_LOG_BLOWUP: usize = 3;
+/// FRI query count (`num_queries = 60`).
+pub const FRI_NUM_QUERIES: usize = 60;
 /// FRI query PoW grinding bits (`query_proof_of_work_bits = 16`).
 pub const FRI_QUERY_POW_BITS: usize = 16;
-/// FRI batch-opening PoW grinding bits (`batch_proof_of_work_bits = 10`).
-pub const FRI_BATCH_POW_BITS: usize = 10;
-/// FRI folding commit-phase PoW grinding bits (`commit_proof_of_work_bits = 10`).
-pub const FRI_COMMIT_POW_BITS: usize = 10;
-/// Out-of-domain sampling PoW grinding bits (`ood_proof_of_work_bits = 16`), lifting OOD soundness above 128 bits.
+/// FRI batch-opening PoW grinding bits (`batch_proof_of_work_bits = 12`).
+pub const FRI_BATCH_POW_BITS: usize = 12;
+/// FRI folding commit-phase PoW grinding bits (`commit_proof_of_work_bits = 12`).
+pub const FRI_COMMIT_POW_BITS: usize = 12;
+/// Out-of-domain sampling PoW grinding bits (`ood_proof_of_work_bits = 16`).
 pub const STARK_OOD_POW_BITS: usize = 16;
-/// Conjectured FRI soundness: `log_blowup * num_queries + query_pow_bits = 2 * 56 + 16 = 128` bits.
+/// Conjectured FRI query soundness (`log_blowup * num_queries + query_pow_bits = 3 * 60 + 16 = 196` bits,
+/// capped by 128-bit Merkle collision resistance).
 pub const CONJECTURED_SOUNDNESS_BITS: usize = FRI_LOG_BLOWUP * FRI_NUM_QUERIES + FRI_QUERY_POW_BITS;
-/// Maximum accepted serialized STARK proof JSON byte length (`4 MiB`).
-pub const MAX_PROOF_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum accepted serialized STARK proof JSON byte length (`1.5 MiB`, strictly below `2 MiB` P2P frame cap).
+pub const MAX_PROOF_JSON_BYTES: usize = 1_536 * 1024;
 
 const COL_IS_ACTIVE: usize = 0;
 const COL_IS_PHASE_B: usize = 1;
@@ -115,7 +124,7 @@ const NUM_PUBLIC_VALUES: usize = 14;
 
 /// Number of random Goldilocks salt elements hashed into each Merkle leaf (`4 * 64 = 256` bits).
 pub const HIDING_MMCS_SALT_ELEMS: usize = 4;
-/// Number of random masking codewords appended by `HidingFriPcs` (`>= Challenge::DIMENSION = 2`).
+/// Number of random masking codewords appended by `HidingFriPcs` (`>= Challenge::DIMENSION = 3`).
 pub const HIDING_RANDOM_CODEWORDS: usize = 4;
 
 type Val = Goldilocks;
@@ -132,7 +141,7 @@ type ValMmcs = MerkleTreeHidingMmcs<
     4,
     HIDING_MMCS_SALT_ELEMS,
 >;
-type Challenge = BinomialExtensionField<Val, 2>;
+type Challenge = CubicTrinomialExtensionField<Val>;
 type ChallengeMmcs = ExtensionMmcs<Val, Challenge, ValMmcs>;
 type Challenger = DuplexChallenger<Val, Perm, 12, 8>;
 type Dft = Radix2DitParallel<Val>;
@@ -167,8 +176,8 @@ pub struct BatchPublicInputs {
     pub trace_rows: usize,
 }
 
-/// Maximum serialized STARK proof payload accepted during deserialization (`4 MiB`).
-pub const MAX_STARK_PROOF_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum serialized STARK proof payload accepted during deserialization (`1.5 MiB`).
+pub const MAX_STARK_PROOF_JSON_BYTES: usize = MAX_PROOF_JSON_BYTES;
 
 pub(crate) fn deserialize_bounded_proof_json<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
@@ -548,9 +557,10 @@ pub fn compute_batch_final_digest(
     Ok(core::array::from_fn(|i| cur[i].as_canonical_u64()))
 }
 
-/// Construct the canonical `Plonky3` `0.9.0-rc.2` Goldilocks + Poseidon2-12 ZK `HidingFriPcs` configuration.
+/// Construct the canonical `Plonky3` `0.9.0-rc.2` Goldilocks + degree-3 `CubicTrinomial` +
+/// Poseidon2-12 ZK `HidingFriPcs` configuration with an explicit per-circuit challenger domain tag.
 #[must_use]
-pub fn default_stark_config() -> VeyStarkConfig {
+pub fn default_stark_config_for_circuit(circuit_domain: u64) -> VeyStarkConfig {
     let perm: Perm = default_goldilocks_poseidon2_12();
     let hash = SpongeHash::new(perm.clone());
     let compress = TreeCompress::new(perm.clone());
@@ -573,8 +583,31 @@ pub fn default_stark_config() -> VeyStarkConfig {
         HIDING_RANDOM_CODEWORDS,
         rand::make_rng::<StdRng>(),
     );
-    let challenger = Challenger::new(perm);
+    let mut challenger = Challenger::new(perm);
+    challenger.observe(Goldilocks::new(circuit_domain));
     VeyStarkConfig::new(pcs, challenger).with_ood_proof_of_work_bits(STARK_OOD_POW_BITS)
+}
+
+/// Construct the canonical `Plonky3` STARK configuration for `VeyBatchAir`.
+#[must_use]
+pub fn default_stark_config() -> VeyStarkConfig {
+    default_stark_config_for_circuit(CIRCUIT_DOMAIN_BATCH)
+}
+
+/// Verifies that `proof_json` is byte-for-byte identical to the canonical compact JSON encoding
+/// of `raw_proof`, blocking whitespace, key-reordering, and unknown-field txid malleability.
+pub(crate) fn verify_canonical_proof_json(
+    raw_proof: &RawStarkProof,
+    proof_json: &[u8],
+) -> Result<(), ProverError> {
+    let canonical = serde_json::to_vec(raw_proof)
+        .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
+    if canonical != proof_json {
+        return Err(ProverError::SerializationFailed(String::from(
+            "non-canonical STARK proof_json encoding rejected",
+        )));
+    }
+    Ok(())
 }
 
 /// Convert validated `BatchPublicInputs` to canonical `Goldilocks` public values.
@@ -874,6 +907,11 @@ pub fn verify_batch_raw(
 ) -> Result<(), ProverError> {
     let pis_vec = public_inputs_to_field_vec(public_inputs)?;
     let config = default_stark_config();
+    if config.is_zk() == 0 {
+        return Err(ProverError::VerificationFailed(String::from(
+            "STARK PCS must operate in zero-knowledge hiding mode",
+        )));
+    }
     let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize + config.is_zk();
     if proof.degree_bits != expected_degree_bits {
         return Err(ProverError::VerificationFailed(format!(
@@ -910,10 +948,11 @@ pub fn verify_batch(batch_proof: &VeyBatchProof) -> Result<(), ProverError> {
             batch_proof.proof_json.len()
         )));
     }
-    // Validate public inputs BEFORE heap-allocating up to 4 MiB of untrusted JSON.
+    // Validate public inputs BEFORE heap-allocating untrusted JSON.
     let _ = public_inputs_to_field_vec(&batch_proof.public_inputs)?;
     let raw_proof: RawStarkProof = serde_json::from_slice(&batch_proof.proof_json)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
+    verify_canonical_proof_json(&raw_proof, &batch_proof.proof_json)?;
     verify_batch_raw(&raw_proof, &batch_proof.public_inputs)
 }
 
@@ -948,8 +987,8 @@ mod tests {
         let init_burned = 42_000_000u64;
         let init_digest = [11, 29, 0, 0];
         let proof =
-            prove_batch(&rows, init_pool, init_burned, init_digest).expect("prove 11->128 batch");
-        assert_eq!(proof.public_inputs.trace_rows, 128);
+            prove_batch(&rows, init_pool, init_burned, init_digest).expect("prove 11->256 batch");
+        assert_eq!(proof.public_inputs.trace_rows, MIN_BATCH_TRACE_ROWS);
         assert_eq!(proof.public_inputs.active_tx_count, 11);
         let total_fees: u64 = rows.iter().map(|r| r.fee_motes).sum();
         assert_eq!(
@@ -966,7 +1005,7 @@ mod tests {
         );
         verify_batch(&proof).expect("verify ZK batch proof");
         let mut bloated = proof.public_inputs.clone();
-        bloated.trace_rows = 256;
+        bloated.trace_rows = MIN_BATCH_TRACE_ROWS * 2;
         let err = public_inputs_to_field_vec(&bloated)
             .expect_err("non-minimal batch trace_rows must be rejected");
         assert!(format!("{err}").contains("minimal padded height"));
@@ -1110,9 +1149,14 @@ mod tests {
     }
 
     #[test]
-    fn conjectured_soundness_meets_128_bit_target() {
+    fn conjectured_and_proven_composite_security_meet_targets_across_all_airs() {
+        use p3_air::symbolic::AirLayout;
+        use p3_field::coset::TwoAdicMultiplicativeCoset;
+        use p3_uni_stark::{
+            ConjecturedSecurity, GrindingSites, OpeningShape, ProvenSecurity, StarkSecurityParams,
+        };
+
         const { assert!(CONJECTURED_SOUNDNESS_BITS >= 128) };
-        const { assert!(CONJECTURED_SOUNDNESS_BITS == 128) };
         const { assert!(<Goldilocks as p3_field::TwoAdicField>::TWO_ADICITY >= 16) };
         let perm = default_goldilocks_poseidon2_12();
         let hash = SpongeHash::new(perm.clone());
@@ -1129,9 +1173,128 @@ mod tests {
             query_proof_of_work_bits: FRI_QUERY_POW_BITS,
             mmcs: challenge_mmcs,
         };
-        assert_eq!(fri_params.conjectured_soundness_bits(), 128);
         assert!(fri_params.conjectured_soundness_bits() >= 128);
         assert_eq!(default_stark_config().is_zk(), 1);
+
+        let regime = fri_params.security_regime();
+        let grinding = GrindingSites {
+            out_of_domain: STARK_OOD_POW_BITS,
+            ..fri_params.grinding_sites()
+        };
+        let openings = OpeningShape::hiding(HIDING_RANDOM_CODEWORDS);
+        let modulus_bits = 192; // Goldilocks^3 (CubicTrinomialExtensionField)
+        let collision_resistance = 128; // 4 Goldilocks elements = 256-bit Merkle digest
+
+        // 1. VeyBatchAir at max trace height (MAX_BATCH_ROWS = 2^14, zk degree_bits = 15).
+        {
+            let log_n = MAX_BATCH_ROWS.trailing_zeros() as usize;
+            let domain = TwoAdicMultiplicativeCoset::<Goldilocks>::new(Goldilocks::ONE, log_n)
+                .expect("batch domain");
+            let layout = AirLayout {
+                main_width: BaseAir::<Goldilocks>::width(&VeyBatchAir),
+                num_public_values: NUM_PUBLIC_VALUES,
+                ..AirLayout::default()
+            };
+            let params = StarkSecurityParams::from_air::<Goldilocks, Challenge, _>(
+                regime,
+                &VeyBatchAir,
+                layout,
+                domain,
+                modulus_bits,
+                collision_resistance,
+                2,
+                openings,
+                grinding,
+            );
+            let conj = ConjecturedSecurity::compute_from_params(&params, log_n + 1);
+            let prov = ProvenSecurity::compute_from_proof(log_n + 1, &params);
+            assert!(
+                conj.security_bits >= 128,
+                "VeyBatchAir conjectured security {} < 128",
+                conj.security_bits
+            );
+            assert!(
+                prov.security_bits() >= 100,
+                "VeyBatchAir proven security {} < 100 (udr={}, ldr={})",
+                prov.security_bits(),
+                prov.unique_decoding_bits,
+                prov.list_decoding_bits
+            );
+        }
+
+        // 2. VeyFcmpAir at max trace height (MAX_FCMP_TRACE_ROWS = 2^12, zk degree_bits = 13).
+        {
+            let log_n = crate::fcmp::MAX_FCMP_TRACE_ROWS.trailing_zeros() as usize;
+            let domain = TwoAdicMultiplicativeCoset::<Goldilocks>::new(Goldilocks::ONE, log_n)
+                .expect("fcmp domain");
+            let layout = AirLayout {
+                main_width: BaseAir::<Goldilocks>::width(&crate::fcmp::VeyFcmpAir),
+                num_public_values: 14,
+                ..AirLayout::default()
+            };
+            let params = StarkSecurityParams::from_air::<Goldilocks, Challenge, _>(
+                regime,
+                &crate::fcmp::VeyFcmpAir,
+                layout,
+                domain,
+                modulus_bits,
+                collision_resistance,
+                2,
+                openings,
+                grinding,
+            );
+            let conj = ConjecturedSecurity::compute_from_params(&params, log_n + 1);
+            let prov = ProvenSecurity::compute_from_proof(log_n + 1, &params);
+            assert!(
+                conj.security_bits >= 128,
+                "VeyFcmpAir conjectured security {} < 128",
+                conj.security_bits
+            );
+            assert!(
+                prov.security_bits() >= 100,
+                "VeyFcmpAir proven security {} < 100 (udr={}, ldr={})",
+                prov.security_bits(),
+                prov.unique_decoding_bits,
+                prov.list_decoding_bits
+            );
+        }
+
+        // 3. VeyNoteV2Air at max trace height (MAX_NOTE_V2_TRACE_ROWS = 2^10, zk degree_bits = 11).
+        {
+            let log_n = crate::note_v2::MAX_NOTE_V2_TRACE_ROWS.trailing_zeros() as usize;
+            let domain = TwoAdicMultiplicativeCoset::<Goldilocks>::new(Goldilocks::ONE, log_n)
+                .expect("note_v2 domain");
+            let layout = AirLayout {
+                main_width: BaseAir::<Goldilocks>::width(&crate::note_v2::VeyNoteV2Air),
+                num_public_values: 29,
+                ..AirLayout::default()
+            };
+            let params = StarkSecurityParams::from_air::<Goldilocks, Challenge, _>(
+                regime,
+                &crate::note_v2::VeyNoteV2Air,
+                layout,
+                domain,
+                modulus_bits,
+                collision_resistance,
+                2,
+                openings,
+                grinding,
+            );
+            let conj = ConjecturedSecurity::compute_from_params(&params, log_n + 1);
+            let prov = ProvenSecurity::compute_from_proof(log_n + 1, &params);
+            assert!(
+                conj.security_bits >= 128,
+                "VeyNoteV2Air conjectured security {} < 128",
+                conj.security_bits
+            );
+            assert!(
+                prov.security_bits() >= 100,
+                "VeyNoteV2Air proven security {} < 100 (udr={}, ldr={})",
+                prov.security_bits(),
+                prov.unique_decoding_bits,
+                prov.list_decoding_bits
+            );
+        }
     }
 
     #[test]

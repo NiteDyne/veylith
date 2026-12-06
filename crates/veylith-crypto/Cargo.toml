@@ -9,8 +9,12 @@ blake3.workspace = true
 curve25519-dalek.workspace = true
 fips203.workspace = true
 fips204.workspace = true
+p3-field.workspace = true
+p3-goldilocks.workspace = true
+p3-symmetric.workspace = true
 rand_core.workspace = true
 serde.workspace = true
+subtle.workspace = true
 zeroize.workspace = true
 
 [lints]

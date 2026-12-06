@@ -140,7 +140,7 @@ impl MerkleAccumulator {
 
     /// Reconstructs the implied Merkle root from an already-hashed `leaf_hash` and `proof`,
     /// enforcing that every `is_right` bit matches `proof.leaf_index`.
-    pub fn reconstruct_root_from_leaf(
+    pub(crate) fn reconstruct_root_from_leaf(
         leaf_hash: [u8; 32],
         proof: &MerkleProof,
     ) -> Option<[u8; 32]> {

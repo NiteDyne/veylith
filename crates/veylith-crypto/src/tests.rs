@@ -1591,10 +1591,16 @@ fn asset_pedersen_opening_and_checkpoint_sig_verify_and_reject_forgeries() {
     let blinding = random_scalar(&mut rng);
     let commit = ValueCommitment::commit_asset(asset_id, amount, blinding);
     let binding = hash32(b"veylith.test.bridge_open.v1", &[&asset_id.0, &commit.0]);
-    let proof = prove_blinding_excess(&mut rng, blinding, &binding);
+    let proof =
+        prove_asset_pedersen_opening(&mut rng, asset_id, &commit, amount, blinding, &binding);
     assert!(verify_asset_pedersen_opening(
         asset_id, &commit, amount, &binding, &proof,
     ));
+    let legacy_excess_proof = prove_blinding_excess(&mut rng, blinding, &binding);
+    assert!(
+        !verify_asset_pedersen_opening(asset_id, &commit, amount, &binding, &legacy_excess_proof,),
+        "prove_blinding_excess proof must not verify as an asset Pedersen opening"
+    );
     assert!(!verify_asset_pedersen_opening(
         asset_id,
         &commit,

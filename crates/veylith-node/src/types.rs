@@ -85,6 +85,8 @@ pub struct HealthResponse {
     #[serde(default)]
     pub onion_pubkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_peer_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onion_kem_pubkey: Option<String>,
     #[serde(default)]
     pub epoch_rounds: u64,

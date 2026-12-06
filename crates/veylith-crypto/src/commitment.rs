@@ -125,6 +125,11 @@ fn prove_disclosure_value_opening(
         &blinding,
         &[
             &asset_id.0,
+            &recipient.view_pk,
+            &recipient.spend_pk,
+            &stealth.tx_pubkey,
+            &stealth.output_pubkey,
+            &stealth.output_index.to_le_bytes(),
             &value_commit.0,
             &amount_motes.to_le_bytes(),
             shared_point,
@@ -375,7 +380,7 @@ pub fn verify_payment_disclosure_details(
     let s_pt = decompress_non_identity(&proof.recipient.spend_pk)?;
     let d_pt = decompress_non_identity(&proof.shared_point)?;
     let c_pt = value_commit.to_point()?;
-    let rv_pt = CompressedRistretto(proof.value_r_point).decompress()?;
+    let rv_pt = decompress_non_identity(&proof.value_r_point)?;
     let c_dleq = Scalar::from_canonical_bytes(proof.dleq_challenge).into_option()?;
     let s_dleq = Scalar::from_canonical_bytes(proof.dleq_response).into_option()?;
     let s_v = Scalar::from_canonical_bytes(proof.value_s_scalar).into_option()?;
@@ -717,7 +722,7 @@ pub fn verify_mixed_pedersen_balance(
     }
     let excess_pt = rhs - lhs;
     let excess_pk = excess_pt.compress().to_bytes();
-    let Some(r_pt) = CompressedRistretto(proof.r_point).decompress() else {
+    let Some(r_pt) = decompress_non_identity(&proof.r_point) else {
         return false;
     };
     let Some(s) = Scalar::from_canonical_bytes(proof.s_scalar).into_option() else {
@@ -728,6 +733,51 @@ pub fn verify_mixed_pedersen_balance(
         &[&excess_pk, &proof.r_point, tx_binding],
     );
     RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c), &excess_pt, &s) == r_pt
+}
+
+/// Proves knowledge of the blinding scalar opening `value_commit` to exact `(asset_id, amount_units)`.
+///
+/// Uses a dedicated domain and binds `(asset_id, value_commit, amount_units, excess_pk, r_point, binding)`
+/// directly into the Fiat-Shamir challenge so proofs cannot collide with `prove_blinding_excess`.
+pub fn prove_asset_pedersen_opening(
+    rng: &mut impl CryptoRngCore,
+    asset_id: AssetId,
+    value_commit: &ValueCommitment,
+    amount_units: u64,
+    blinding: Scalar,
+    binding: &[u8],
+) -> ExcessSchnorrProof {
+    let excess_pk = RistrettoPoint::mul_base(&blinding).compress().to_bytes();
+    let amount_le = amount_units.to_le_bytes();
+    let nonce = hedged_nonzero_scalar(
+        rng,
+        b"veylith.pedersen.asset_opening.nonce.v2",
+        &blinding,
+        &[
+            &asset_id.0,
+            &value_commit.0,
+            &amount_le,
+            &excess_pk,
+            binding,
+        ],
+    );
+    let r_point = RistrettoPoint::mul_base(&nonce).compress().to_bytes();
+    let c = hash_to_scalar(
+        b"veylith.pedersen.asset_opening.v2",
+        &[
+            &asset_id.0,
+            &value_commit.0,
+            &amount_le,
+            &excess_pk,
+            &r_point,
+            binding,
+        ],
+    );
+    let s = *nonce + c * blinding;
+    ExcessSchnorrProof {
+        r_point,
+        s_scalar: s.to_bytes(),
+    }
 }
 
 /// Verifies a Schnorr opening proof that `value_commit` commits to exact `amount_units` of `asset_id`.
@@ -741,7 +791,7 @@ pub fn verify_asset_pedersen_opening(
     let Some(c_pt) = value_commit.to_point() else {
         return false;
     };
-    let Some(r_pt) = CompressedRistretto(proof.r_point).decompress() else {
+    let Some(r_pt) = decompress_non_identity(&proof.r_point) else {
         return false;
     };
     let Some(s) = Scalar::from_canonical_bytes(proof.s_scalar).into_option() else {
@@ -749,9 +799,17 @@ pub fn verify_asset_pedersen_opening(
     };
     let excess_pt = c_pt - Scalar::from(amount_units) * generator_for_asset(asset_id);
     let excess_pk = excess_pt.compress().to_bytes();
+    let amount_le = amount_units.to_le_bytes();
     let c = hash_to_scalar(
-        b"veylith.pedersen.excess.v1",
-        &[&excess_pk, &proof.r_point, binding],
+        b"veylith.pedersen.asset_opening.v2",
+        &[
+            &asset_id.0,
+            &value_commit.0,
+            &amount_le,
+            &excess_pk,
+            &proof.r_point,
+            binding,
+        ],
     );
     RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c), &excess_pt, &s) == r_pt
 }

@@ -14,7 +14,7 @@ use veylith_crypto::pq_sig::{
 };
 use veylith_crypto::{
     compute_pq_shielded_address_id, extract_burn_secret, hash32, is_valid_non_identity_point,
-    prove_blinding_excess, prove_spend_auth, verify_asset_pedersen_opening,
+    prove_asset_pedersen_opening, prove_spend_auth, verify_asset_pedersen_opening,
     verify_mixed_pedersen_balance, verify_spend_auth, verify_transparent_sig, AssetId,
     ExcessSchnorrProof, MerkleAccumulator, MerkleProof, RangeProof64, RingBatchItem, RingMember,
     RingSpendProof, ValueCommitment,
@@ -139,7 +139,14 @@ impl PqRecoveryRegistrationProof {
         let (derived_nf, spend_auth) =
             prove_spend_auth(rng, note_sk, &output.commitment_hash, &binding);
         debug_assert_eq!(derived_nf, nullifier);
-        let value_opening_proof = prove_blinding_excess(rng, note_blinding, &binding);
+        let value_opening_proof = prove_asset_pedersen_opening(
+            rng,
+            AssetId::NATIVE_VYLT,
+            &output.value_commit,
+            amount_motes,
+            note_blinding,
+            &binding,
+        );
         Self {
             anchor_root,
             spend: ShieldedSpend {
@@ -3348,6 +3355,12 @@ impl LedgerState {
         else {
             return Err(LedgerError::InvalidTransparentSignature);
         };
+        if *fee_motes < PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES {
+            return Err(LedgerError::FeeBelowBaseFee {
+                paid_motes: *fee_motes,
+                required_base_fee_motes: PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES,
+            });
+        }
         let from_id = from_pubkey.account_id();
         if !is_pq_id(&from_id) {
             return Err(LedgerError::InvalidTransparentAddress);

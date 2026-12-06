@@ -911,12 +911,19 @@ fn verify_register_pq_address_stateless(tx: &VeyTx) -> Result<(), LedgerError> {
         from_pubkey,
         owner_pk,
         kem_pubkey,
+        fee_motes,
         signature,
         ..
     } = tx
     else {
         return Err(LedgerError::InvalidTransparentSignature);
     };
+    if *fee_motes < crate::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES {
+        return Err(LedgerError::FeeBelowBaseFee {
+            paid_motes: *fee_motes,
+            required_base_fee_motes: crate::PQ_ADDRESS_REGISTRATION_MIN_FEE_MOTES,
+        });
+    }
     let from_id = from_pubkey.account_id();
     if !is_pq_id(&from_id) {
         return Err(LedgerError::InvalidTransparentAddress);

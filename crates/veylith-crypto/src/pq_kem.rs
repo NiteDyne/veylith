@@ -69,6 +69,7 @@ pub enum PqKemError {
     InvalidMlKemPublicKey,
     InvalidMlKemSecretKey,
     InvalidMlKemCiphertext,
+    InvalidSeed,
     RngFailure,
     MlKemFailure(&'static str),
     InvalidStealthSecret,
@@ -97,6 +98,7 @@ impl fmt::Display for PqKemError {
             Self::InvalidMlKemPublicKey => f.write_str("invalid ML-KEM-768 encapsulation key"),
             Self::InvalidMlKemSecretKey => f.write_str("invalid ML-KEM-768 decapsulation key"),
             Self::InvalidMlKemCiphertext => f.write_str("invalid ML-KEM-768 ciphertext"),
+            Self::InvalidSeed => f.write_str("all-zero hybrid KEM seed rejected"),
             Self::RngFailure => f.write_str("CSPRNG failed to generate random bytes"),
             Self::MlKemFailure(msg) => write!(f, "ML-KEM-768 operation failed: {msg}"),
             Self::InvalidStealthSecret => {
@@ -495,8 +497,11 @@ impl HybridKemKeypair {
         })
     }
 
-    /// Deterministically derives a hybrid X25519 + ML-KEM-768 keypair from a 32-byte seed.
+    /// Deterministically derives a hybrid X25519 + ML-KEM-768 keypair from a non-zero 32-byte seed.
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, PqKemError> {
+        if is_all_zero_ct(seed) {
+            return Err(PqKemError::InvalidSeed);
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"veylith.pq0.hybrid-kem.keygen.v1");
         hasher.update(seed);
@@ -862,7 +867,11 @@ impl TlsX25519MlKem768Keypair {
         let mut x_sk = Zeroizing::new([0u8; X25519_SECRET_KEY_LEN]);
         let mut x_pk_opt = None;
         for _ in 0..64 {
-            rng.fill_bytes(&mut *x_sk);
+            rng.try_fill_bytes(&mut *x_sk)
+                .map_err(|_| PqKemError::RngFailure)?;
+            if is_all_zero_ct(&x_sk) {
+                continue;
+            }
             let pt = MontgomeryPoint::mul_base_clamped(*x_sk);
             if !is_zero_x25519_output_ct(&pt) && is_canonical_nonzero_x25519_u(pt.as_bytes()) {
                 x_pk_opt = Some(*pt.as_bytes());
@@ -962,7 +971,11 @@ impl TlsX25519MlKem768Keypair {
         let mut srv_x_sk = Zeroizing::new([0u8; X25519_SECRET_KEY_LEN]);
         let mut srv_x_pk_opt = None;
         for _ in 0..64 {
-            rng.fill_bytes(&mut *srv_x_sk);
+            rng.try_fill_bytes(&mut *srv_x_sk)
+                .map_err(|_| PqKemError::RngFailure)?;
+            if is_all_zero_ct(&srv_x_sk) {
+                continue;
+            }
             let pk_pt = MontgomeryPoint::mul_base_clamped(*srv_x_sk);
             if !is_zero_x25519_output_ct(&pk_pt) && is_canonical_nonzero_x25519_u(pk_pt.as_bytes())
             {

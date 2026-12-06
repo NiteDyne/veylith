@@ -657,8 +657,8 @@ impl TlsServerConfig {
 
         let provider = veylith_net::pq_tls_crypto_provider();
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS protocol configuration failed: {e}"))?
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("TLS 1.3 protocol configuration failed: {e}"))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| format!("TLS server cert/key mismatch: {e}"))?;

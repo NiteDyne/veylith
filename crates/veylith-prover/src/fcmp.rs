@@ -34,7 +34,10 @@ use crate::poseidon2_air::{
     fill_poseidon2_witness_row as fill_poseidon2_gadget, poseidon2_12_block, POSEIDON_TOTAL_COLS,
     POSEIDON_WIDTH,
 };
-use crate::{default_stark_config, ProverError, RawStarkProof, GOLDILOCKS_MODULUS};
+use crate::{
+    default_stark_config_for_circuit, verify_canonical_proof_json, ProverError, RawStarkProof,
+    CIRCUIT_DOMAIN_FCMP, GOLDILOCKS_MODULUS,
+};
 
 /// 256-bit algebraic digest represented as 4 canonical Goldilocks field elements.
 pub type FcmpDigest = [u64; 4];
@@ -43,9 +46,9 @@ pub type FcmpDigest = [u64; 4];
 pub const FCMP_TREE_DEPTH: usize = 32;
 /// Number of Poseidon2 permutation rows consumed by each complete spend (`PK + CM + NF + NF_ABSORB + 32 Merkle`).
 pub const FCMP_ROWS_PER_SPEND: usize = 4 + FCMP_TREE_DEPTH;
-/// Minimum STARK trace height for `VeyFcmpAir` (`2^7 = 128`, satisfying `HidingFriPcs` hiding
-/// budget `2 * (num_queries + ext_deg * num_points) = 2 * (56 + 2 * 2) = 120 <= 128`).
-pub const MIN_FCMP_TRACE_ROWS: usize = 128;
+/// Minimum STARK trace height for `VeyFcmpAir` (`2^8 = 256`, satisfying `HidingFriPcs` hiding
+/// budget `2 * (num_queries + ext_deg * num_points) = 2 * (60 + 3 * 2) = 132 <= 256`).
+pub const MIN_FCMP_TRACE_ROWS: usize = 256;
 /// Maximum STARK trace height supported by `VeyFcmpAir` (`2^12 = 4,096` rows).
 pub const MAX_FCMP_TRACE_ROWS: usize = 4_096;
 /// Maximum spends provable inside a single `VeyFcmpAir` proof (`floor(4096 / 36) = 113`).
@@ -1057,7 +1060,7 @@ pub fn prove_fcmp_batch_raw(
     init_nf_digest: FcmpDigest,
 ) -> Result<(RawStarkProof, FcmpPublicInputs, Vec<FcmpDigest>), ProverError> {
     let bundle = build_fcmp_trace_and_inputs(spends, expected_root, init_nf_digest)?;
-    let config = default_stark_config();
+    let config = default_stark_config_for_circuit(CIRCUIT_DOMAIN_FCMP);
     let proof = prove(&config, &VeyFcmpAir, bundle.trace, &bundle.pis_vec)
         .map_err(|err| ProverError::ProvingFailed(format!("{err:?}")))?;
     Ok((proof, bundle.public_inputs, bundle.nullifiers))
@@ -1070,7 +1073,12 @@ pub fn verify_fcmp_batch_raw(
     nullifiers: &[FcmpDigest],
 ) -> Result<(), ProverError> {
     let pis_vec = validate_fcmp_public_inputs(public_inputs, nullifiers)?;
-    let config = default_stark_config();
+    let config = default_stark_config_for_circuit(CIRCUIT_DOMAIN_FCMP);
+    if config.is_zk() == 0 {
+        return Err(ProverError::VerificationFailed(String::from(
+            "STARK PCS must operate in zero-knowledge hiding mode",
+        )));
+    }
     let expected_degree_bits = public_inputs.trace_rows.trailing_zeros() as usize + config.is_zk();
     if proof.degree_bits != expected_degree_bits {
         return Err(ProverError::VerificationFailed(format!(
@@ -1108,10 +1116,11 @@ pub fn verify_fcmp_batch(batch_proof: &FcmpBatchProof) -> Result<(), ProverError
             crate::MAX_PROOF_JSON_BYTES
         )));
     }
-    // Validate public inputs and nullifier folding BEFORE heap-allocating 4 MiB JSON proof.
+    // Validate public inputs and nullifier folding BEFORE heap-allocating untrusted JSON proof.
     let _ = validate_fcmp_public_inputs(&batch_proof.public_inputs, &batch_proof.nullifiers)?;
     let raw_proof: RawStarkProof = serde_json::from_slice(&batch_proof.proof_json)
         .map_err(|err| ProverError::SerializationFailed(err.to_string()))?;
+    verify_canonical_proof_json(&raw_proof, &batch_proof.proof_json)?;
     verify_fcmp_batch_raw(
         &raw_proof,
         &batch_proof.public_inputs,
@@ -1212,7 +1221,7 @@ mod tests {
 
         let proof = prove_fcmp_batch(&witnesses, tree.root(), [7, 11, 13, 17])
             .expect("prove single depth-32 FCMP");
-        assert_eq!(proof.public_inputs.trace_rows, 128);
+        assert_eq!(proof.public_inputs.trace_rows, MIN_FCMP_TRACE_ROWS);
         assert_eq!(proof.public_inputs.spend_count, 1);
         assert_eq!(proof.nullifiers.len(), 1);
         verify_fcmp_batch(&proof).expect("verify single depth-32 FCMP");
@@ -1232,9 +1241,9 @@ mod tests {
             "ZK HidingFriPcs must blind OOD trace evaluations across proofs"
         );
 
-        // Minimal trace_rows check: non-minimal trace_rows (256 for 1 spend) must be rejected.
+        // Minimal trace_rows check: non-minimal trace_rows (512 for 1 spend) must be rejected.
         let mut bloated = proof.public_inputs.clone();
-        bloated.trace_rows = 256;
+        bloated.trace_rows = MIN_FCMP_TRACE_ROWS * 2;
         let err = validate_fcmp_public_inputs(&bloated, &proof.nullifiers)
             .expect_err("non-minimal trace_rows must be rejected");
         assert!(format!("{err}").contains("minimal padded height"));
@@ -1381,9 +1390,8 @@ mod tests {
     #[test]
     fn fcmp_conjectured_soundness_meets_128_bit_target() {
         const { assert!(crate::CONJECTURED_SOUNDNESS_BITS >= 128) };
-        assert_eq!(crate::CONJECTURED_SOUNDNESS_BITS, 128);
-        assert_eq!(crate::FRI_LOG_BLOWUP, 2);
-        assert_eq!(crate::FRI_NUM_QUERIES, 56);
+        assert_eq!(crate::FRI_LOG_BLOWUP, 3);
+        assert_eq!(crate::FRI_NUM_QUERIES, 60);
         assert_eq!(crate::FRI_QUERY_POW_BITS, 16);
     }
 

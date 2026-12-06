@@ -9,7 +9,9 @@ use veylith_consensus::{
     is_supported_dag_header_suite as consensus_supported_dag_header_suite, DagHeader,
     DAG_HEADER_SUITE_V1_TRAPDOOR, DAG_HEADER_SUITE_V2_MLDSA, MAX_HEADER_PARENTS,
 };
-use veylith_crypto::pq_sig::{is_pq_id, MLDSA65_CHECKPOINT_DOMAIN};
+use veylith_crypto::pq_sig::{
+    checkpoint_attestation_sign_payload, is_pq_id, MLDSA65_CHECKPOINT_DOMAIN,
+};
 use veylith_crypto::{
     hash32, hash_to_scalar, is_valid_non_identity_point, slope_commitment_leaf,
     verify_checkpoint_sig, MerkleAccumulator, RoundTrapdoorSig,
@@ -281,21 +283,27 @@ impl PreVerifyGate {
         Ok(header_digest)
     }
 
-    /// Computes canonical deduplication key for a `P2pCheckpointAttestation`.
-    /// Bound solely to `(bundle_digest, validator_burn_commitment)` so unauthenticated
-    /// metadata fields cannot amplify signature verification or gossip fanout.
+    /// Computes canonical deduplication key for a `P2pCheckpointAttestation`, binding all
+    /// authenticated fields `(epoch, next_round, bundle_digest, validator_burn_commitment)`.
     pub fn checkpoint_attestation_key(att: &P2pCheckpointAttestation) -> [u8; 32] {
         hash32(
-            b"veylith.net.ckpt_attest.v2",
-            &[&att.bundle_digest, &att.validator_burn_commitment],
+            b"veylith.net.ckpt_attest.v3",
+            &[
+                &att.epoch.to_le_bytes(),
+                &att.next_round.to_le_bytes(),
+                &att.bundle_digest,
+                &att.validator_burn_commitment,
+            ],
         )
     }
 
     /// Performs stateless classical Schnorr or post-quantum `ML-DSA-65` verification on an incoming
-    /// `P2pCheckpointAttestation`.
+    /// `P2pCheckpointAttestation`, authenticating `(epoch, next_round, bundle_digest)`.
     pub fn preverify_checkpoint_attestation(
         att: &P2pCheckpointAttestation,
     ) -> Result<[u8; 32], NetError> {
+        let sign_payload =
+            checkpoint_attestation_sign_payload(att.epoch, att.next_round, &att.bundle_digest);
         if let Some((pk, sig)) = att.pq_sig.as_ref() {
             if !is_pq_id(&att.validator_burn_commitment)
                 || pk.validator_id() != att.validator_burn_commitment
@@ -306,7 +314,7 @@ impl PreVerifyGate {
                     "PQ checkpoint attestation has invalid validator key or classical sig fields",
                 )));
             }
-            if !pk.verify(MLDSA65_CHECKPOINT_DOMAIN, &att.bundle_digest, sig) {
+            if !pk.verify(MLDSA65_CHECKPOINT_DOMAIN, &sign_payload, sig) {
                 return Err(NetError::InvalidHeader(String::from(
                     "PQ checkpoint attestation ML-DSA-65 signature verification failed",
                 )));
@@ -320,7 +328,7 @@ impl PreVerifyGate {
         }
         if !verify_checkpoint_sig(
             &att.validator_burn_commitment,
-            &att.bundle_digest,
+            &sign_payload,
             &att.sig_r,
             &att.sig_s,
         ) {

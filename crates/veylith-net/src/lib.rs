@@ -33,7 +33,7 @@ pub use dandelion::*;
 pub use discovery::*;
 pub use obfs::{BridgeKeypair, ObfsBridgeStream, ObfsReplayFilter};
 pub use peer::*;
-pub use pq_tls::pq_tls_crypto_provider;
+pub use pq_tls::{pq_only_tls_crypto_provider, pq_tls_crypto_provider};
 pub(crate) use wire::{
     apply_frame_cipher, compute_frame_mac, read_exact_with_deadline, MAX_P2P_FRAME_DURATION,
     WIRE_MAC_LEN,
@@ -101,7 +101,7 @@ const MAX_ONION_INFLIGHT_OUTBOUND: usize = 16;
 /// Consecutive dial/timeout failures before an unauthenticated PEX peer is evicted.
 const MAX_PEX_CONSECUTIVE_FAILURES: u8 = 3;
 /// Maximum consecutive duplicate/no-op/rate-limited frames permitted on an inbound connection before teardown.
-pub(crate) const MAX_CONSECUTIVE_NOOP_FRAMES: u32 = 64;
+pub(crate) const MAX_CONSECUTIVE_NOOP_FRAMES: u32 = 128;
 /// Sliding window duration for per-peer inbound manifest, onion, and consensus rate limits.
 const PEER_MSG_RATE_WINDOW: Duration = Duration::from_secs(10);
 /// Maximum `BatchManifest` frames accepted per peer IP within `PEER_MSG_RATE_WINDOW`.
@@ -670,7 +670,7 @@ impl OutboundSender {
                 };
                 if let Err(err) = quic::check_peer_identity_against_pins(
                     *target,
-                    peer.peer_static_pubkey(),
+                    peer.peer_v4_pin(),
                     pinned_peers,
                     tofu_peers,
                     true,
@@ -1110,6 +1110,11 @@ impl P2pNode {
         self.onion_key.public()
     }
 
+    /// Returns this node's 32-byte post-quantum v4 TCP peer pin (`BLAKE3(static_pk || mldsa_pk_commitment)`).
+    pub fn tcp_peer_pin(&self) -> [u8; 32] {
+        self.onion_key.peer_v4_pin()
+    }
+
     /// Returns a cloned handle to this node's Sphinx onion / bridge keypair for local HTTP onion ingress peeling.
     pub fn onion_keypair(&self) -> OnionKeypair {
         self.onion_key.clone()
@@ -1154,9 +1159,9 @@ impl P2pNode {
         )
     }
 
-    /// Pins an expected 32-byte static Ristretto255 public key (`onion_pubkey`) for TCP P2P peer `peer`.
-    pub fn pin_tcp_peer(&self, peer: SocketAddr, peer_pubkey: [u8; 32]) -> Result<(), NetError> {
-        if !is_valid_non_identity_point(&peer_pubkey) {
+    /// Pins an expected 32-byte post-quantum v4 peer identity pin (`tcp_peer_pin`) for TCP P2P peer `peer`.
+    pub fn pin_tcp_peer(&self, peer: SocketAddr, peer_pin: [u8; 32]) -> Result<(), NetError> {
+        if peer_pin == [0u8; 32] {
             return Err(NetError::InvalidHandshake);
         }
         let norm = canonical_sock_addr(peer);
@@ -1164,7 +1169,7 @@ impl P2pNode {
             .tcp_pinned_peers
             .lock()
             .map_err(|_| NetError::Io(String::from("TCP peer pin table poisoned")))?;
-        pins.insert(norm, peer_pubkey);
+        pins.insert(norm, peer_pin);
         if let Ok(mut tofu) = self.tcp_tofu_peers.lock() {
             tofu.remove(&norm);
         }
@@ -1511,6 +1516,11 @@ impl P2pNode {
                 .saturating_add(headers.len())
                 .saturating_add(atts.len()),
         );
+        // Send checkpoint attestations first so fresh quorum signatures are never dropped behind
+        // large already-seen catch-up header/manifest batches on the peer's noop-frame budget.
+        for att in atts {
+            batch.push(WireMessage::CheckpointAttest(att.clone()));
+        }
         for (batch_root, tx_digests) in manifests {
             if !tx_digests.is_empty()
                 && tx_digests.len() <= MAX_BATCH_TX_DIGESTS
@@ -1527,9 +1537,6 @@ impl P2pNode {
         }
         for hdr in headers {
             batch.push(WireMessage::DagHeaderBroadcast(Box::new(hdr.clone())));
-        }
-        for att in atts {
-            batch.push(WireMessage::CheckpointAttest(att.clone()));
         }
         if !batch.is_empty() {
             self.send_messages_to_known_peers(batch);
@@ -2304,7 +2311,7 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
                 {
                     quic::check_peer_identity_against_pins(
                         peer_addr,
-                        s.peer_static_pubkey(),
+                        s.peer_v4_pin(),
                         pinned_peers,
                         tofu_peers,
                         false,

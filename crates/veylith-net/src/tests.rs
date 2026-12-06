@@ -339,7 +339,7 @@ fn encrypted_wire_capture_hides_plaintext_tokens_and_rejects_bit_flip() {
         let mut h2 = vec![0u8; crate::wire::TCP_HANDSHAKE_MSG2_LEN];
         outbound.read_exact(&mut h2).unwrap();
         inbound.write_all(&h2).unwrap();
-        let mut h3 = [0u8; crate::wire::TCP_HANDSHAKE_MSG3_LEN];
+        let mut h3 = vec![0u8; crate::wire::TCP_HANDSHAKE_MSG3_LEN];
         inbound.read_exact(&mut h3).unwrap();
         outbound.write_all(&h3).unwrap();
         let mut frame = Vec::new();
@@ -376,7 +376,11 @@ fn three_node_pex_discovery_and_header_broadcast() {
     node_c.set_peers(vec![node_b.local_addr()]);
 
     node_a.announce_peers();
-    std::thread::sleep(Duration::from_millis(50));
+    let learn_a_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < learn_a_deadline && !node_b.known_peers().contains(&node_a.local_addr())
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
     node_b.announce_peers();
 
     let pex_deadline = Instant::now() + Duration::from_secs(2);
@@ -1785,9 +1789,9 @@ fn obfs_bridge_rejects_mitm_server_hello_without_static_secret() {
         let mut client_nonce = [0u8; 16];
         client_nonce.copy_from_slice(&client_hdr[0..16]);
 
-        let km_len = 32 + veylith_crypto::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN;
+        let km_len = 32 + 8 + veylith_crypto::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN;
         let mut h = blake3::Hasher::new_keyed(&victim_pk);
-        h.update(b"veylith.obfs.client_mask.v2");
+        h.update(b"veylith.obfs.client_mask.v3");
         h.update(&client_nonce);
         let mut mask_out = vec![0u8; km_len + 1];
         h.finalize_xof().fill(&mut mask_out);
@@ -1795,9 +1799,13 @@ fn obfs_bridge_rejects_mitm_server_hello_without_static_secret() {
         for i in 0..32 {
             e_pub[i] = client_hdr[16 + i] ^ mask_out[i];
         }
+        let mut ts_le = [0u8; 8];
+        for i in 0..8 {
+            ts_le[i] = client_hdr[16 + 32 + i] ^ mask_out[32 + i];
+        }
         let mut client_kem_pk = [0u8; veylith_crypto::pq_kem::HYBRID_KEM_PUBLIC_KEY_LEN];
         for i in 0..client_kem_pk.len() {
-            client_kem_pk[i] = client_hdr[16 + 32 + i] ^ mask_out[32 + i];
+            client_kem_pk[i] = client_hdr[16 + 40 + i] ^ mask_out[40 + i];
         }
         let pad_len = usize::from(client_hdr[16 + km_len + 16] ^ mask_out[km_len]);
         if pad_len > 0 {
@@ -1826,9 +1834,10 @@ fn obfs_bridge_rejects_mitm_server_hello_without_static_secret() {
         let masked_pad_len = srv_mask[srv_km_len];
 
         let mut th = blake3::Hasher::new_keyed(&victim_pk);
-        th.update(b"veylith.obfs.srv_auth.v4");
+        th.update(b"veylith.obfs.srv_auth.v5");
         th.update(&client_nonce);
         th.update(&e_pub);
+        th.update(&ts_le);
         th.update(&client_kem_pk);
         th.update(&srv_nonce);
         th.update(&s_pub);
@@ -1941,9 +1950,9 @@ fn tcp_p2p_mutual_auth_enforces_pin_and_tofu_blocks_mitm() {
     )
     .unwrap();
     let b_addr = node_b.local_addr();
-    let wrong_pk = OnionKeypair::from_seed(9999).public();
+    let wrong_pk = OnionKeypair::from_seed(9999).peer_v4_pin();
 
-    // Explicit pin with wrong static key must fail with InvalidHandshake and penalize the peer.
+    // Explicit pin with wrong v4 identity pin must fail with InvalidHandshake and penalize the peer.
     node_a.pin_tcp_peer(b_addr, wrong_pk).unwrap();
     assert!(node_a.is_pinned_tcp_peer(&b_addr));
     let msg = WireMessage::PeerExchange(Vec::new());
@@ -1951,8 +1960,8 @@ fn tcp_p2p_mutual_auth_enforces_pin_and_tofu_blocks_mitm() {
     assert_eq!(err, NetError::InvalidHandshake);
     assert!(node_a.peer_score(&b_addr) < 0);
 
-    // Pinning the real static key succeeds.
-    node_a.pin_tcp_peer(b_addr, node_b.onion_pubkey()).unwrap();
+    // Pinning the real PQ v4 pin succeeds.
+    node_a.pin_tcp_peer(b_addr, node_b.tcp_peer_pin()).unwrap();
     node_a.sender.send_wire(&b_addr, &msg).unwrap();
 
     // Verify TOFU blocks silent static-key substitution on an unpinned peer.
@@ -1997,7 +2006,8 @@ fn p2p_checkpoint_attestation_preverifies_relays_and_penalizes_forged_sig() {
     let mut rng = DeterministicRng::from_seed(9501);
     let val = TrapdoorValidatorKey::generate(&mut rng);
     let bundle_digest = hash32(b"veylith.test.ckpt_digest.v1", &[b"epoch-1-round-3"]);
-    let (sig_r, sig_s) = val.sign_checkpoint(&mut rng, &bundle_digest);
+    let sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 3, &bundle_digest);
+    let (sig_r, sig_s) = val.sign_checkpoint(&mut rng, &sign_payload);
     let att = P2pCheckpointAttestation {
         epoch: 1,
         next_round: 3,
@@ -2081,7 +2091,8 @@ fn checkpoint_attestation_dedup_ignores_unbound_meta_and_pex_failures_evict_only
     let mut rng = DeterministicRng::from_seed(9401);
     let val = veylith_crypto::TrapdoorValidatorKey::generate(&mut rng);
     let digest = [0x5A; 32];
-    let (sig_r, sig_s) = val.sign_checkpoint(&mut rng, &digest);
+    let sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 10, &digest);
+    let (sig_r, sig_s) = val.sign_checkpoint(&mut rng, &sign_payload);
     let att_a = P2pCheckpointAttestation {
         epoch: 1,
         next_round: 10,
@@ -2096,9 +2107,15 @@ fn checkpoint_attestation_dedup_ignores_unbound_meta_and_pex_failures_evict_only
         next_round: 777_777,
         ..att_a.clone()
     };
-    assert_eq!(
+    assert!(PreVerifyGate::preverify_checkpoint_attestation(&att_a).is_ok());
+    assert!(
+        PreVerifyGate::preverify_checkpoint_attestation(&att_b).is_err(),
+        "mutating epoch or next_round must invalidate checkpoint attestation signature"
+    );
+    assert_ne!(
         PreVerifyGate::checkpoint_attestation_key(&att_a),
-        PreVerifyGate::checkpoint_attestation_key(&att_b)
+        PreVerifyGate::checkpoint_attestation_key(&att_b),
+        "authenticated (epoch, next_round) must separate checkpoint dedup keys"
     );
 
     // Unreachable PEX peer is evicted after 3 failures; configured peer is retained and not self-banned.
@@ -2189,7 +2206,8 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
     node.set_committee_keys(committee);
 
     let rogue_peer: SocketAddr = "198.51.100.44:9001".parse().unwrap();
-    let (sig_r, sig_s) = rogue_val.sign_checkpoint(&mut rng, &[0x55; 32]);
+    let rogue_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 2, &[0x55; 32]);
+    let (sig_r, sig_s) = rogue_val.sign_checkpoint(&mut rng, &rogue_payload);
     let rogue_att = P2pCheckpointAttestation {
         epoch: 1,
         next_round: 2,
@@ -2250,7 +2268,8 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
             ));
         }
     }
-    let (hon_r, hon_s) = honest_val.sign_checkpoint(&mut rng, &[0x88; 32]);
+    let hon_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 3, &[0x88; 32]);
+    let (hon_r, hon_s) = honest_val.sign_checkpoint(&mut rng, &hon_payload);
     let valid_att = P2pCheckpointAttestation {
         epoch: 1,
         next_round: 3,
@@ -2274,11 +2293,12 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
     // 8. PQ ML-DSA-65 checkpoint attestation wire roundtrip (tag 7) & pq_only_mode rejection.
     let pq_val = veylith_crypto::MlDsa65Keypair::generate(&mut rng);
     let pq_digest = [0x99u8; 32];
+    let pq_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 4, &pq_digest);
     let pq_sig = pq_val
         .sign(
             &mut rng,
             veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
-            &pq_digest,
+            &pq_payload,
         )
         .expect("sign pq checkpoint");
     let pq_att = P2pCheckpointAttestation::new_pq(
@@ -2302,7 +2322,8 @@ fn peer_table_never_unbans_groups_ipv6_64_and_p2p_gates_committee_and_pex_cooldo
         pq_val.validator_id(),
     ]));
     node.enable_pq_only_mode();
-    let (hon_r2, hon_s2) = honest_val.sign_checkpoint(&mut rng, &[0xAA; 32]);
+    let hon2_payload = veylith_crypto::checkpoint_attestation_sign_payload(1, 4, &[0xAA; 32]);
+    let (hon_r2, hon_s2) = honest_val.sign_checkpoint(&mut rng, &hon2_payload);
     let cl_att = P2pCheckpointAttestation {
         epoch: 1,
         next_round: 4,

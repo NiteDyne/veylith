@@ -10,13 +10,14 @@ use rand_core::{CryptoRngCore, OsRng};
 use serde::{Deserialize, Serialize};
 use veylith_consensus::{compute_batch_root, DagHeader, MAX_BATCH_TX_DIGESTS};
 use veylith_crypto::is_valid_non_identity_point;
-use veylith_crypto::onion::{verify_schnorr, OnionKeypair, OnionPacket};
+use veylith_crypto::onion::{compute_peer_v4_pin, verify_schnorr, OnionKeypair, OnionPacket};
 use veylith_crypto::pq_kem::{
     HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey, HYBRID_KEM_CIPHERTEXT_LEN,
     HYBRID_KEM_PUBLIC_KEY_LEN,
 };
 use veylith_crypto::pq_sig::{
-    MlDsa65PublicKey, MlDsa65Signature, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SIGNATURE_LEN,
+    MlDsa65PublicKey, MlDsa65Signature, MLDSA65_P2P_HANDSHAKE_DOMAIN, MLDSA65_PUBLIC_KEY_LEN,
+    MLDSA65_SIGNATURE_LEN,
 };
 use veylith_ledger::codec::{BinReader, BinWriter};
 use veylith_ledger::VeyTx;
@@ -30,16 +31,18 @@ pub const MAX_P2P_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_P2P_FRAME_DURATION: Duration = Duration::from_secs(3);
 /// Overhead appended to encrypted wire ciphertext (32-byte keyed BLAKE3 MAC tag).
 pub(crate) const WIRE_MAC_LEN: usize = 32;
-/// Domain separator for server static identity Schnorr proof in hybrid PQ TCP P2P handshake v3.
-const TCP_HANDSHAKE_SRV_DOMAIN: &[u8] = b"veylith.p2p.tcp.srv.v3";
-/// Domain separator for client static identity Schnorr proof in hybrid PQ TCP P2P handshake v3.
-const TCP_HANDSHAKE_CLI_DOMAIN: &[u8] = b"veylith.p2p.tcp.cli.v3";
-/// Wire length of TCP P2P handshake message 1 (`client_ephem[32] || client_static[32] || client_kem_pk[1216]`).
-pub(crate) const TCP_HANDSHAKE_MSG1_LEN: usize = 32 + 32 + HYBRID_KEM_PUBLIC_KEY_LEN;
-/// Wire length of TCP P2P handshake message 2 (`server_ephem[32] || server_static[32] || kem_ct[1120] || srv_sig[64]`).
-pub(crate) const TCP_HANDSHAKE_MSG2_LEN: usize = 32 + 32 + HYBRID_KEM_CIPHERTEXT_LEN + 64;
-/// Wire length of TCP P2P handshake message 3 (`cli_sig[64]`).
-pub(crate) const TCP_HANDSHAKE_MSG3_LEN: usize = 64;
+/// Domain separator for server static identity Schnorr proof in hybrid PQ TCP P2P handshake v4.
+const TCP_HANDSHAKE_SRV_DOMAIN: &[u8] = b"veylith.p2p.tcp.srv.v4";
+/// Domain separator for client static identity Schnorr proof in hybrid PQ TCP P2P handshake v4.
+const TCP_HANDSHAKE_CLI_DOMAIN: &[u8] = b"veylith.p2p.tcp.cli.v4";
+/// Wire length of TCP P2P handshake message 1 (`client_ephem[32] || client_static[32] || client_kem_pk[1216] || client_mldsa_pk[1952]`).
+pub(crate) const TCP_HANDSHAKE_MSG1_LEN: usize =
+    32 + 32 + HYBRID_KEM_PUBLIC_KEY_LEN + MLDSA65_PUBLIC_KEY_LEN;
+/// Wire length of TCP P2P handshake message 2 (`server_ephem[32] || server_static[32] || kem_ct[1120] || server_mldsa_pk[1952] || srv_schnorr[64] || srv_mldsa_sig[3309] || srv_confirm[32]`).
+pub(crate) const TCP_HANDSHAKE_MSG2_LEN: usize =
+    32 + 32 + HYBRID_KEM_CIPHERTEXT_LEN + MLDSA65_PUBLIC_KEY_LEN + 64 + MLDSA65_SIGNATURE_LEN + 32;
+/// Wire length of TCP P2P handshake message 3 (`cli_schnorr[64] || cli_mldsa_sig[3309] || cli_confirm[32]`).
+pub(crate) const TCP_HANDSHAKE_MSG3_LEN: usize = 64 + MLDSA65_SIGNATURE_LEN + 32;
 
 /// Validator attestation (classical Schnorr or post-quantum `ML-DSA-65`) gossipped over P2P
 /// to assemble `2f+1` quorum checkpoint bundles.
@@ -450,54 +453,93 @@ fn random_ephemeral_scalar(rng: &mut impl CryptoRngCore) -> Scalar {
     }
 }
 
-fn derive_session_keys_v3(
+struct HandshakeV4Keys {
+    send_enc: [u8; 32],
+    send_mac: [u8; 32],
+    recv_enc: [u8; 32],
+    recv_mac: [u8; 32],
+    srv_confirm: [u8; 32],
+    cli_confirm: [u8; 32],
+}
+
+fn derive_session_keys_v4(
     is_initiator: bool,
     transcript_hash: &[u8; 32],
     dh_ee: &[u8; 32],
     dh_es: &[u8; 32],
     dh_se: &[u8; 32],
     kem_ss: &[u8; 32],
-) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
-    let mut kdf = blake3::Hasher::new_derive_key("veylith.p2p.session.v3");
+) -> HandshakeV4Keys {
+    let mut kdf = blake3::Hasher::new_derive_key("veylith.p2p.session.v4");
     kdf.update(transcript_hash);
     kdf.update(dh_ee);
     kdf.update(dh_es);
     kdf.update(dh_se);
     kdf.update(kem_ss);
-    let mut block = Zeroizing::new([0u8; 128]);
+    let mut block = Zeroizing::new([0u8; 192]);
     kdf.finalize_xof().fill(&mut block[..]);
     let mut c2s_enc = [0u8; 32];
     let mut c2s_mac = [0u8; 32];
     let mut s2c_enc = [0u8; 32];
     let mut s2c_mac = [0u8; 32];
+    let mut srv_confirm = [0u8; 32];
+    let mut cli_confirm = [0u8; 32];
     c2s_enc.copy_from_slice(&block[0..32]);
     c2s_mac.copy_from_slice(&block[32..64]);
     s2c_enc.copy_from_slice(&block[64..96]);
     s2c_mac.copy_from_slice(&block[96..128]);
+    srv_confirm.copy_from_slice(&block[128..160]);
+    cli_confirm.copy_from_slice(&block[160..192]);
     if is_initiator {
-        (c2s_enc, c2s_mac, s2c_enc, s2c_mac)
+        HandshakeV4Keys {
+            send_enc: c2s_enc,
+            send_mac: c2s_mac,
+            recv_enc: s2c_enc,
+            recv_mac: s2c_mac,
+            srv_confirm,
+            cli_confirm,
+        }
     } else {
-        (s2c_enc, s2c_mac, c2s_enc, c2s_mac)
+        HandshakeV4Keys {
+            send_enc: s2c_enc,
+            send_mac: s2c_mac,
+            recv_enc: c2s_enc,
+            recv_mac: c2s_mac,
+            srv_confirm,
+            cli_confirm,
+        }
     }
 }
 
-fn build_handshake_transcript_hash(
+#[allow(clippy::too_many_arguments)]
+fn build_handshake_transcript_hash_v4(
     client_ephem: &[u8; 32],
     client_static: &[u8; 32],
     client_kem_pk: &[u8; HYBRID_KEM_PUBLIC_KEY_LEN],
+    client_mldsa_pk: &[u8; MLDSA65_PUBLIC_KEY_LEN],
     server_ephem: &[u8; 32],
     server_static: &[u8; 32],
     kem_ct: &[u8; HYBRID_KEM_CIPHERTEXT_LEN],
+    server_mldsa_pk: &[u8; MLDSA65_PUBLIC_KEY_LEN],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"veylith.p2p.tcp.transcript.v3");
+    h.update(b"veylith.p2p.tcp.transcript.v4");
     h.update(client_ephem);
     h.update(client_static);
     h.update(client_kem_pk);
+    h.update(client_mldsa_pk);
     h.update(server_ephem);
     h.update(server_static);
     h.update(kem_ct);
+    h.update(server_mldsa_pk);
     *h.finalize().as_bytes()
+}
+
+fn mldsa_handshake_sign_payload(role_tag: u8, transcript_hash: &[u8; 32]) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    out[0] = role_tag;
+    out[1..33].copy_from_slice(transcript_hash);
+    out
 }
 
 fn decompress_non_identity(bytes: &[u8; 32]) -> Result<RistrettoPoint, NetError> {
@@ -535,10 +577,12 @@ pub(crate) fn compute_frame_mac(
 }
 
 /// Mutually authenticated encrypted TCP P2P transport using static+ephemeral Ristretto255 ECDH,
-/// Schnorr identity proofs, and keyed BLAKE3 Encrypt-then-MAC.
+/// hybrid `X25519 + ML-KEM-768` KEM, dual Schnorr + FIPS 204 `ML-DSA-65` static peer authentication,
+/// post-KDF key confirmation MACs, and keyed BLAKE3 Encrypt-then-MAC framing.
 pub struct EncryptedPeerStream {
     stream: TcpStream,
     peer_static_pubkey: [u8; 32],
+    peer_v4_pin: [u8; 32],
     send_enc: [u8; 32],
     send_mac: [u8; 32],
     recv_enc: [u8; 32],
@@ -562,21 +606,29 @@ impl EncryptedPeerStream {
         self.peer_static_pubkey
     }
 
+    /// Returns the authenticated 32-byte post-quantum v4 peer pin (`BLAKE3(static_pk || mldsa_pk_commitment)`).
+    pub fn peer_v4_pin(&self) -> [u8; 32] {
+        self.peer_v4_pin
+    }
+
     /// Connects to `target` using an ephemeral local identity (convenience helper for standalone tests).
     pub fn connect(target: &SocketAddr) -> Result<Self, NetError> {
         let local_id = OnionKeypair::generate(&mut OsRng);
         Self::connect_authenticated(target, &local_id, None)
     }
 
-    /// Connects to `target` and completes the mutual static+ephemeral hybrid PQ (`Ristretto255 + X25519 + ML-KEM-768`) v3 handshake.
-    /// If `expected_peer_pubkey` is `Some`, fails with `NetError::InvalidHandshake` on mismatch.
+    /// Connects to `target` and completes the mutual hybrid PQ v4 handshake (`Ristretto255 + X25519 + ML-KEM-768`,
+    /// `ML-DSA-65` peer authentication, and post-KDF key confirmation).
+    ///
+    /// If `expected_peer_pin` is `Some`, fails with `NetError::InvalidHandshake` on mismatch.
     pub fn connect_authenticated(
         target: &SocketAddr,
         local_identity: &OnionKeypair,
-        expected_peer_pubkey: Option<[u8; 32]>,
+        expected_peer_pin: Option<[u8; 32]>,
     ) -> Result<Self, NetError> {
         let mut stream = TcpStream::connect_timeout(target, Duration::from_millis(1500))
             .map_err(|e| NetError::Io(e.to_string()))?;
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
 
         let mut ephem_sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
@@ -585,10 +637,14 @@ impl EncryptedPeerStream {
         let client_kem_kp =
             HybridKemKeypair::generate(&mut OsRng).map_err(|_| NetError::InvalidHandshake)?;
         let client_kem_pk_bytes = client_kem_kp.public_key().to_byte_array();
+        let client_mldsa_pk = local_identity.peer_mldsa_public();
+        let client_mldsa_pk_bytes = client_mldsa_pk.as_bytes();
         let mut msg1 = vec![0u8; TCP_HANDSHAKE_MSG1_LEN];
+        let kem_end = 64 + HYBRID_KEM_PUBLIC_KEY_LEN;
         msg1[0..32].copy_from_slice(&client_ephem);
         msg1[32..64].copy_from_slice(&client_static);
-        msg1[64..TCP_HANDSHAKE_MSG1_LEN].copy_from_slice(&client_kem_pk_bytes);
+        msg1[64..kem_end].copy_from_slice(&client_kem_pk_bytes);
+        msg1[kem_end..TCP_HANDSHAKE_MSG1_LEN].copy_from_slice(client_mldsa_pk_bytes);
         stream
             .write_all(&msg1)
             .and_then(|_| stream.flush())
@@ -602,29 +658,41 @@ impl EncryptedPeerStream {
         let mut kem_ct_bytes = [0u8; HYBRID_KEM_CIPHERTEXT_LEN];
         let mut srv_r = [0u8; 32];
         let mut srv_s = [0u8; 32];
+        let mut srv_confirm_got = [0u8; 32];
         let ct_end = 64 + HYBRID_KEM_CIPHERTEXT_LEN;
+        let mldsa_pk_end = ct_end + MLDSA65_PUBLIC_KEY_LEN;
+        let schnorr_end = mldsa_pk_end + 64;
+        let mldsa_sig_end = schnorr_end + MLDSA65_SIGNATURE_LEN;
         server_ephem.copy_from_slice(&msg2[0..32]);
         server_static.copy_from_slice(&msg2[32..64]);
         kem_ct_bytes.copy_from_slice(&msg2[64..ct_end]);
-        srv_r.copy_from_slice(&msg2[ct_end..ct_end + 32]);
-        srv_s.copy_from_slice(&msg2[ct_end + 32..ct_end + 64]);
+        let server_mldsa_pk = MlDsa65PublicKey::from_bytes(&msg2[ct_end..mldsa_pk_end])
+            .map_err(|_| NetError::InvalidHandshake)?;
+        srv_r.copy_from_slice(&msg2[mldsa_pk_end..mldsa_pk_end + 32]);
+        srv_s.copy_from_slice(&msg2[mldsa_pk_end + 32..schnorr_end]);
+        let server_mldsa_sig = MlDsa65Signature::from_bytes(&msg2[schnorr_end..mldsa_sig_end])
+            .map_err(|_| NetError::InvalidHandshake)?;
+        srv_confirm_got.copy_from_slice(&msg2[mldsa_sig_end..mldsa_sig_end + 32]);
 
         let server_ephem_pt = decompress_non_identity(&server_ephem)?;
         let server_static_pt = decompress_non_identity(&server_static)?;
-        if let Some(expected) = expected_peer_pubkey {
-            if server_static != expected {
+        let server_v4_pin = compute_peer_v4_pin(&server_static, &server_mldsa_pk.pk_commitment());
+        if let Some(expected) = expected_peer_pin {
+            if server_v4_pin != expected {
                 return Err(NetError::InvalidHandshake);
             }
         }
         let kem_ct = HybridKemCiphertext::from_bytes(&kem_ct_bytes)
             .map_err(|_| NetError::InvalidHandshake)?;
-        let transcript_hash = build_handshake_transcript_hash(
+        let transcript_hash = build_handshake_transcript_hash_v4(
             &client_ephem,
             &client_static,
             &client_kem_pk_bytes,
+            client_mldsa_pk_bytes,
             &server_ephem,
             &server_static,
             &kem_ct_bytes,
+            server_mldsa_pk.as_bytes(),
         );
         if !verify_schnorr(
             &server_static,
@@ -635,34 +703,52 @@ impl EncryptedPeerStream {
         ) {
             return Err(NetError::InvalidHandshake);
         }
+        let srv_pq_payload = mldsa_handshake_sign_payload(0x01, &transcript_hash);
+        if !server_mldsa_pk.verify(
+            MLDSA65_P2P_HANDSHAKE_DOMAIN,
+            &srv_pq_payload,
+            &server_mldsa_sig,
+        ) {
+            return Err(NetError::InvalidHandshake);
+        }
         let kem_ss = client_kem_kp
             .decapsulate(&kem_ct)
             .map_err(|_| NetError::InvalidHandshake)?;
-
-        let (cli_r, cli_s) =
-            local_identity.sign_schnorr(&mut OsRng, TCP_HANDSHAKE_CLI_DOMAIN, &transcript_hash);
-        let mut msg3 = [0u8; TCP_HANDSHAKE_MSG3_LEN];
-        msg3[0..32].copy_from_slice(&cli_r);
-        msg3[32..64].copy_from_slice(&cli_s);
-        stream
-            .write_all(&msg3)
-            .and_then(|_| stream.flush())
-            .map_err(|e| NetError::Io(e.to_string()))?;
 
         let dh_ee = Zeroizing::new((*ephem_sk * server_ephem_pt).compress().to_bytes());
         let dh_es = Zeroizing::new((*ephem_sk * server_static_pt).compress().to_bytes());
         let dh_se = Zeroizing::new(local_identity.ecdh_shared(&server_ephem_pt));
         ephem_sk.zeroize();
-        let (send_enc, send_mac, recv_enc, recv_mac) =
-            derive_session_keys_v3(true, &transcript_hash, &dh_ee, &dh_es, &dh_se, &kem_ss);
+        let keys = derive_session_keys_v4(true, &transcript_hash, &dh_ee, &dh_es, &dh_se, &kem_ss);
+        if blake3::Hash::from(keys.srv_confirm) != blake3::Hash::from(srv_confirm_got) {
+            return Err(NetError::InvalidHandshake);
+        }
+
+        let (cli_r, cli_s) =
+            local_identity.sign_schnorr(&mut OsRng, TCP_HANDSHAKE_CLI_DOMAIN, &transcript_hash);
+        let cli_pq_payload = mldsa_handshake_sign_payload(0x02, &transcript_hash);
+        let cli_mldsa_sig = local_identity
+            .peer_mldsa_keypair()
+            .sign(&mut OsRng, MLDSA65_P2P_HANDSHAKE_DOMAIN, &cli_pq_payload)
+            .map_err(|_| NetError::InvalidHandshake)?;
+        let mut msg3 = vec![0u8; TCP_HANDSHAKE_MSG3_LEN];
+        msg3[0..32].copy_from_slice(&cli_r);
+        msg3[32..64].copy_from_slice(&cli_s);
+        msg3[64..64 + MLDSA65_SIGNATURE_LEN].copy_from_slice(cli_mldsa_sig.as_bytes());
+        msg3[64 + MLDSA65_SIGNATURE_LEN..TCP_HANDSHAKE_MSG3_LEN].copy_from_slice(&keys.cli_confirm);
+        stream
+            .write_all(&msg3)
+            .and_then(|_| stream.flush())
+            .map_err(|e| NetError::Io(e.to_string()))?;
 
         Ok(Self {
             stream,
             peer_static_pubkey: server_static,
-            send_enc,
-            send_mac,
-            recv_enc,
-            recv_mac,
+            peer_v4_pin: server_v4_pin,
+            send_enc: keys.send_enc,
+            send_mac: keys.send_mac,
+            recv_enc: keys.recv_enc,
+            recv_mac: keys.recv_mac,
             send_counter: 0,
             recv_counter: 0,
         })
@@ -674,11 +760,12 @@ impl EncryptedPeerStream {
         Self::accept_authenticated(stream, &local_id)
     }
 
-    /// Accepts an inbound `TcpStream` and completes the responder side of the mutual static+ephemeral hybrid PQ v3 handshake.
+    /// Accepts an inbound `TcpStream` and completes the responder side of the mutual hybrid PQ v4 handshake.
     pub fn accept_authenticated(
         mut stream: TcpStream,
         local_identity: &OnionKeypair,
     ) -> Result<Self, NetError> {
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
         let deadline = Instant::now() + MAX_P2P_FRAME_DURATION;
         let mut msg1 = vec![0u8; TCP_HANDSHAKE_MSG1_LEN];
@@ -686,9 +773,12 @@ impl EncryptedPeerStream {
         let mut client_ephem = [0u8; 32];
         let mut client_static = [0u8; 32];
         let mut client_kem_pk_bytes = [0u8; HYBRID_KEM_PUBLIC_KEY_LEN];
+        let kem_end = 64 + HYBRID_KEM_PUBLIC_KEY_LEN;
         client_ephem.copy_from_slice(&msg1[0..32]);
         client_static.copy_from_slice(&msg1[32..64]);
-        client_kem_pk_bytes.copy_from_slice(&msg1[64..TCP_HANDSHAKE_MSG1_LEN]);
+        client_kem_pk_bytes.copy_from_slice(&msg1[64..kem_end]);
+        let client_mldsa_pk = MlDsa65PublicKey::from_bytes(&msg1[kem_end..TCP_HANDSHAKE_MSG1_LEN])
+            .map_err(|_| NetError::InvalidHandshake)?;
 
         let client_ephem_pt = decompress_non_identity(&client_ephem)?;
         let client_static_pt = decompress_non_identity(&client_static)?;
@@ -698,38 +788,62 @@ impl EncryptedPeerStream {
         let mut ephem_sk = Zeroizing::new(random_ephemeral_scalar(&mut OsRng));
         let server_ephem = RistrettoPoint::mul_base(&ephem_sk).compress().to_bytes();
         let server_static = local_identity.public();
+        let server_mldsa_pk = local_identity.peer_mldsa_public();
         let (kem_ss, kem_ct) = client_kem_pk
             .encapsulate(&mut OsRng)
             .map_err(|_| NetError::InvalidHandshake)?;
         let kem_ct_bytes = kem_ct.to_byte_array();
-        let transcript_hash = build_handshake_transcript_hash(
+        let transcript_hash = build_handshake_transcript_hash_v4(
             &client_ephem,
             &client_static,
             &client_kem_pk_bytes,
+            client_mldsa_pk.as_bytes(),
             &server_ephem,
             &server_static,
             &kem_ct_bytes,
+            server_mldsa_pk.as_bytes(),
         );
+        let dh_ee = Zeroizing::new((*ephem_sk * client_ephem_pt).compress().to_bytes());
+        let dh_es = Zeroizing::new(local_identity.ecdh_shared(&client_ephem_pt));
+        let dh_se = Zeroizing::new((*ephem_sk * client_static_pt).compress().to_bytes());
+        ephem_sk.zeroize();
+        let keys = derive_session_keys_v4(false, &transcript_hash, &dh_ee, &dh_es, &dh_se, &kem_ss);
+
         let (srv_r, srv_s) =
             local_identity.sign_schnorr(&mut OsRng, TCP_HANDSHAKE_SRV_DOMAIN, &transcript_hash);
+        let srv_pq_payload = mldsa_handshake_sign_payload(0x01, &transcript_hash);
+        let srv_mldsa_sig = local_identity
+            .peer_mldsa_keypair()
+            .sign(&mut OsRng, MLDSA65_P2P_HANDSHAKE_DOMAIN, &srv_pq_payload)
+            .map_err(|_| NetError::InvalidHandshake)?;
         let mut msg2 = vec![0u8; TCP_HANDSHAKE_MSG2_LEN];
         let ct_end = 64 + HYBRID_KEM_CIPHERTEXT_LEN;
+        let mldsa_pk_end = ct_end + MLDSA65_PUBLIC_KEY_LEN;
+        let schnorr_end = mldsa_pk_end + 64;
+        let mldsa_sig_end = schnorr_end + MLDSA65_SIGNATURE_LEN;
         msg2[0..32].copy_from_slice(&server_ephem);
         msg2[32..64].copy_from_slice(&server_static);
         msg2[64..ct_end].copy_from_slice(&kem_ct_bytes);
-        msg2[ct_end..ct_end + 32].copy_from_slice(&srv_r);
-        msg2[ct_end + 32..ct_end + 64].copy_from_slice(&srv_s);
+        msg2[ct_end..mldsa_pk_end].copy_from_slice(server_mldsa_pk.as_bytes());
+        msg2[mldsa_pk_end..mldsa_pk_end + 32].copy_from_slice(&srv_r);
+        msg2[mldsa_pk_end + 32..schnorr_end].copy_from_slice(&srv_s);
+        msg2[schnorr_end..mldsa_sig_end].copy_from_slice(srv_mldsa_sig.as_bytes());
+        msg2[mldsa_sig_end..mldsa_sig_end + 32].copy_from_slice(&keys.srv_confirm);
         stream
             .write_all(&msg2)
             .and_then(|_| stream.flush())
             .map_err(|e| NetError::Io(e.to_string()))?;
 
-        let mut msg3 = [0u8; TCP_HANDSHAKE_MSG3_LEN];
+        let mut msg3 = vec![0u8; TCP_HANDSHAKE_MSG3_LEN];
         read_exact_with_deadline(&mut stream, &mut msg3, deadline)?;
         let mut cli_r = [0u8; 32];
         let mut cli_s = [0u8; 32];
+        let mut cli_confirm_got = [0u8; 32];
         cli_r.copy_from_slice(&msg3[0..32]);
         cli_s.copy_from_slice(&msg3[32..64]);
+        let cli_mldsa_sig = MlDsa65Signature::from_bytes(&msg3[64..64 + MLDSA65_SIGNATURE_LEN])
+            .map_err(|_| NetError::InvalidHandshake)?;
+        cli_confirm_got.copy_from_slice(&msg3[64 + MLDSA65_SIGNATURE_LEN..TCP_HANDSHAKE_MSG3_LEN]);
         if !verify_schnorr(
             &client_static,
             TCP_HANDSHAKE_CLI_DOMAIN,
@@ -739,21 +853,27 @@ impl EncryptedPeerStream {
         ) {
             return Err(NetError::InvalidHandshake);
         }
+        let cli_pq_payload = mldsa_handshake_sign_payload(0x02, &transcript_hash);
+        if !client_mldsa_pk.verify(
+            MLDSA65_P2P_HANDSHAKE_DOMAIN,
+            &cli_pq_payload,
+            &cli_mldsa_sig,
+        ) {
+            return Err(NetError::InvalidHandshake);
+        }
+        if blake3::Hash::from(keys.cli_confirm) != blake3::Hash::from(cli_confirm_got) {
+            return Err(NetError::InvalidHandshake);
+        }
 
-        let dh_ee = Zeroizing::new((*ephem_sk * client_ephem_pt).compress().to_bytes());
-        let dh_es = Zeroizing::new(local_identity.ecdh_shared(&client_ephem_pt));
-        let dh_se = Zeroizing::new((*ephem_sk * client_static_pt).compress().to_bytes());
-        ephem_sk.zeroize();
-        let (send_enc, send_mac, recv_enc, recv_mac) =
-            derive_session_keys_v3(false, &transcript_hash, &dh_ee, &dh_es, &dh_se, &kem_ss);
-
+        let client_v4_pin = compute_peer_v4_pin(&client_static, &client_mldsa_pk.pk_commitment());
         Ok(Self {
             stream,
             peer_static_pubkey: client_static,
-            send_enc,
-            send_mac,
-            recv_enc,
-            recv_mac,
+            peer_v4_pin: client_v4_pin,
+            send_enc: keys.send_enc,
+            send_mac: keys.send_mac,
+            recv_enc: keys.recv_enc,
+            recv_mac: keys.recv_mac,
             send_counter: 0,
             recv_counter: 0,
         })
@@ -784,10 +904,12 @@ impl EncryptedPeerStream {
             .to_be_bytes();
         apply_frame_cipher(&self.send_enc, counter, &mut buf);
         let mac = compute_frame_mac(&self.send_mac, counter, &len_be, &buf);
+        let mut frame = Vec::with_capacity(4 + buf.len() + WIRE_MAC_LEN);
+        frame.extend_from_slice(&len_be);
+        frame.extend_from_slice(&buf);
+        frame.extend_from_slice(&mac);
         self.stream
-            .write_all(&len_be)
-            .and_then(|_| self.stream.write_all(&buf))
-            .and_then(|_| self.stream.write_all(&mac))
+            .write_all(&frame)
             .and_then(|_| self.stream.flush())
             .map_err(|e| NetError::Io(e.to_string()))
     }

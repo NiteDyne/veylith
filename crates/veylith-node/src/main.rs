@@ -264,11 +264,9 @@ fn parse_args() -> Result<NodeCliConfig, String> {
                     .parse()
                     .map_err(|e| format!("invalid address in --tcp-peer '{raw}': {e}"))?;
                 let pk = decode_hex32(hex_pk)
-                    .ok_or_else(|| format!("invalid 32-byte hex pubkey in --tcp-peer '{raw}'"))?;
-                if !is_valid_non_identity_point(&pk) {
-                    return Err(format!(
-                        "invalid non-identity Ristretto255 pubkey in --tcp-peer '{raw}'"
-                    ));
+                    .ok_or_else(|| format!("invalid 32-byte hex peer pin in --tcp-peer '{raw}'"))?;
+                if pk == [0u8; 32] {
+                    return Err(format!("all-zero peer pin rejected in --tcp-peer '{raw}'"));
                 }
                 if !cfg.peers.contains(&addr) {
                     cfg.peers.push(addr);
@@ -859,6 +857,7 @@ fn main() -> ExitCode {
                 }
                 let p2p_addr = p2p.local_addr();
                 let onion_pk_hex = encode_hex(&p2p.onion_pubkey());
+                let tcp_pin_hex = encode_hex(&p2p.tcp_peer_pin());
                 let quic_peer_id_hex = p2p.local_quic_peer_id().map(|id| encode_hex(&id));
                 if let Ok(mut guard) = engine.write() {
                     guard.attach_p2p(Arc::new(p2p));
@@ -884,6 +883,7 @@ fn main() -> ExitCode {
                     println!("QUIC Peer ID  : {quic_id}");
                 }
                 println!("Onion/BridgePK: {onion_pk_hex}");
+                println!("TCP Peer Pin  : {tcp_pin_hex}");
             }
             Err(err) => {
                 eprintln!("failed starting P2P listener on {p2p_bind}: {err}");

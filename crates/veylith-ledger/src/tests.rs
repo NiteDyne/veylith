@@ -2,8 +2,8 @@ use super::*;
 use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 use veylith_crypto::{
     decrypt_note_memo, derive_key_image_nullifier, derive_stealth_output, encrypt_asset_note_memo,
-    encrypt_note_memo, generator_h, prove_blinding_excess, prove_spend_auth, random_scalar,
-    DeterministicRng, OneTimeOutput, StealthKeypair,
+    encrypt_note_memo, generator_h, prove_asset_pedersen_opening, prove_blinding_excess,
+    prove_spend_auth, random_scalar, DeterministicRng, OneTimeOutput, StealthKeypair,
 };
 
 fn build_valid_shield_and_spend(
@@ -229,8 +229,11 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
     let (c_btc, r_btc) = RangeProof64::prove_asset(&mut rng, btc, 10, b_btc);
     let m_btc = encrypt_asset_note_memo(sh_btc, &out_btc, btc, 10, b_btc, "alice-btc");
     let note_btc = ShieldedOutput::new_asset(btc, out_btc, c_btc, r_btc, m_btc);
-    let bad_open_btc = prove_blinding_excess(
+    let bad_open_btc = prove_asset_pedersen_opening(
         &mut rng,
+        btc,
+        &note_btc.value_commit,
+        999,
         b_btc,
         &LedgerState::compute_bridge_mint_binding(&note_btc, 999),
     );
@@ -239,8 +242,11 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
         Err(LedgerError::InvalidBalanceProof),
         "forged bridge mint amount_units must fail Pedersen opening proof"
     );
-    let open_btc = prove_blinding_excess(
+    let open_btc = prove_asset_pedersen_opening(
         &mut rng,
+        btc,
+        &note_btc.value_commit,
+        10,
         b_btc,
         &LedgerState::compute_bridge_mint_binding(&note_btc, 10),
     );
@@ -254,8 +260,11 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
     let (c_usd, r_usd) = RangeProof64::prove_asset(&mut rng, usd, 500_000, b_usd);
     let m_usd = encrypt_asset_note_memo(sh_usd, &out_usd, usd, 500_000, b_usd, "bob-usd");
     let note_usd = ShieldedOutput::new_asset(usd, out_usd, c_usd, r_usd, m_usd);
-    let open_usd = prove_blinding_excess(
+    let open_usd = prove_asset_pedersen_opening(
         &mut rng,
+        usd,
+        &note_usd.value_commit,
+        500_000,
         b_usd,
         &LedgerState::compute_bridge_mint_binding(&note_usd, 500_000),
     );
@@ -419,8 +428,11 @@ fn multi_asset_shielded_swap_conserves_each_asset_and_blocks_cross_asset_inflati
         fr_in,
         encrypt_asset_note_memo(f_sh_in, &f_out_in, usd, 100, fb_in, "usd"),
     );
-    let f_open = prove_blinding_excess(
+    let f_open = prove_asset_pedersen_opening(
         &mut rng,
+        usd,
+        &f_note_in.value_commit,
+        100,
         fb_in,
         &LedgerState::compute_bridge_mint_binding(&f_note_in, 100),
     );
@@ -1301,8 +1313,11 @@ fn ring_shielded_hides_leaf_index_preserves_masp_and_blocks_cross_mode_double_sp
             let (cm_pt, rp) = RangeProof64::prove_asset(&mut rng, btc, 500_000, blind);
             let memo = encrypt_asset_note_memo(sh, &st, btc, 500_000, blind, "alice-btc");
             let note = ShieldedOutput::new_asset(btc, st, cm_pt, rp, memo);
-            let open = prove_blinding_excess(
+            let open = prove_asset_pedersen_opening(
                 &mut rng,
+                btc,
+                &note.value_commit,
+                500_000,
                 blind,
                 &LedgerState::compute_bridge_mint_binding(&note, 500_000),
             );
@@ -2467,8 +2482,11 @@ fn ring_unshield_enforces_cross_mode_nullifiers_binding_masp_isolation_and_turns
         btc_rp,
         encrypt_asset_note_memo(btc_sh, &btc_st, btc, btc_amt, btc_b, "btc-masp"),
     );
-    let btc_open = prove_blinding_excess(
+    let btc_open = prove_asset_pedersen_opening(
         &mut rng,
+        btc,
+        &btc_note.value_commit,
+        btc_amt,
         btc_b,
         &LedgerState::compute_bridge_mint_binding(&btc_note, btc_amt),
     );

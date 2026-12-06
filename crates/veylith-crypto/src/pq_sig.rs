@@ -40,6 +40,26 @@ pub const MLDSA65_TRANSPARENT_TX_DOMAIN: &[u8] = b"veylith.tx.transparent.mldsa6
 pub const MLDSA65_SHIELD_TX_DOMAIN: &[u8] = b"veylith.tx.shield.mldsa65.v2";
 /// Domain context for post-quantum `VeyTx::RegisterPqAddress` directory registration signatures.
 pub const MLDSA65_REGISTER_PQ_ADDR_DOMAIN: &[u8] = b"veylith.tx.register_pq_addr.mldsa65.v2";
+/// Domain context for v4 P2P `EncryptedPeerStream` static `ML-DSA-65` peer authentication.
+pub const MLDSA65_P2P_HANDSHAKE_DOMAIN: &[u8] = b"veylith.p2p.handshake.mldsa65.v4";
+
+/// Computes the canonical 32-byte payload signed by every validator checkpoint attestation,
+/// authenticating `epoch`, `next_round`, and `bundle_digest` together.
+#[must_use]
+pub fn checkpoint_attestation_sign_payload(
+    epoch: u64,
+    next_round: u64,
+    bundle_digest: &[u8; 32],
+) -> [u8; 32] {
+    hash32(
+        b"veylith.checkpoint.attest.v3",
+        &[
+            &epoch.to_le_bytes(),
+            &next_round.to_le_bytes(),
+            bundle_digest,
+        ],
+    )
+}
 
 /// Structured error type for FIPS 204 ML-DSA-65 operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
