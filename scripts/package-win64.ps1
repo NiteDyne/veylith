@@ -99,7 +99,7 @@ Included Files
 - veylith-wallet.exe     : CLI wallet and transaction builder
 - veylith-sim.exe        : Deterministic protocol, proof, and 3D network simulator (--serve 127.0.0.1:8790)
 - bsc-forensics.exe      : Read-only BSC snapshot forensics and proof builder
-- connect-public-testnet.bat : Launch veylith-desktop connected to the live Public Alpha Testnet (http://168.110.26.247:8787)
+- connect-public-testnet.bat : Launch veylith-desktop connected to the live Public Alpha Testnet (https://rpc.veylith.dev:8787)
 - start-alpha-testnet.bat / stop-alpha-testnet.bat : Launch & stop isolated local 2-node testnet
 - start-sim-visualizer.bat : Launch 3D network and VeyDAG visualizer (http://127.0.0.1:8790)
 - public-alpha-testnet-genesis.json : Public-only PQ genesis committee for permissionless --observer sync nodes
@@ -107,11 +107,11 @@ Included Files
 
 Live Public Alpha Testnet (PQ-Only, 4 Hosts / 4 Validators, f = 1)
 ------------------------------------------------------------------
-- Block Explorer : http://168.110.26.247:8080/
-- Node 1 RPC     : http://168.110.26.247:8787 (slot 0, faucet enabled, default wallet endpoint)
-- Node 2 RPC     : http://168.110.39.188:8787 (slot 1)
-- Node 3 RPC     : http://129.203.148.246:8787 (slot 2)
-- Node 4 RPC     : http://193.123.165.151:8787 (slot 3)
+- Block Explorer : https://explorer.veylith.dev/
+- Primary RPC    : https://rpc.veylith.dev:8787 (slot 0, faucet enabled, TLS 1.3 X25519MLKEM768)
+- Node 2 RPC     : https://node2.veylith.dev:8787 (slot 1)
+- Node 3 RPC     : https://node3.veylith.dev:8787 (slot 2)
+- Node 4 RPC     : https://node4.veylith.dev:8787 (slot 3)
 - Faucet Pubkey  : VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC
 
 External Observer / Sync Node

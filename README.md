@@ -13,27 +13,27 @@ A live 4-host, 4-validator (`1` slot per host, `f = 1` BFT fault tolerance) PQ-o
 
 | Service | Endpoint | Notes |
 | :--- | :--- | :--- |
-| Block Explorer | `http://168.110.26.247:8080/` | Read-only live chain state, notes, and disclosure verifier |
-| Node 1 RPC + Faucet | `http://168.110.26.247:8787` | Validator slot 0, faucet enabled, default wallet target |
-| Node 2 RPC | `http://168.110.39.188:8787` | Validator slot 1 |
-| Node 3 RPC | `http://129.203.148.246:8787` | Validator slot 2 |
-| Node 4 RPC | `http://193.123.165.151:8787` | Validator slot 3 |
-| P2P Seeds (`--tcp-peer`) | `168.110.26.247:9001:d9ee338eda49fb8f9f899e6d3353973c5b71aaf8db5cdab9092de413c50ab168`<br>`168.110.39.188:9001:31a405c29b2ce97641e740f562885b3d5354772be466781ec83a16ae65d12d01`<br>`129.203.148.246:9001:b4385098bd4d12046c121d81d7b06216b55ee873cab9a92c23ff7a2d6c620623`<br>`193.123.165.151:9001:634a639bc8683aac10395aba3dcb2d081b5300560d13f640897a506ac0c55c1d` | Hybrid PQ TCP v3 P2P seeds |
+| Block Explorer | `https://explorer.veylith.dev/` (or `https://veylith.dev/`) | Read-only live chain state, notes, and disclosure verifier (TLS 1.3 `X25519MLKEM768`, ECDSA P-384) |
+| Primary RPC + Faucet | `https://rpc.veylith.dev:8787` (`wss://rpc.veylith.dev:8787`) | Validator slot 0 (`node1.veylith.dev`), faucet enabled, default wallet target |
+| Node 2 RPC | `https://node2.veylith.dev:8787` | Validator slot 1 |
+| Node 3 RPC | `https://node3.veylith.dev:8787` | Validator slot 2 |
+| Node 4 RPC | `https://node4.veylith.dev:8787` | Validator slot 3 |
+| P2P Seeds (`--tcp-peer`) | `168.110.26.247:9001:d9ee338eda49fb8f9f899e6d3353973c5b71aaf8db5cdab9092de413c50ab168`<br>`168.110.39.188:9001:31a405c29b2ce97641e740f562885b3d5354772be466781ec83a16ae65d12d01`<br>`129.203.148.246:9001:b4385098bd4d12046c121d81d7b06216b55ee873cab9a92c23ff7a2d6c620623`<br>`193.123.165.151:9001:634a639bc8683aac10395aba3dcb2d081b5300560d13f640897a506ac0c55c1d` | Hybrid PQ TCP v4 (`ML-DSA-65` + `X25519 + ML-KEM-768`) P2P seeds |
 | Faucet Pubkey (`--faucet-pubkey`) | `VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC` | Suite-v2 `ML-DSA-65` testnet faucet account |
 
-> **Alpha Transport Notice:** The current public alpha endpoints use plaintext HTTP on raw IP addresses until TLS domain certificates are provisioned. Testnet VYLT has zero monetary value; never reuse real passphrases or keys.
+> **Alpha Transport Notice:** Public explorer and RPC/WSS endpoints terminate pure-Rust TLS 1.3 (`X25519MLKEM768` hybrid key exchange, ECDSA P-384 WebPKI certificates, TLS 1.2 disabled). Testnet VYLT has zero monetary value; never reuse real passphrases or keys.
 
 ### Connect Desktop or CLI Wallet to the Public Testnet
 
 ```powershell
 # Desktop GUI wallet (or run connect-public-testnet.bat / ./connect-public-testnet.sh from a release bundle):
-cargo run -p veylith-desktop -- --node http://168.110.26.247:8787 --wallet ./public-testnet-wallet.enc.json
+cargo run -p veylith-desktop -- --node https://rpc.veylith.dev:8787 --wallet ./public-testnet-wallet.enc.json
 
-# CLI wallet:
+# CLI wallet (HTTPS or WSS):
 $env:VEYLITH_WALLET_PASSWORD = "throwaway-testnet-passphrase"
-cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 keygen --name alice
-cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 faucet --to alice --amount 10
-cargo run -p veylith-wallet -- --node http://168.110.26.247:8787 balance --name alice
+cargo run -p veylith-wallet -- --node https://rpc.veylith.dev:8787 keygen --name alice
+cargo run -p veylith-wallet -- --node https://rpc.veylith.dev:8787 faucet --to alice --amount 10
+cargo run -p veylith-wallet -- --node https://rpc.veylith.dev:8787 balance --name alice
 ```
 
 ### Run a Permissionless Sync / Observer Node (Zero Approval Needed)
@@ -178,7 +178,7 @@ Building from source above is recommended. Prebuilt Linux (`veylith-<tag>-linux-
    certutil -hashfile veylith-<tag>-win64.zip SHA256
    ```
 2. Extract all files into an isolated folder:
-   - To connect the GUI wallet directly to the **Live Public Alpha Testnet** (`http://168.110.26.247:8787`), run `./connect-public-testnet.sh` (Linux) or `connect-public-testnet.bat` (Windows).
+   - To connect the GUI wallet directly to the **Live Public Alpha Testnet** (`https://rpc.veylith.dev:8787`), run `./connect-public-testnet.sh` (Linux) or `connect-public-testnet.bat` (Windows).
    - To run an isolated **Local 2-Node Testnet** on `127.0.0.1:8787`/`8788`, explorer at `http://127.0.0.1:8080`, and `veylith-desktop`, run `./start-alpha-testnet.sh` (Linux) or `start-alpha-testnet.bat` (Windows), and stop it with `./stop-alpha-testnet.sh` or `stop-alpha-testnet.bat`.
 3. Testnet VYLT has zero monetary value; never reuse real passwords or keys.
 

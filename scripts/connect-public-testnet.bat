@@ -12,11 +12,11 @@ if not exist "%BIN_DIR%\veylith-desktop.exe" (
 set "DATA_DIR=%BIN_DIR%\data"
 if not exist "%DATA_DIR%" mkdir "%DATA_DIR%"
 
-set "TESTNET_RPC=http://168.110.26.247:8787"
+set "TESTNET_RPC=https://rpc.veylith.dev:8787"
 echo Launching Veylith Desktop Wallet connected to Public Alpha Testnet (%TESTNET_RPC%)...
-echo Block Explorer : http://168.110.26.247:8080/
+echo Block Explorer : https://explorer.veylith.dev/
 echo Wallet File    : %DATA_DIR%\public-testnet-wallet.enc.json
-echo Note: Plaintext HTTP alpha testnet. Testnet VYLT has zero value; do not reuse real passphrases.
+echo Note: Public alpha testnet (TLS 1.3 X25519MLKEM768). Testnet VYLT has zero value; do not reuse real passphrases.
 
 start "Veylith Desktop Wallet (Public Alpha Testnet)" "%BIN_DIR%\veylith-desktop.exe" ^
   --node "%TESTNET_RPC%" ^
