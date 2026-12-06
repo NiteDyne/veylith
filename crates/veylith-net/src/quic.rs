@@ -260,6 +260,10 @@ impl TofuCache {
         self.entries.contains_key(&canonical_sock_addr(*addr))
     }
 
+    pub(crate) fn get(&self, addr: &SocketAddr) -> Option<[u8; 32]> {
+        self.entries.get(&canonical_sock_addr(*addr)).copied()
+    }
+
     pub(crate) fn remove(&mut self, addr: &SocketAddr) {
         let norm = canonical_sock_addr(*addr);
         if self.entries.remove(&norm).is_some() {

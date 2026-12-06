@@ -673,6 +673,25 @@ impl EncryptedPeerStream {
         self.peer_v4_pin
     }
 
+    /// Returns the number of encrypted frames sent on this stream so callers can rotate before peer limits.
+    pub(crate) fn sent_frame_count(&self) -> u64 {
+        self.send_counter
+    }
+
+    /// Returns `true` when the underlying TCP socket has not observed peer EOF, error, or unexpected unread bytes.
+    pub(crate) fn is_peer_alive(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut probe = [0u8; 1];
+        let alive = matches!(
+            self.stream.peek(&mut probe),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        );
+        let _ = self.stream.set_nonblocking(false);
+        alive
+    }
+
     /// Connects to `target` using an ephemeral local identity (convenience helper for standalone tests).
     pub fn connect(target: &SocketAddr) -> Result<Self, NetError> {
         let local_id = OnionKeypair::generate(&mut OsRng);

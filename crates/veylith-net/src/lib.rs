@@ -621,6 +621,16 @@ pub(crate) fn penalize_identity_mismatch(
     }
 }
 
+/// Maximum idle duration for a pooled outbound TCP peer stream before rotation (well below server 30s idle cap).
+const MAX_POOLED_TCP_IDLE: Duration = Duration::from_secs(10);
+/// Maximum frames sent over a single pooled outbound TCP peer stream before rotation (well below server 128-noop cap).
+const MAX_POOLED_TCP_FRAMES: u64 = 64;
+
+struct PooledTcpConn {
+    stream: EncryptedPeerStream,
+    last_used: Instant,
+}
+
 #[derive(Clone)]
 pub(crate) enum OutboundSender {
     Tcp {
@@ -628,6 +638,7 @@ pub(crate) enum OutboundSender {
         pinned_peers: Arc<Mutex<HashMap<SocketAddr, [u8; 32]>>>,
         tofu_peers: Arc<Mutex<quic::TofuCache>>,
         inner: Arc<Mutex<NodeInner>>,
+        conn_pool: Arc<Mutex<HashMap<SocketAddr, PooledTcpConn>>>,
         inflight_outbound: Arc<AtomicUsize>,
         pex_inflight_outbound: Arc<AtomicUsize>,
         onion_inflight_outbound: Arc<AtomicUsize>,
@@ -643,6 +654,47 @@ pub(crate) enum OutboundSender {
 }
 
 impl OutboundSender {
+    pub(crate) fn clear_pool(&self) {
+        if let Self::Tcp { conn_pool, .. } = self {
+            if let Ok(mut pool) = conn_pool.lock() {
+                pool.clear();
+            }
+        }
+    }
+
+    pub(crate) fn evict_pooled_peer(&self, target: &SocketAddr) {
+        if let Self::Tcp { conn_pool, .. } = self {
+            let norm = canonical_sock_addr(*target);
+            if let Ok(mut pool) = conn_pool.lock() {
+                pool.remove(&norm);
+            }
+        }
+    }
+
+    pub(crate) fn retain_pooled_peers(&self, allowed: &[SocketAddr]) {
+        if let Self::Tcp { conn_pool, .. } = self {
+            if let Ok(mut pool) = conn_pool.lock() {
+                pool.retain(|addr, _| allowed.contains(addr));
+            }
+        }
+    }
+
+    pub(crate) fn peer_matches_pin(&self, target: &SocketAddr, pin: [u8; 32]) -> bool {
+        let Self::Tcp {
+            pinned_peers,
+            tofu_peers,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let norm = canonical_sock_addr(*target);
+        if pinned_peers.lock().ok().and_then(|m| m.get(&norm).copied()) == Some(pin) {
+            return true;
+        }
+        tofu_peers.lock().ok().and_then(|t| t.get(&norm)) == Some(pin)
+    }
+
     pub(crate) fn send_wire(&self, target: &SocketAddr, msg: &WireMessage) -> Result<(), NetError> {
         self.send_wires(target, std::slice::from_ref(msg))
     }
@@ -661,6 +713,7 @@ impl OutboundSender {
                 pinned_peers,
                 tofu_peers,
                 inner,
+                conn_pool,
                 ..
             } => {
                 let norm = canonical_sock_addr(*target);
@@ -668,6 +721,49 @@ impl OutboundSender {
                     .lock()
                     .ok()
                     .and_then(|map| map.get(&norm).copied());
+                let cached = conn_pool
+                    .lock()
+                    .ok()
+                    .and_then(|mut pool| pool.remove(&norm));
+                if let Some(mut pooled) = cached {
+                    let pin_ok = expected_pin.is_none_or(|p| pooled.stream.peer_v4_pin() == p);
+                    let fresh = pooled.last_used.elapsed() < MAX_POOLED_TCP_IDLE
+                        && pooled
+                            .stream
+                            .sent_frame_count()
+                            .saturating_add(msgs.len() as u64)
+                            <= MAX_POOLED_TCP_FRAMES
+                        && pin_ok
+                        && pooled.stream.is_peer_alive();
+                    if fresh {
+                        let mut res = Ok(());
+                        for msg in msgs {
+                            res = pooled.stream.write_msg(msg);
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        if res.is_ok() {
+                            if pooled.stream.sent_frame_count() < MAX_POOLED_TCP_FRAMES {
+                                if let Ok(mut pool) = conn_pool.lock() {
+                                    if pool.len() < MAX_KNOWN_PEERS || pool.contains_key(&norm) {
+                                        pool.insert(
+                                            norm,
+                                            PooledTcpConn {
+                                                stream: pooled.stream,
+                                                last_used: Instant::now(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            if let Ok(mut g) = inner.lock() {
+                                g.record_dial_result(*target, true);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 let mut peer = match EncryptedPeerStream::connect_authenticated(
                     target,
                     identity,
@@ -708,6 +804,32 @@ impl OutboundSender {
                     res = peer.write_msg(msg);
                     if res.is_err() {
                         break;
+                    }
+                }
+                if res.is_ok() && peer.sent_frame_count() < MAX_POOLED_TCP_FRAMES {
+                    if let Ok(mut pool) = conn_pool.lock() {
+                        if pool.len() >= MAX_KNOWN_PEERS && !pool.contains_key(&norm) {
+                            let now = Instant::now();
+                            pool.retain(|_, c| {
+                                now.duration_since(c.last_used) < MAX_POOLED_TCP_IDLE
+                            });
+                            if pool.len() >= MAX_KNOWN_PEERS {
+                                if let Some(evict) = pool
+                                    .iter()
+                                    .min_by_key(|(_, c)| c.last_used)
+                                    .map(|(k, _)| *k)
+                                {
+                                    pool.remove(&evict);
+                                }
+                            }
+                        }
+                        pool.insert(
+                            norm,
+                            PooledTcpConn {
+                                stream: peer,
+                                last_used: Instant::now(),
+                            },
+                        );
                     }
                 }
                 if let Ok(mut g) = inner.lock() {
@@ -992,6 +1114,7 @@ impl P2pNode {
                     pinned_peers: Arc::clone(&tcp_pinned_peers),
                     tofu_peers: Arc::clone(&tcp_tofu_peers),
                     inner: Arc::clone(&inner),
+                    conn_pool: Arc::new(Mutex::new(HashMap::new())),
                     inflight_outbound: Arc::clone(&inflight_outbound),
                     pex_inflight_outbound: Arc::clone(&pex_inflight_outbound),
                     onion_inflight_outbound: Arc::clone(&onion_inflight_outbound),
@@ -1197,6 +1320,7 @@ impl P2pNode {
         if let Ok(mut tofu) = self.tcp_tofu_peers.lock() {
             tofu.remove(&norm);
         }
+        self.sender.evict_pooled_peer(&norm);
         Ok(())
     }
 
@@ -1264,7 +1388,9 @@ impl P2pNode {
                 }
             }
             guard.configured_peers = filtered.iter().copied().collect();
-            guard.peers = filtered;
+            guard.peers = filtered.clone();
+            drop(guard);
+            self.sender.retain_pooled_peers(&filtered);
         }
     }
 
@@ -1707,13 +1833,12 @@ impl P2pNode {
         let pq_only = self.pq_only_mode.load(Ordering::Acquire);
         let deadline = Instant::now() + PULL_SYNC_DEADLINE;
         let mut out = PullSyncOutcome::default();
-        for _ in 0..=MAX_SYNC_RESPONSE_FRAMES {
-            if Instant::now() >= deadline {
-                break;
-            }
+        let mut frames_read = 0usize;
+        while frames_read <= MAX_SYNC_RESPONSE_FRAMES && Instant::now() < deadline {
             match conn.read_msg_with_policy(pq_only) {
                 Ok(WireMessage::SyncEnd) => break,
                 Ok(WireMessage::CheckpointBundle(bytes)) => {
+                    frames_read += 1;
                     if out.checkpoint_bundle.is_none() {
                         out.checkpoint_bundle = Some(bytes);
                     }
@@ -1722,6 +1847,7 @@ impl P2pNode {
                     batch_root,
                     tx_digests,
                 }) => {
+                    frames_read += 1;
                     if !tx_digests.is_empty()
                         && tx_digests.len() <= MAX_BATCH_TX_DIGESTS
                         && compute_batch_root(&tx_digests) == batch_root
@@ -1730,6 +1856,7 @@ impl P2pNode {
                     }
                 }
                 Ok(WireMessage::TxFluff(tx)) | Ok(WireMessage::TxStem(tx)) => {
+                    frames_read += 1;
                     if (!pq_only || tx.tx_suite_version() >= veylith_ledger::TX_CRYPTO_SUITE_V2_PQ)
                         && PreVerifyGate::preverify_tx(&tx).is_ok()
                     {
@@ -1737,6 +1864,7 @@ impl P2pNode {
                     }
                 }
                 Ok(WireMessage::DagHeaderBroadcast(hdr)) => {
+                    frames_read += 1;
                     if (!pq_only
                         || hdr.crypto_suite >= veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA)
                         && PreVerifyGate::preverify_header(&hdr).is_ok()
@@ -1745,6 +1873,7 @@ impl P2pNode {
                     }
                 }
                 Ok(WireMessage::CheckpointAttest(att)) => {
+                    frames_read += 1;
                     if (!pq_only || att.pq_sig.is_some())
                         && PreVerifyGate::preverify_checkpoint_attestation(&att).is_ok()
                     {
@@ -1755,8 +1884,11 @@ impl P2pNode {
                     WireMessage::PeerExchange(_)
                     | WireMessage::OnionRelay(_)
                     | WireMessage::SyncRequest { .. },
-                ) => {}
-                Err(NetError::Timeout | NetError::Io(_)) => break,
+                ) => {
+                    frames_read += 1;
+                }
+                Err(NetError::Timeout) => continue,
+                Err(NetError::Io(_)) => break,
                 Err(e) => return Err(e),
             }
         }
@@ -1846,6 +1978,7 @@ impl P2pNode {
     /// Stops listener, QUIC transport (if any), and background threads.
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.sender.clear_pool();
         if let Some(q) = self.quic.take() {
             q.shutdown();
         }
@@ -1941,6 +2074,19 @@ pub(crate) fn dispatch_inbound_wire_message(
     inner: &Arc<Mutex<NodeInner>>,
     sender: &OutboundSender,
 ) -> bool {
+    dispatch_inbound_wire_message_with_pin(msg, peer_addr, None, inner, sender)
+}
+
+fn dispatch_inbound_wire_message_with_pin(
+    msg: WireMessage,
+    peer_addr: SocketAddr,
+    sender_pin: Option<[u8; 32]>,
+    inner: &Arc<Mutex<NodeInner>>,
+    sender: &OutboundSender,
+) -> bool {
+    let is_sender_peer = |p: &SocketAddr| {
+        *p == peer_addr || sender_pin.is_some_and(|pin| sender.peer_matches_pin(p, pin))
+    };
     let pq_only = inner
         .lock()
         .map(|g| g.pq_only_mode.load(Ordering::Acquire))
@@ -1979,7 +2125,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let epoch = guard.epoch;
                 let now_ms = guard.elapsed_ms();
                 let mut peers = guard.non_banned_peers();
-                peers.retain(|p| *p != peer_addr);
+                peers.retain(|p| !is_sender_peer(p));
                 match guard
                     .router
                     .decide_stem_action(&verified_digest, epoch, &peers)
@@ -2033,7 +2179,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                     guard
                         .non_banned_peers()
                         .into_iter()
-                        .filter(|p| *p != peer_addr)
+                        .filter(|p| !is_sender_peer(p))
                         .collect::<Vec<_>>()
                 })
             };
@@ -2083,8 +2229,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let Ok(mut guard) = inner.lock() else {
                     return false;
                 };
-                if !guard.gate.record_seen(digest)
+                if guard.gate.has_seen(&digest)
                     || !guard.allow_consensus_author_rate(hdr.author_burn_commitment)
+                    || !guard.gate.record_seen(digest)
                 {
                     None
                 } else {
@@ -2093,7 +2240,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                         guard
                             .non_banned_peers()
                             .into_iter()
-                            .filter(|p| *p != peer_addr)
+                            .filter(|p| !is_sender_peer(p))
                             .collect::<Vec<_>>(),
                     )
                 }
@@ -2152,7 +2299,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                         guard
                             .non_banned_peers()
                             .into_iter()
-                            .filter(|p| *p != peer_addr)
+                            .filter(|p| !is_sender_peer(p))
                             .collect::<Vec<_>>(),
                     )
                 }
@@ -2296,8 +2443,9 @@ pub(crate) fn dispatch_inbound_wire_message(
                 let Ok(mut guard) = inner.lock() else {
                     return false;
                 };
-                if !guard.gate.record_seen(key)
+                if guard.gate.has_seen(&key)
                     || !guard.allow_consensus_author_rate(att.validator_burn_commitment)
+                    || !guard.gate.record_seen(key)
                 {
                     None
                 } else {
@@ -2306,7 +2454,7 @@ pub(crate) fn dispatch_inbound_wire_message(
                         guard
                             .non_banned_peers()
                             .into_iter()
-                            .filter(|p| *p != peer_addr)
+                            .filter(|p| !is_sender_peer(p))
                             .collect::<Vec<_>>(),
                     )
                 }
@@ -2333,6 +2481,13 @@ enum InboundStream {
 }
 
 impl InboundStream {
+    fn peer_v4_pin(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Tcp(s) => Some(s.peer_v4_pin()),
+            Self::Obfs(_) => None,
+        }
+    }
+
     fn read_msg_with_policy(&mut self, pq_only: bool) -> Result<WireMessage, NetError> {
         match self {
             Self::Tcp(s) => s.read_msg_with_policy(pq_only),
@@ -2579,17 +2734,20 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
                 };
                 let ip = canonical_ip(peer_addr.ip());
                 let now = Instant::now();
-                let allowed = guard
-                    .sync_req_last_from
-                    .get(&ip)
-                    .is_none_or(|prev| now.duration_since(*prev) >= SYNC_REQUEST_COOLDOWN);
+                let allowed = is_loopback_ip(&ip)
+                    || guard
+                        .sync_req_last_from
+                        .get(&ip)
+                        .is_none_or(|prev| now.duration_since(*prev) >= SYNC_REQUEST_COOLDOWN);
                 if allowed {
-                    if guard.sync_req_last_from.len() >= MAX_KNOWN_PEERS * 4 {
-                        guard
-                            .sync_req_last_from
-                            .retain(|_, ts| now.duration_since(*ts) < SYNC_REQUEST_COOLDOWN * 10);
+                    if !is_loopback_ip(&ip) {
+                        if guard.sync_req_last_from.len() >= MAX_KNOWN_PEERS * 4 {
+                            guard.sync_req_last_from.retain(|_, ts| {
+                                now.duration_since(*ts) < SYNC_REQUEST_COOLDOWN * 10
+                            });
+                        }
+                        guard.sync_req_last_from.insert(ip, now);
                     }
-                    guard.sync_req_last_from.insert(ip, now);
                     guard.sync_responder.clone()
                 } else {
                     None
@@ -2616,7 +2774,13 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
             continue;
         }
 
-        if dispatch_inbound_wire_message(msg, peer_addr, &inner, &sender) {
+        if dispatch_inbound_wire_message_with_pin(
+            msg,
+            peer_addr,
+            encrypted.peer_v4_pin(),
+            &inner,
+            &sender,
+        ) {
             last_activity = Instant::now();
             consecutive_noops = 0;
         } else {

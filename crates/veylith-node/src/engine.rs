@@ -3000,18 +3000,79 @@ impl NodeEngine {
         self.validator_slots.as_ref().is_some_and(Vec::is_empty)
     }
 
-    /// Returns `(epoch, next_round, is_observer, needs_pull_sync)` for the background P2P loop.
+    /// Returns `(current_att_count, committee_len)` for the latest locally signed checkpoint digest.
+    #[must_use]
+    pub fn checkpoint_quorum_progress(&self) -> (usize, usize) {
+        let committee_len = self.dag.committee.len();
+        let Some((digest, local_atts)) = &self.last_signed_checkpoint else {
+            return (0, committee_len);
+        };
+        let mut signers: HashSet<[u8; 32]> = local_atts
+            .iter()
+            .map(|a| a.validator_burn_commitment)
+            .collect();
+        if let Some(remote) = self.remote_checkpoint_attestations.get(digest) {
+            for burn in remote.keys() {
+                if self.is_active_committee_signer(burn) {
+                    signers.insert(*burn);
+                }
+            }
+        }
+        (signers.len(), committee_len)
+    }
+
+    /// Returns `(epoch, sync_from_round, is_observer, needs_pull_sync)` for the background P2P loop.
     #[must_use]
     pub fn p2p_sync_status(&self) -> (u64, u64, bool, bool) {
+        let frontier_floor = self.dag.checkpoint_frontier_round();
+        let committee_len = self.dag.committee.len();
         let remote_far_ahead = self
             .remote_checkpoint_rounds
             .values()
-            .any(|&r| r >= self.next_round.saturating_add(3));
+            .any(|&r| r >= self.next_round.saturating_add(2));
+        let min_orphan_parent = self
+            .pending_remote_headers
+            .iter()
+            .filter(|h| h.epoch == self.epoch)
+            .map(|h| h.round.saturating_sub(1))
+            .min();
+        let min_unavailable_round = self
+            .dag
+            .headers
+            .values()
+            .filter(|h| !self.is_header_locally_available(h))
+            .map(|h| h.round)
+            .min();
+        let earliest_incomplete_round = if committee_len > 0 && self.next_round > frontier_floor {
+            let lookback_start = self.next_round.saturating_sub(16).max(frontier_floor);
+            (lookback_start..self.next_round).find(|&r| {
+                self.dag.headers.keys().filter(|(hr, _)| *hr == r).count() < committee_len
+            })
+        } else {
+            None
+        };
+        let (att_cnt, _) = self.checkpoint_quorum_progress();
+        let missing_quorum_atts =
+            !self.is_observer() && self.next_round > 0 && att_cnt < self.dag.quorum();
+        let mut sync_from = self.next_round;
+        if let Some(r) = min_orphan_parent {
+            sync_from = sync_from.min(r);
+        }
+        if let Some(r) = min_unavailable_round {
+            sync_from = sync_from.min(r);
+        }
+        if let Some(r) = earliest_incomplete_round {
+            sync_from = sync_from.min(r);
+        }
         let needs_pull = self.needs_state_sync
             || self.p2p_sync_gaps > 0
             || !self.pending_next_epoch_headers.is_empty()
-            || remote_far_ahead;
-        (self.epoch, self.next_round, self.is_observer(), needs_pull)
+            || remote_far_ahead
+            || min_orphan_parent.is_some()
+            || min_unavailable_round.is_some()
+            || earliest_incomplete_round.is_some_and(|r| self.next_round.saturating_sub(r) >= 2)
+            || missing_quorum_atts;
+        (self.epoch, sync_from, self.is_observer(), needs_pull)
     }
 
     /// Builds a bounded list of `WireMessage` frames answering a peer's `SyncRequest`.
@@ -3023,8 +3084,7 @@ impl NodeEngine {
         const MAX_PULL_MANIFESTS: usize = 16;
         const MAX_PULL_TXS: usize = 24;
 
-        if self.epoch < req_epoch || (self.epoch == req_epoch && self.next_round <= req_from_round)
-        {
+        if self.epoch < req_epoch || (self.epoch == req_epoch && self.next_round < req_from_round) {
             return Vec::new();
         }
         let frontier_floor = self.dag.checkpoint_frontier_round();
@@ -3101,9 +3161,32 @@ impl NodeEngine {
         for hdr in hdrs {
             frames.push(WireMessage::DagHeaderBroadcast(Box::new(hdr)));
         }
-        if let Some((_, atts)) = &self.last_signed_checkpoint {
-            for att in atts.iter().take(4) {
-                frames.push(WireMessage::CheckpointAttest(att.clone()));
+        if let Some((digest, atts)) = &self.last_signed_checkpoint {
+            let mut sent_signers = HashSet::new();
+            for att in atts.iter().take(8) {
+                if sent_signers.insert(att.validator_burn_commitment) {
+                    frames.push(WireMessage::CheckpointAttest(att.clone()));
+                }
+            }
+            if let Some(first) = atts.first() {
+                if let Some(remote) = self.remote_checkpoint_attestations.get(digest) {
+                    for (burn, r_att) in remote {
+                        if sent_signers.len() >= 8 {
+                            break;
+                        }
+                        if sent_signers.insert(*burn) {
+                            frames.push(WireMessage::CheckpointAttest(P2pCheckpointAttestation {
+                                epoch: first.epoch,
+                                next_round: first.next_round,
+                                bundle_digest: *digest,
+                                validator_burn_commitment: r_att.validator_burn_commitment,
+                                sig_r: r_att.sig_r,
+                                sig_s: r_att.sig_s,
+                                pq_sig: r_att.pq_sig.clone(),
+                            }));
+                        }
+                    }
+                }
             }
         }
         frames
@@ -3740,26 +3823,42 @@ impl NodeEngine {
             .collect()
     }
 
-    /// Returns headers for recent rounds that still lack full committee observations, including
-    /// causal parent headers from the round preceding the earliest incomplete round so lagging
-    /// committee peers can catch up through any connected honest validator.
+    /// Returns headers for recent rounds that still lack full committee observations or full
+    /// checkpoint attestation convergence, preserving causal parent ordering without letting old
+    /// gaps starve the active frontier rounds.
     pub fn uncertified_local_headers(&self) -> Vec<DagHeader> {
         const MAX_CATCHUP_ROUND_LOOKBACK: u64 = 16;
-        const MAX_REBROADCAST_HEADERS: usize = 32;
+        const QUORUM_PENDING_FRONTIER_ROUNDS: u64 = 8;
+        const MAX_REBROADCAST_HEADERS: usize = 48;
         if self.validator_slots.as_ref().is_none_or(Vec::is_empty) || self.next_round == 0 {
             return Vec::new();
         }
         let committee_len = self.dag.committee.len();
-        let start = self.next_round.saturating_sub(MAX_CATCHUP_ROUND_LOOKBACK);
-        let tail_start = self.next_round.saturating_sub(2);
+        let frontier_floor = self.dag.checkpoint_frontier_round();
+        let start = self
+            .next_round
+            .saturating_sub(MAX_CATCHUP_ROUND_LOOKBACK)
+            .max(frontier_floor);
+        let tail_start = self.next_round.saturating_sub(2).max(frontier_floor);
+        let (att_cnt, _) = self.checkpoint_quorum_progress();
+        let quorum_pending = committee_len > 0 && att_cnt < committee_len;
+        let frontier_start = if quorum_pending {
+            self.next_round
+                .saturating_sub(QUORUM_PENDING_FRONTIER_ROUNDS)
+                .max(frontier_floor)
+        } else {
+            tail_start
+        };
         let earliest_incomplete = (start..self.next_round)
             .find(|&r| self.dag.headers.keys().filter(|(hr, _)| *hr == r).count() < committee_len);
-        let mut out = Vec::new();
-        if let Some(gap_round) = earliest_incomplete {
-            let catchup_start = gap_round.saturating_sub(1);
+        if earliest_incomplete.is_some() || quorum_pending {
+            let catchup_start = earliest_incomplete.map_or(frontier_start, |g| {
+                g.saturating_sub(1).max(frontier_floor).min(frontier_start)
+            });
+            let mut candidates = Vec::new();
             for r in catchup_start..self.next_round {
                 let round_count = self.dag.headers.keys().filter(|(hr, _)| *hr == r).count();
-                if r == catchup_start || round_count < committee_len || r >= tail_start {
+                if r == catchup_start || round_count < committee_len || r >= frontier_start {
                     let mut round_hdrs: Vec<([u8; 32], DagHeader)> = self
                         .dag
                         .headers
@@ -3770,15 +3869,17 @@ impl NodeEngine {
                         .collect();
                     round_hdrs.sort_by_key(|(author, _)| *author);
                     for (_, hdr) in round_hdrs {
-                        out.push(hdr);
-                        if out.len() >= MAX_REBROADCAST_HEADERS {
-                            return out;
-                        }
+                        candidates.push(hdr);
                     }
                 }
             }
-            return out;
+            if candidates.len() > MAX_REBROADCAST_HEADERS {
+                let drop_n = candidates.len() - MAX_REBROADCAST_HEADERS;
+                candidates.drain(..drop_n);
+            }
+            return candidates;
         }
+        let mut out = Vec::new();
         let local_burn: HashSet<[u8; 32]> = self
             .local_signer_indices()
             .into_iter()
@@ -7425,17 +7526,20 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
     let mut responder_registered = false;
     let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
     while !shutdown.load(Ordering::Acquire) {
-        let (p2p_opt, book_path_opt, sync_status) = engine
+        let (p2p_opt, book_path_opt, sync_status, quiescent_full_quorum) = engine
             .read()
             .ok()
             .map(|e| {
+                let (att_cnt, comm_len) = e.checkpoint_quorum_progress();
+                let quiet = !e.has_unapplied_local_work() && comm_len > 0 && att_cnt >= comm_len;
                 (
                     e.p2p_node(),
                     e.peer_book_path().map(Path::to_path_buf),
                     e.p2p_sync_status(),
+                    quiet,
                 )
             })
-            .unwrap_or((None, None, (1, 0, false, false)));
+            .unwrap_or((None, None, (1, 0, false, false), false));
         if let Some(p2p) = p2p_opt {
             if !responder_registered {
                 let eng_ref = Arc::clone(&engine);
@@ -7454,7 +7558,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                 && (is_observer || booted_from_persisted)
                 && last_pull_sync.elapsed() >= Duration::from_millis(500))
                 || (is_observer && last_pull_sync.elapsed() >= Duration::from_secs(2))
-                || (needs_pull && last_pull_sync.elapsed() >= Duration::from_secs(2));
+                || (needs_pull && last_pull_sync.elapsed() >= Duration::from_millis(750));
             if should_pull && p2p.peer_count() > 0 && !pull_inflight.swap(true, Ordering::AcqRel) {
                 last_pull_sync = Instant::now();
                 initial_pull_done = true;
@@ -7463,7 +7567,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                 let tx_bg = pull_tx.clone();
                 let mut cursor_bg = pull_peer_cursor;
                 pull_peer_cursor = pull_peer_cursor.wrapping_add(1);
-                let _ = std::thread::Builder::new()
+                if std::thread::Builder::new()
                     .name(String::from("veylith-p2p-pull"))
                     .spawn(move || {
                         if let Some((_, Ok(outcome))) =
@@ -7472,7 +7576,11 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                             let _ = tx_bg.send(outcome);
                         }
                         inflight_bg.store(false, Ordering::Release);
-                    });
+                    })
+                    .is_err()
+                {
+                    pull_inflight.store(false, Ordering::Release);
+                }
             }
 
             let mut pulled_manifests = Vec::new();
@@ -7533,8 +7641,13 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                     .collect()
             };
 
+            let rebroadcast_interval = if quiescent_full_quorum {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            };
             let should_rebroadcast =
-                gap_detected || last_rebroadcast.elapsed() >= Duration::from_millis(250);
+                gap_detected || last_rebroadcast.elapsed() >= rebroadcast_interval;
             let mut rebroadcast_hdrs = Vec::new();
             let mut rebroadcast_manifests = Vec::new();
             let mut rebroadcast_txs = Vec::new();

@@ -1725,6 +1725,7 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         pinned_peers: Arc::new(Mutex::new(HashMap::new())),
         tofu_peers: Arc::new(Mutex::new(quic::TofuCache::default())),
         inner: Arc::clone(&inner),
+        conn_pool: Arc::new(Mutex::new(HashMap::new())),
         inflight_outbound: Arc::new(AtomicUsize::new(0)),
         pex_inflight_outbound: Arc::new(AtomicUsize::new(0)),
         onion_inflight_outbound: Arc::new(AtomicUsize::new(0)),

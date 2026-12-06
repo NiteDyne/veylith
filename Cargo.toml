@@ -68,46 +68,7 @@ opt-level = 2
 [profile.dev.package.blake3]
 opt-level = 2
 
-[profile.dev.package.fips203]
-opt-level = 2
-
-[profile.dev.package.fips204]
-opt-level = 2
-
-[profile.dev.package.p3-air]
-opt-level = 2
-
-[profile.dev.package.p3-challenger]
-opt-level = 2
-
-[profile.dev.package.p3-commit]
-opt-level = 2
-
-[profile.dev.package.p3-dft]
-opt-level = 2
-
-[profile.dev.package.p3-field]
-opt-level = 2
-
-[profile.dev.package.p3-fri]
-opt-level = 2
-
-[profile.dev.package.p3-goldilocks]
-opt-level = 2
-
-[profile.dev.package.p3-matrix]
-opt-level = 2
-
-[profile.dev.package.p3-merkle-tree]
-opt-level = 2
-
-[profile.dev.package.p3-poseidon2]
-opt-level = 2
-
-[profile.dev.package.p3-symmetric]
-opt-level = 2
-
-[profile.dev.package.p3-uni-stark]
+[profile.dev.package."*"]
 opt-level = 2
 
 [profile.dev.package.veylith-crypto]
