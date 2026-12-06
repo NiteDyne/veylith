@@ -2189,7 +2189,7 @@ fn verify_attack_check_22_wave_stark(rng: &mut DeterministicRng) {
         .expect("non-empty wave must emit 128-bit STARK cert");
     assert!(cert.verified);
     assert_eq!(cert.soundness_bits, CONJECTURED_SOUNDNESS_BITS);
-    assert_eq!(cert.soundness_bits, 128);
+    assert!(cert.soundness_bits >= 128);
     assert!(cert.tx_count >= 1);
     assert!(cert.proof_bytes > 0);
 

@@ -18,7 +18,7 @@ A live 4-host, 4-validator (`1` slot per host, `f = 1` BFT fault tolerance) PQ-o
 | Node 2 RPC | `http://168.110.39.188:8787` | Validator slot 1 |
 | Node 3 RPC | `http://129.203.148.246:8787` | Validator slot 2 |
 | Node 4 RPC | `http://193.123.165.151:8787` | Validator slot 3 |
-| P2P Seeds (`--tcp-peer`) | `168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43`<br>`168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40`<br>`129.203.148.246:9001:3828aa93f1075536ca3ca4d4697db886e71bd74fc0f0d94f0ee6a2bea796fe65`<br>`193.123.165.151:9001:76a9af45694623e8aecde9eaa612a6af005eba2350e9786aba9c40790e28076e` | Hybrid PQ TCP v3 P2P seeds |
+| P2P Seeds (`--tcp-peer`) | `168.110.26.247:9001:d9ee338eda49fb8f9f899e6d3353973c5b71aaf8db5cdab9092de413c50ab168`<br>`168.110.39.188:9001:31a405c29b2ce97641e740f562885b3d5354772be466781ec83a16ae65d12d01`<br>`129.203.148.246:9001:b4385098bd4d12046c121d81d7b06216b55ee873cab9a92c23ff7a2d6c620623`<br>`193.123.165.151:9001:634a639bc8683aac10395aba3dcb2d081b5300560d13f640897a506ac0c55c1d` | Hybrid PQ TCP v3 P2P seeds |
 | Faucet Pubkey (`--faucet-pubkey`) | `VYLTP0B5FBTGFF644K3GR8J7G54AQM19JRN9QGK0VFPKWS3KHWE0A9BJWFHYMN6XTC` | Suite-v2 `ML-DSA-65` testnet faucet account |
 
 > **Alpha Transport Notice:** The current public alpha endpoints use plaintext HTTP on raw IP addresses until TLS domain certificates are provisioned. Testnet VYLT has zero monetary value; never reuse real passphrases or keys.
@@ -43,10 +43,10 @@ External operators can sync the live public PQ-only testnet as a read-only obser
 ```powershell
 cargo run -p veylith-node --release -- --mode testnet --observer `
   --genesis-committee ./specs/public-alpha-testnet-genesis.json `
-  --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 `
-  --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 `
-  --tcp-peer 129.203.148.246:9001:3828aa93f1075536ca3ca4d4697db886e71bd74fc0f0d94f0ee6a2bea796fe65 `
-  --tcp-peer 193.123.165.151:9001:76a9af45694623e8aecde9eaa612a6af005eba2350e9786aba9c40790e28076e `
+  --tcp-peer 168.110.26.247:9001:d9ee338eda49fb8f9f899e6d3353973c5b71aaf8db5cdab9092de413c50ab168 `
+  --tcp-peer 168.110.39.188:9001:31a405c29b2ce97641e740f562885b3d5354772be466781ec83a16ae65d12d01 `
+  --tcp-peer 129.203.148.246:9001:b4385098bd4d12046c121d81d7b06216b55ee873cab9a92c23ff7a2d6c620623 `
+  --tcp-peer 193.123.165.151:9001:634a639bc8683aac10395aba3dcb2d081b5300560d13f640897a506ac0c55c1d `
   --data-dir ./veylith-observer-data
 ```
 

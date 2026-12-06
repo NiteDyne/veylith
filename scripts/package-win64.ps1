@@ -116,7 +116,7 @@ Live Public Alpha Testnet (PQ-Only, 4 Hosts / 4 Validators, f = 1)
 
 External Observer / Sync Node
 -----------------------------
-veylith-node.exe --mode testnet --observer --genesis-committee .\public-alpha-testnet-genesis.json --tcp-peer 168.110.26.247:9001:8864edacfb35bf59cd23ea3f30f89164b359d9ff3577b852165d2d506c194a43 --tcp-peer 168.110.39.188:9001:06e1ebabf8dedab4664051e0a91870a10870b64855130afa0250355361a2cf40 --tcp-peer 129.203.148.246:9001:3828aa93f1075536ca3ca4d4697db886e71bd74fc0f0d94f0ee6a2bea796fe65 --tcp-peer 193.123.165.151:9001:76a9af45694623e8aecde9eaa612a6af005eba2350e9786aba9c40790e28076e --data-dir .\veylith-observer-data
+veylith-node.exe --mode testnet --observer --genesis-committee .\public-alpha-testnet-genesis.json --tcp-peer 168.110.26.247:9001:d9ee338eda49fb8f9f899e6d3353973c5b71aaf8db5cdab9092de413c50ab168 --tcp-peer 168.110.39.188:9001:31a405c29b2ce97641e740f562885b3d5354772be466781ec83a16ae65d12d01 --tcp-peer 129.203.148.246:9001:b4385098bd4d12046c121d81d7b06216b55ee873cab9a92c23ff7a2d6c620623 --tcp-peer 193.123.165.151:9001:634a639bc8683aac10395aba3dcb2d081b5300560d13f640897a506ac0c55c1d --data-dir .\veylith-observer-data
 
 Quickstart
 ----------
