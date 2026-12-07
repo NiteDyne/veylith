@@ -105,7 +105,12 @@ Mainnet Genesis remains blocked until all protocol and external gates below comp
 2. **Independent Third-Party Security Audits & Formal Model Expansion:** External cryptography, consensus, P2P, and wallet audits across `veylith-crypto`, `veylith-prover`, `veylith-ledger`, `veylith-consensus`, `veylith-net`, `veylith-node`, and `veylith-wallet` with zero open Critical or High findings. Current Quint specs (`specs/veydag.qnt`, `specs/veil_stake.qnt`) are bounded model checks (`4` validators, `f = 1`, `8` rounds), not unbounded mechanized proofs across arbitrary committee sizes.
 3. **Quarantined `tools/bsc-forensics` Archive Audit & 7-Day Challenge:** Keep `tools/bsc-forensics` isolated from runtime consensus; reproduce identical Genesis Merkle roots and CSV digests across at least two independent archive operators and complete a 7-day public challenge window.
 4. **Constant-Size Checkpoints via Decoupled Paginated PQ Note Sync:** Separate bulk `pq_committed_outputs` payloads out of `CheckpointSyncBundle` (`LedgerSnapshot`) so `/api/checkpoint` stays constant-size regardless of shielded pool history (preventing long-lived chains from hitting the `8 MiB` checkpoint cap). Syncing nodes and observers will import the `2f+1`-attested checkpoint root and fetch historical PQ notes incrementally via cursor-paginated `/api/pq_notes`, verifying every batch locally against the attested `pq_note_tree` root without weakening checkpoint authentication or turnstile invariants.
-5. **Exchange Custody Staging Sign-Off:** End-to-end CEX verification of `VYLTP...` HD `derive_child` sweeps, `memo_tag` routing, `GET /api/{account,tx}`, and `POST /api/verify_disclosure`.
+5. **Validator Memory & Cache Hardening (Zero-Consensus-Risk):** Bound steady-state and peak validator RSS under sustained epoch load without altering wire or consensus rules:
+   - Cap `RedbLedgerStore` page cache to `64 MiB` via `Database::builder().set_cache_size(64 * 1024 * 1024)` (replacing `redb 5.0`'s `1 GiB` default anonymous heap cache).
+   - Add a `32 MiB` total byte budget alongside `MAX_RECENT_APPLIED_TXS = 256` in `NodeEngine` so `~850 KB` FRI-STARK transaction floods cannot pin `~218 MB` of applied proofs in RAM.
+   - Deduplicate `VeyDag::headers` to store `[u8; 32]` digests referencing `headers_by_digest` instead of cloning full `ML-DSA-65` `DagHeader` structs twice per round.
+   - Configure `MALLOC_ARENA_MAX=2` in Linux validator deployments so `glibc` stops retaining per-thread `64 MiB` arenas across HTTP, P2P, and STARK worker threads.
+6. **Exchange Custody Staging Sign-Off:** End-to-end CEX verification of `VYLTP...` HD `derive_child` sweeps, `memo_tag` routing, `GET /api/{account,tx}`, and `POST /api/verify_disclosure`.
 
 ---
 
