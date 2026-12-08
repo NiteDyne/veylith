@@ -28,9 +28,10 @@ use veylith_crypto::{
     StealthAddress, StealthKeypair, TransparentKeypair, TrapdoorValidatorKey, ValueCommitment,
 };
 use veylith_ledger::{
-    compute_shield_tx_binding, compute_tx_binding, LedgerError, LedgerSnapshot, LedgerState,
-    RestitutionVault, ShieldedOutput, ShieldedSpend, ValidatorEpochParticipation, VerifiedCryptoTx,
-    VeyTx, MAX_BASE_FEE_MOTES, MIN_VALIDATOR_SELF_BOND_MOTES, MOTES_PER_VYLT, SHIELD_TX_SIG_DOMAIN,
+    compute_shield_tx_binding, compute_tx_binding, IndexedPqOutput, LedgerError, LedgerSnapshot,
+    LedgerState, RestitutionVault, ShieldedOutput, ShieldedSpend, ValidatorEpochParticipation,
+    VerifiedCryptoTx, VeyTx, MAX_BASE_FEE_MOTES, MIN_VALIDATOR_SELF_BOND_MOTES, MOTES_PER_VYLT,
+    SHIELD_TX_SIG_DOMAIN,
 };
 use veylith_net::{
     current_unix_secs, save_peer_book_filtered, BridgeDirectory, BridgeTicket,
@@ -59,6 +60,8 @@ use crate::{
 const PERSISTED_CONSENSUS_VERSION: u32 = 1;
 const MAX_TRANSPARENT_HISTORY_ACCOUNTS: usize = 16_384;
 const MAX_PENDING_REMOTE_HEADERS_PER_AUTHOR: usize = 32;
+pub(crate) const MAX_RECENT_APPLIED_TXS: usize = 256;
+pub(crate) const MAX_RECENT_APPLIED_TX_BYTES: usize = 32 * 1024 * 1024;
 const FAUCET_INFLIGHT_NONCE_TTL: Duration = Duration::from_secs(30);
 
 fn derive_deterministic_test_faucet_keypair(seed: u64) -> TransparentKeypair {
@@ -924,6 +927,7 @@ struct CheckpointBundleParts {
     dag_headers: Vec<DagHeader>,
     frontier_manifests: Vec<BatchManifestEntry>,
     frontier_txs: Vec<VeyTx>,
+    pq_outputs_detached: bool,
     state_digest: [u8; 32],
     bundle_digest: [u8; 32],
 }
@@ -970,6 +974,7 @@ pub struct NodeEngine {
     pending_tx_order: VecDeque<[u8; 32]>,
     recent_applied_txs: HashMap<[u8; 32], VeyTx>,
     recent_applied_tx_order: VecDeque<[u8; 32]>,
+    recent_applied_tx_bytes: usize,
     batch_manifests: HashMap<[u8; 32], Vec<[u8; 32]>>,
     batch_manifest_order: VecDeque<[u8; 32]>,
     mempool_digests: VecDeque<[u8; 32]>,
@@ -1353,12 +1358,11 @@ impl NodeEngine {
             chain,
         )?;
         if had_persisted && pq_only_mode && !engine.ledger.pq_only_mode {
-            let can_enable_pq =
-                (engine.next_round == 0 && engine.dag.headers.is_empty())
-                    || (engine.dag.committee.keys().all(veylith_crypto::is_pq_id)
-                        && engine.dag.headers.values().all(|h| {
-                            h.crypto_suite == veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA
-                        }));
+            let can_enable_pq = (engine.next_round == 0 && engine.dag.headers.is_empty())
+                || (engine.dag.committee.keys().all(veylith_crypto::is_pq_id)
+                    && engine.dag.canonical_headers().all(|(_, h)| {
+                        h.crypto_suite == veylith_consensus::DAG_HEADER_SUITE_V2_MLDSA
+                    }));
             if !can_enable_pq {
                 return Err(String::from(
                     "persisted data directory contains an active classical v1 epoch; pass --legacy-v1 until a PQ epoch boundary or use a fresh PQ data directory",
@@ -1548,6 +1552,7 @@ impl NodeEngine {
             pending_tx_order: VecDeque::new(),
             recent_applied_txs: HashMap::new(),
             recent_applied_tx_order: VecDeque::new(),
+            recent_applied_tx_bytes: 0,
             batch_manifests: HashMap::new(),
             batch_manifest_order: VecDeque::new(),
             mempool_digests: VecDeque::new(),
@@ -1856,8 +1861,20 @@ impl NodeEngine {
         canonical_summary.last_wave_cert = None;
         let summary_bytes = serde_json::to_vec(&canonical_summary)
             .map_err(|e| format!("failed serializing canonical checkpoint summary: {e}"))?;
-        let snapshot_bytes = serde_json::to_vec(snapshot)
-            .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?;
+        // When `summary.pq_outputs_digest` commits to all PQ outputs, omit the bulk
+        // `pq_committed_outputs` vector from the hashed snapshot so inline and detached
+        // checkpoints produce an identical `2f+1`-attested `state_digest`.
+        let snapshot_bytes = if canonical_summary.pq_outputs_digest.is_some()
+            && !snapshot.pq_committed_outputs.is_empty()
+        {
+            let mut stripped = snapshot.clone();
+            stripped.pq_committed_outputs.clear();
+            serde_json::to_vec(&stripped)
+                .map_err(|e| format!("failed serializing canonical checkpoint snapshot: {e}"))?
+        } else {
+            serde_json::to_vec(snapshot)
+                .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?
+        };
         Ok(hash32(
             b"veylith.node.checkpoint_state.v1",
             &[&version.to_le_bytes(), &summary_bytes, &snapshot_bytes],
@@ -1881,6 +1898,7 @@ impl NodeEngine {
             dag_headers,
             &[],
             &[],
+            false,
         )
     }
 
@@ -1895,6 +1913,7 @@ impl NodeEngine {
         dag_headers: &[DagHeader],
         frontier_manifests: &[BatchManifestEntry],
         frontier_txs: &[VeyTx],
+        pq_outputs_detached: bool,
     ) -> Result<[u8; 32], String> {
         let summary_bytes = serde_json::to_vec(summary)
             .map_err(|e| format!("failed serializing checkpoint summary: {e}"))?;
@@ -1902,7 +1921,8 @@ impl NodeEngine {
             .map_err(|e| format!("failed serializing checkpoint snapshot: {e}"))?;
         let headers_bytes = serde_json::to_vec(dag_headers)
             .map_err(|e| format!("failed serializing checkpoint DAG headers: {e}"))?;
-        if frontier_start_round == 0
+        if !pq_outputs_detached
+            && frontier_start_round == 0
             && executed_anchor_rounds.is_empty()
             && executed_header_digests.is_empty()
             && frontier_manifests.is_empty()
@@ -1926,6 +1946,23 @@ impl NodeEngine {
             .map_err(|e| format!("failed serializing checkpoint frontier manifests: {e}"))?;
         let tx_bytes = serde_json::to_vec(frontier_txs)
             .map_err(|e| format!("failed serializing checkpoint frontier txs: {e}"))?;
+        if pq_outputs_detached {
+            return Ok(hash32(
+                b"veylith.node.checkpoint.detached.v4",
+                &[
+                    &version.to_le_bytes(),
+                    &frontier_start_round.to_le_bytes(),
+                    &[1u8],
+                    &summary_bytes,
+                    &snapshot_bytes,
+                    &anchor_bytes,
+                    &exec_digest_bytes,
+                    &headers_bytes,
+                    &manifest_bytes,
+                    &tx_bytes,
+                ],
+            ));
+        }
         Ok(hash32(
             b"veylith.node.checkpoint.frontier.v3",
             &[
@@ -1960,7 +1997,25 @@ impl NodeEngine {
     }
 
     fn checkpoint_bundle_parts(&self) -> Result<CheckpointBundleParts, String> {
-        let snapshot = self.ledger.to_snapshot();
+        self.checkpoint_bundle_parts_with_mode(false)
+    }
+
+    fn checkpoint_bundle_parts_with_mode(
+        &self,
+        force_detach_pq_outputs: bool,
+    ) -> Result<CheckpointBundleParts, String> {
+        let pq_output_count = self.ledger.pq_committed_outputs.len();
+        let has_pq_commitment = pq_output_count > 0 || self.ledger.pq_only_mode;
+        let pq_fcmp_root = has_pq_commitment.then(|| self.ledger.pq_note_tree.root());
+        let pq_outputs_digest = has_pq_commitment
+            .then(|| veylith_ledger::compute_pq_outputs_digest(&self.ledger.pq_committed_outputs));
+        let pq_outputs_detached = pq_output_count > CHECKPOINT_INLINE_PQ_OUTPUTS_CAP
+            || (force_detach_pq_outputs && pq_output_count > 0);
+        let snapshot = if pq_outputs_detached {
+            self.ledger.to_snapshot_without_pq_outputs()
+        } else {
+            self.ledger.to_snapshot()
+        };
         // Cap exported frontier below any unexecuted committed anchor's certifier round (r+2)
         // so an exported bundle's DAG headers always match `executed_headers_root` identically.
         let unexecuted_cap = self
@@ -1988,6 +2043,9 @@ impl NodeEngine {
             executed_headers_root: Self::compute_executed_headers_root(&self.executed_headers),
             executed_anchor_count: self.executed_anchor_count,
             epoch_participation: self.compute_epoch_participation(),
+            pq_output_count,
+            pq_fcmp_root,
+            pq_outputs_digest,
             last_wave_cert: self.last_wave_cert.clone(),
         };
         const MAX_FRONTIER_EXTEND_ROUNDS: u64 = 18;
@@ -2075,6 +2133,7 @@ impl NodeEngine {
             &dag_headers,
             &frontier_manifests,
             &frontier_txs,
+            pq_outputs_detached,
         )?;
         Ok(CheckpointBundleParts {
             summary,
@@ -2085,6 +2144,7 @@ impl NodeEngine {
             dag_headers,
             frontier_manifests,
             frontier_txs,
+            pq_outputs_detached,
             state_digest,
             bundle_digest,
         })
@@ -2123,6 +2183,19 @@ impl NodeEngine {
     /// Exports an authenticated bounded `CheckpointSyncBundle` (`GET /api/checkpoint`),
     /// merging local validator attestations with verified P2P-gossiped peer attestations.
     pub fn export_checkpoint_bundle(&self) -> Result<CheckpointSyncBundle, String> {
+        self.export_checkpoint_bundle_with_mode(false)
+    }
+
+    /// Exports an authenticated `CheckpointSyncBundle` forcing `pq_committed_outputs` to be
+    /// detached whenever `pq_output_count > 0`.
+    pub fn export_checkpoint_bundle_detached(&self) -> Result<CheckpointSyncBundle, String> {
+        self.export_checkpoint_bundle_with_mode(true)
+    }
+
+    fn export_checkpoint_bundle_with_mode(
+        &self,
+        force_detach_pq_outputs: bool,
+    ) -> Result<CheckpointSyncBundle, String> {
         let CheckpointBundleParts {
             summary,
             snapshot,
@@ -2132,9 +2205,10 @@ impl NodeEngine {
             dag_headers,
             frontier_manifests,
             frontier_txs,
+            pq_outputs_detached,
             state_digest,
             bundle_digest,
-        } = self.checkpoint_bundle_parts()?;
+        } = self.checkpoint_bundle_parts_with_mode(force_detach_pq_outputs)?;
         let mut merged: HashMap<[u8; 32], CheckpointAttestation> = HashMap::new();
         if let Some(remote) = self.remote_checkpoint_attestations.get(&state_digest) {
             for (burn, att) in remote {
@@ -2236,6 +2310,7 @@ impl NodeEngine {
             dag_headers,
             frontier_manifests,
             frontier_txs,
+            pq_outputs_detached,
             bundle_digest,
             attestations,
         };
@@ -2482,9 +2557,11 @@ impl NodeEngine {
     }
 
     /// Exports a rate-limited, cached `CheckpointSyncBundle` for `GET /api/checkpoint`.
+    /// When `force_detach_pq_outputs` is set (`?detached=1`), omits inline `pq_committed_outputs`.
     pub fn export_checkpoint_bundle_for_rpc(
         &mut self,
         requester_key: &str,
+        force_detach_pq_outputs: bool,
     ) -> Result<CheckpointSyncBundle, (&'static str, String)> {
         self.checkpoint_limiter
             .check_and_record(requester_key)
@@ -2494,6 +2571,11 @@ impl NodeEngine {
                     format!("checkpoint rate limit exceeded; retry in {wait}s"),
                 )
             })?;
+        if force_detach_pq_outputs {
+            return self
+                .export_checkpoint_bundle_detached()
+                .map_err(|e| ("500 Internal Server Error", e));
+        }
         let remote_att_total: usize = self
             .remote_checkpoint_attestations
             .values()
@@ -2522,11 +2604,188 @@ impl NodeEngine {
         Ok(bundle)
     }
 
+    /// Pre-verifies `2f+1` trusted local committee attestations on a detached `CheckpointSyncBundle`
+    /// BEFORE fetching paginated PQ note payloads from a peer (blocks forged-checkpoint fetch DoS).
+    pub fn verify_checkpoint_quorum_for_detached_fetch(
+        &self,
+        bundle: &CheckpointSyncBundle,
+    ) -> Result<(usize, [u64; 4], [u8; 32]), String> {
+        if bundle.version != CHECKPOINT_BUNDLE_VERSION {
+            return Err(format!("unsupported checkpoint version {}", bundle.version));
+        }
+        if !bundle.pq_outputs_detached || !bundle.snapshot.pq_committed_outputs.is_empty() {
+            return Err(String::from(
+                "checkpoint bundle is not a valid detached PQ checkpoint",
+            ));
+        }
+        let encoded_len = serde_json::to_vec(bundle)
+            .map_err(|e| format!("failed serializing checkpoint bundle: {e}"))?
+            .len();
+        if encoded_len > MAX_CHECKPOINT_BUNDLE_BYTES {
+            return Err(format!(
+                "checkpoint bundle size {encoded_len} exceeds maximum {MAX_CHECKPOINT_BUNDLE_BYTES}"
+            ));
+        }
+        let expected_digest = Self::compute_checkpoint_bundle_digest_full(
+            bundle.version,
+            &bundle.summary,
+            &bundle.snapshot,
+            bundle.frontier_start_round,
+            &bundle.executed_anchor_rounds,
+            &bundle.executed_header_digests,
+            &bundle.dag_headers,
+            &bundle.frontier_manifests,
+            &bundle.frontier_txs,
+            bundle.pq_outputs_detached,
+        )?;
+        if expected_digest != bundle.bundle_digest {
+            return Err(String::from("checkpoint bundle BLAKE3 digest mismatch"));
+        }
+        if bundle.summary.epoch_rounds != self.epoch_rounds {
+            return Err(String::from("checkpoint epoch_rounds mismatch"));
+        }
+        if bundle.summary.epoch < self.epoch
+            || (bundle.summary.epoch == self.epoch
+                && (bundle.summary.next_round < self.next_round
+                    || (bundle.summary.next_round == self.next_round
+                        && bundle.summary.executed_anchor_count <= self.executed_anchor_count)))
+        {
+            return Err(String::from("checkpoint precedes local state"));
+        }
+        if bundle.summary.next_round > self.epoch_rounds {
+            return Err(String::from("checkpoint next_round exceeds epoch_rounds"));
+        }
+        if self.ledger.pq_only_mode && !bundle.snapshot.pq_only_mode {
+            return Err(String::from(
+                "cannot downgrade active pq_only_mode via detached checkpoint",
+            ));
+        }
+        if bundle.snapshot.genesis != self.ledger.genesis
+            || bundle.snapshot.restitution.merkle_root != self.ledger.restitution.merkle_root
+        {
+            return Err(String::from(
+                "checkpoint genesis or restitution root mismatch",
+            ));
+        }
+        if bundle.summary.pq_output_count == 0 {
+            return Err(String::from(
+                "detached PQ checkpoint cannot have zero pq_output_count",
+            ));
+        }
+        let Some(fcmp_root) = bundle.summary.pq_fcmp_root else {
+            return Err(String::from(
+                "detached PQ checkpoint missing pq_fcmp_root commitment",
+            ));
+        };
+        let Some(outputs_digest) = bundle.summary.pq_outputs_digest else {
+            return Err(String::from(
+                "detached PQ checkpoint missing pq_outputs_digest commitment",
+            ));
+        };
+        let expected_state_digest = Self::compute_checkpoint_state_digest(
+            bundle.version,
+            &bundle.summary,
+            &bundle.snapshot,
+        )?;
+        let local_active_burns: HashSet<[u8; 32]> = self
+            .dag
+            .committee
+            .keys()
+            .copied()
+            .filter(|burn| {
+                !self
+                    .ledger
+                    .stakes
+                    .iter()
+                    .any(|s| s.burn_commitment == *burn && s.slashed)
+            })
+            .collect();
+        let require_pq = self.ledger.pq_only_mode || bundle.snapshot.pq_only_mode;
+        let max_attestations = self.dag.committee.len().saturating_mul(2).max(16);
+        if bundle.attestations.len() > max_attestations {
+            return Err(String::from("checkpoint attestation count exceeds bound"));
+        }
+        let mut seen = HashSet::with_capacity(bundle.attestations.len());
+        let mut local_quorum = 0usize;
+        for att in &bundle.attestations {
+            if !local_active_burns.contains(&att.validator_burn_commitment) {
+                continue;
+            }
+            if !seen.insert(att.validator_burn_commitment) {
+                return Err(String::from(
+                    "duplicate validator attestation in detached checkpoint",
+                ));
+            }
+            if require_pq && att.pq_sig.is_none() {
+                return Err(String::from(
+                    "classical attestation rejected under pq_only_mode",
+                ));
+            }
+            let sign_payload = veylith_crypto::checkpoint_attestation_sign_payload(
+                bundle.summary.epoch,
+                bundle.summary.next_round,
+                &expected_state_digest,
+            );
+            if let Some((pq_pk, pq_sig)) = att.pq_sig.as_ref() {
+                if !veylith_crypto::is_pq_id(&att.validator_burn_commitment)
+                    || pq_pk.validator_id() != att.validator_burn_commitment
+                    || att.sig_r != [0u8; 32]
+                    || att.sig_s != [0u8; 32]
+                    || self
+                        .dag
+                        .committee
+                        .get(&att.validator_burn_commitment)
+                        .copied()
+                        != Some(pq_pk.pk_commitment())
+                    || !pq_pk.verify(
+                        veylith_crypto::MLDSA65_CHECKPOINT_DOMAIN,
+                        &sign_payload,
+                        pq_sig,
+                    )
+                {
+                    return Err(String::from(
+                        "invalid PQ attestation in detached checkpoint",
+                    ));
+                }
+            } else if veylith_crypto::is_pq_id(&att.validator_burn_commitment)
+                || !verify_checkpoint_sig(
+                    &att.validator_burn_commitment,
+                    &sign_payload,
+                    &att.sig_r,
+                    &att.sig_s,
+                )
+            {
+                return Err(String::from(
+                    "invalid classical attestation in detached checkpoint",
+                ));
+            }
+            local_quorum += 1;
+        }
+        if local_quorum < self.dag.quorum() {
+            return Err(format!(
+                "detached checkpoint lacks local committee quorum ({local_quorum} < {})",
+                self.dag.quorum()
+            ));
+        }
+        Ok((bundle.summary.pq_output_count, fcmp_root, outputs_digest))
+    }
+
     /// Verifies and imports an authenticated `CheckpointSyncBundle`, checking BLAKE3 digest,
     /// genesis identity, `LedgerState::from_snapshot` supply/pool invariants, and committee stakes.
     pub fn import_verified_checkpoint(
         &mut self,
         bundle: CheckpointSyncBundle,
+    ) -> Result<(), String> {
+        self.import_verified_checkpoint_with_pq_outputs(bundle, Vec::new())
+    }
+
+    /// Verifies and imports an authenticated `CheckpointSyncBundle`, hydrating detached
+    /// `pq_committed_outputs` (fetched via paginated `/api/pq_notes` or P2P `PqNotesPage`)
+    /// after verifying their canonical `pq_outputs_digest` and rebuilt `pq_fcmp_root`.
+    pub fn import_verified_checkpoint_with_pq_outputs(
+        &mut self,
+        mut bundle: CheckpointSyncBundle,
+        pq_outputs: Vec<IndexedPqOutput>,
     ) -> Result<(), String> {
         if bundle.version != CHECKPOINT_BUNDLE_VERSION {
             return Err(format!("unsupported checkpoint version {}", bundle.version));
@@ -2549,6 +2808,7 @@ impl NodeEngine {
             &bundle.dag_headers,
             &bundle.frontier_manifests,
             &bundle.frontier_txs,
+            bundle.pq_outputs_detached,
         )?;
         if expected_digest != bundle.bundle_digest {
             return Err(String::from("checkpoint bundle BLAKE3 digest mismatch"));
@@ -2599,6 +2859,79 @@ impl NodeEngine {
             ));
         }
 
+        if bundle.pq_outputs_detached {
+            if !bundle.snapshot.pq_committed_outputs.is_empty() {
+                return Err(String::from(
+                    "detached PQ checkpoint must not carry inline pq_committed_outputs",
+                ));
+            }
+            if bundle.summary.pq_output_count == 0 {
+                return Err(String::from(
+                    "detached PQ checkpoint cannot have zero pq_output_count",
+                ));
+            }
+            let Some(expected_outputs_digest) = bundle.summary.pq_outputs_digest else {
+                return Err(String::from(
+                    "detached PQ checkpoint missing pq_outputs_digest commitment",
+                ));
+            };
+            if bundle.summary.pq_fcmp_root.is_none() {
+                return Err(String::from(
+                    "detached PQ checkpoint missing pq_fcmp_root commitment",
+                ));
+            }
+            if pq_outputs.len() != bundle.summary.pq_output_count {
+                return Err(format!(
+                    "detached PQ output count {} mismatches checkpoint summary {}",
+                    pq_outputs.len(),
+                    bundle.summary.pq_output_count
+                ));
+            }
+            let actual_outputs_digest = veylith_ledger::compute_pq_outputs_digest(&pq_outputs);
+            if actual_outputs_digest != expected_outputs_digest {
+                return Err(String::from(
+                    "fetched PQ outputs digest mismatches attested checkpoint commitment",
+                ));
+            }
+            bundle.snapshot.pq_committed_outputs = pq_outputs;
+        } else {
+            if !pq_outputs.is_empty() {
+                return Err(String::from(
+                    "unexpected external PQ outputs supplied for inline checkpoint",
+                ));
+            }
+            let has_pq_outputs = !bundle.snapshot.pq_committed_outputs.is_empty()
+                || bundle.summary.pq_output_count > 0
+                || bundle.snapshot.pq_shielded_pool_motes > 0
+                || bundle.summary.pq_outputs_digest.is_some();
+            if has_pq_outputs {
+                if bundle.summary.pq_output_count != bundle.snapshot.pq_committed_outputs.len() {
+                    return Err(String::from(
+                        "checkpoint summary pq_output_count mismatches inline snapshot",
+                    ));
+                }
+                if (!bundle.snapshot.pq_committed_outputs.is_empty()
+                    || bundle.snapshot.pq_shielded_pool_motes > 0)
+                    && (bundle.summary.pq_outputs_digest.is_none()
+                        || bundle.summary.pq_fcmp_root.is_none())
+                {
+                    return Err(String::from(
+                        "PQ checkpoint missing pq_fcmp_root or pq_outputs_digest commitment",
+                    ));
+                }
+                if let Some(expected_outputs_digest) = bundle.summary.pq_outputs_digest {
+                    let actual_outputs_digest = veylith_ledger::compute_pq_outputs_digest(
+                        &bundle.snapshot.pq_committed_outputs,
+                    );
+                    if actual_outputs_digest != expected_outputs_digest {
+                        return Err(String::from(
+                            "inline PQ outputs digest mismatches checkpoint summary",
+                        ));
+                    }
+                }
+            }
+        }
+
         let verified_ledger = LedgerState::from_snapshot(bundle.snapshot)
             .map_err(|e| format!("checkpoint snapshot failed ledger verification: {e}"))?;
         if self.ledger.pq_only_mode && !verified_ledger.pq_only_mode {
@@ -2612,6 +2945,13 @@ impl NodeEngine {
             return Err(String::from(
                 "checkpoint rebuilt accumulator root mismatches summary",
             ));
+        }
+        if let Some(expected_fcmp_root) = bundle.summary.pq_fcmp_root {
+            if verified_ledger.pq_note_tree.root() != expected_fcmp_root {
+                return Err(String::from(
+                    "checkpoint rebuilt PQ FCMP root mismatches attested summary",
+                ));
+            }
         }
         let stake_epoch = verified_ledger
             .stakes
@@ -3008,6 +3348,7 @@ impl NodeEngine {
         self.pending_tx_order.clear();
         self.recent_applied_txs.clear();
         self.recent_applied_tx_order.clear();
+        self.recent_applied_tx_bytes = 0;
         self.mempool_digests.clear();
         self.mempool_set.clear();
         for (root, digests) in bundle.frontier_manifests {
@@ -3103,10 +3444,9 @@ impl NodeEngine {
             .min();
         let min_unavailable_round = self
             .dag
-            .headers
-            .values()
-            .filter(|h| !self.is_header_locally_available(h))
-            .map(|h| h.round)
+            .canonical_headers()
+            .filter(|(_, h)| !self.is_header_locally_available(h))
+            .map(|((r, _), _)| r)
             .min();
         let earliest_incomplete_round = if committee_len > 0 && self.next_round > frontier_floor {
             let lookback_start = self.next_round.saturating_sub(16).max(frontier_floor);
@@ -3880,10 +4220,9 @@ impl NodeEngine {
 
     fn round_parent_digests(&self, round: u64) -> Vec<[u8; 32]> {
         self.dag
-            .headers
-            .iter()
+            .canonical_headers()
             .filter_map(|((r, _), h)| {
-                (*r == round && self.is_header_locally_available(h)).then_some(h.digest())
+                (r == round && self.is_header_locally_available(h)).then_some(h.digest())
             })
             .collect()
     }
@@ -3926,10 +4265,9 @@ impl NodeEngine {
                 if r == catchup_start || round_count < committee_len || r >= frontier_start {
                     let mut round_hdrs: Vec<([u8; 32], DagHeader)> = self
                         .dag
-                        .headers
-                        .iter()
+                        .canonical_headers()
                         .filter_map(|((hr, author), hdr)| {
-                            (*hr == r).then_some((*author, hdr.clone()))
+                            (hr == r).then_some((author, hdr.clone()))
                         })
                         .collect();
                     round_hdrs.sort_by_key(|(author, _)| *author);
@@ -3951,8 +4289,8 @@ impl NodeEngine {
             .filter_map(|i| self.active_validator_burn_at(i))
             .collect();
         for r in tail_start..self.next_round {
-            for ((hr, author), hdr) in &self.dag.headers {
-                if *hr == r && local_burn.contains(author) {
+            for ((hr, author), hdr) in self.dag.canonical_headers() {
+                if hr == r && local_burn.contains(&author) {
                     out.push(hdr.clone());
                 }
             }
@@ -4174,7 +4512,7 @@ impl NodeEngine {
         if !self.mempool_digests.is_empty() {
             return true;
         }
-        self.dag.headers.values().any(|h| {
+        self.dag.canonical_headers().any(|(_, h)| {
             h.tx_batch_root != empty_batch_root(h.epoch, h.round)
                 && !self.executed_headers.contains(&h.digest())
                 && !self.is_burn_slashed_locally(&h.author_burn_commitment)
@@ -4281,7 +4619,7 @@ impl NodeEngine {
         let mut seen_roots = HashSet::new();
         let mut seen_txs = HashSet::new();
 
-        for hdr in self.dag.headers.values() {
+        for (_, hdr) in self.dag.canonical_headers() {
             if hdr.tx_batch_root == empty_batch_root(hdr.epoch, hdr.round) {
                 continue;
             }
@@ -5335,10 +5673,10 @@ impl NodeEngine {
                 return Ok(None);
             }
             if self.p2p.is_some() {
-                let has_pending_unavailable =
-                    self.dag.headers.iter().any(|((r, _), h)| {
-                        *r == prev_round && !self.is_header_locally_available(h)
-                    });
+                let has_pending_unavailable = self
+                    .dag
+                    .canonical_headers()
+                    .any(|((r, _), h)| r == prev_round && !self.is_header_locally_available(h));
                 if has_pending_unavailable {
                     const AVAILABILITY_WAIT: Duration = Duration::from_millis(80);
                     let wait_elapsed = match self.round_wait_started {
@@ -5595,18 +5933,37 @@ impl NodeEngine {
         );
     }
 
-    fn record_recent_applied_tx(&mut self, digest: [u8; 32], tx: VeyTx) {
-        const MAX_RECENT_APPLIED_TXS: usize = 256;
-        if !self.recent_applied_txs.contains_key(&digest) {
-            while self.recent_applied_txs.len() >= MAX_RECENT_APPLIED_TXS {
-                let Some(oldest) = self.recent_applied_tx_order.pop_front() else {
-                    break;
-                };
-                self.recent_applied_txs.remove(&oldest);
-            }
-            self.recent_applied_tx_order.push_back(digest);
+    pub(crate) fn record_recent_applied_tx(&mut self, digest: [u8; 32], tx: VeyTx) {
+        let tx_bytes = tx.approx_heap_bytes();
+        if tx_bytes > MAX_RECENT_APPLIED_TX_BYTES {
+            return;
         }
+        if let Some(prev) = self.recent_applied_txs.remove(&digest) {
+            self.recent_applied_tx_bytes = self
+                .recent_applied_tx_bytes
+                .saturating_sub(prev.approx_heap_bytes());
+            self.recent_applied_tx_order.retain(|d| *d != digest);
+        }
+        while self.recent_applied_txs.len() >= MAX_RECENT_APPLIED_TXS
+            || self.recent_applied_tx_bytes.saturating_add(tx_bytes) > MAX_RECENT_APPLIED_TX_BYTES
+        {
+            let Some(oldest) = self.recent_applied_tx_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.recent_applied_txs.remove(&oldest) {
+                self.recent_applied_tx_bytes = self
+                    .recent_applied_tx_bytes
+                    .saturating_sub(evicted.approx_heap_bytes());
+            }
+        }
+        self.recent_applied_tx_order.push_back(digest);
         self.recent_applied_txs.insert(digest, tx);
+        self.recent_applied_tx_bytes = self.recent_applied_tx_bytes.saturating_add(tx_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recent_applied_tx_stats(&self) -> (usize, usize) {
+        (self.recent_applied_txs.len(), self.recent_applied_tx_bytes)
     }
 
     fn push_tx_log(&mut self, record: FinalizedTxRecord) {
@@ -7184,8 +7541,7 @@ impl NodeEngine {
             let vid = pq_v.validator_id();
             let existing = self
                 .dag
-                .headers
-                .get(&(target_round, vid))
+                .header_at(target_round, &vid)
                 .ok_or_else(|| String::from("PQ validator has no header at latest round"))?
                 .clone();
             let d_evil = DagHeader::compute_digest(
@@ -7221,8 +7577,7 @@ impl NodeEngine {
                 .ok_or_else(|| String::from("missing epoch schedule"))?;
             let existing = self
                 .dag
-                .headers
-                .get(&(target_round, v.burn_commitment))
+                .header_at(target_round, &v.burn_commitment)
                 .ok_or_else(|| String::from("validator has no header at latest round"))?
                 .clone();
 
@@ -7439,6 +7794,18 @@ impl NodeEngine {
         }
     }
 
+    /// Returns a bounded slice of committed `VeyNote v2` PQ outputs for P2P paginated sync.
+    pub fn pq_notes_p2p_slice(&self, from_leaf: u64, limit: usize) -> (u64, Vec<IndexedPqOutput>) {
+        let total = self.ledger.pq_committed_outputs.len();
+        let cap = limit.clamp(1, veylith_net::MAX_P2P_PQ_NOTES_PAGE);
+        let start = usize::try_from(from_leaf).unwrap_or(total).min(total);
+        let end = start.saturating_add(cap).min(total);
+        (
+            total as u64,
+            self.ledger.pq_committed_outputs[start..end].to_vec(),
+        )
+    }
+
     /// Returns a paginated slice of registered 66-char PQ shielded receive bundles starting at `from_index`.
     pub fn pq_keys_snapshot_range(
         &self,
@@ -7618,7 +7985,8 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
     let mut initial_pull_done = false;
     let mut pull_peer_cursor = 0usize;
     let pull_inflight = Arc::new(AtomicBool::new(false));
-    let (pull_tx, pull_rx) = std::sync::mpsc::channel::<veylith_net::PullSyncOutcome>();
+    let (pull_tx, pull_rx) =
+        std::sync::mpsc::channel::<(veylith_net::PullSyncOutcome, Vec<IndexedPqOutput>)>();
     let mut responder_registered = false;
     let mut last_saved_peers: Vec<std::net::SocketAddr> = Vec::new();
     while !shutdown.load(Ordering::Acquire) {
@@ -7646,6 +8014,14 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                         .map(|g| g.build_p2p_sync_response(req_epoch, req_from_round))
                         .unwrap_or_default()
                 }));
+                let eng_pq_ref = Arc::clone(&engine);
+                p2p.set_pq_notes_responder(Arc::new(move |from_leaf, limit| {
+                    eng_pq_ref
+                        .read()
+                        .ok()
+                        .map(|g| g.pq_notes_p2p_slice(from_leaf, limit))
+                        .unwrap_or((0, Vec::new()))
+                }));
                 responder_registered = true;
             }
 
@@ -7659,6 +8035,7 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                 last_pull_sync = Instant::now();
                 initial_pull_done = true;
                 let p2p_bg = Arc::clone(&p2p);
+                let eng_bg = Arc::clone(&engine);
                 let inflight_bg = Arc::clone(&pull_inflight);
                 let tx_bg = pull_tx.clone();
                 let mut cursor_bg = pull_peer_cursor;
@@ -7666,10 +8043,76 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
                 if std::thread::Builder::new()
                     .name(String::from("veylith-p2p-pull"))
                     .spawn(move || {
-                        if let Some((_, Ok(outcome))) =
+                        if let Some((peer, Ok(outcome))) =
                             p2p_bg.pull_sync_from_any_peer(cur_epoch, cur_round, &mut cursor_bg)
                         {
-                            let _ = tx_bg.send(outcome);
+                            let mut pulled_pq_outputs = Vec::new();
+                            if let Some(ref raw_bundle) = outcome.checkpoint_bundle {
+                                if let Ok(bundle) =
+                                    serde_json::from_slice::<CheckpointSyncBundle>(raw_bundle)
+                                {
+                                    if bundle.pq_outputs_detached {
+                                        let precheck = eng_bg.read().ok().and_then(|g| {
+                                            g.verify_checkpoint_quorum_for_detached_fetch(&bundle)
+                                                .ok()
+                                                .map(|meta| {
+                                                    let prefix =
+                                                        if g.ledger.pq_committed_outputs.len()
+                                                            <= meta.0
+                                                        {
+                                                            g.ledger.pq_committed_outputs.clone()
+                                                        } else {
+                                                            Vec::new()
+                                                        };
+                                                    (meta, prefix)
+                                                })
+                                        });
+                                        if let Some(((target_count, _, expected_digest), mut assembled)) =
+                                            precheck
+                                        {
+                                            let prefix_len = assembled.len();
+                                            let tail_ok = if prefix_len < target_count {
+                                                match p2p_bg.pull_pq_notes_range(
+                                                    peer,
+                                                    prefix_len as u64,
+                                                    target_count,
+                                                ) {
+                                                    Ok(tail) => {
+                                                        assembled.extend(tail);
+                                                        true
+                                                    }
+                                                    Err(_) => false,
+                                                }
+                                            } else {
+                                                true
+                                            };
+                                            if tail_ok
+                                                && assembled.len() == target_count
+                                                && veylith_ledger::compute_pq_outputs_digest(
+                                                    &assembled,
+                                                ) == expected_digest
+                                            {
+                                                pulled_pq_outputs = assembled;
+                                            } else if prefix_len > 0 {
+                                                if let Ok(full) = p2p_bg.pull_pq_notes_range(
+                                                    peer,
+                                                    0,
+                                                    target_count,
+                                                ) {
+                                                    if full.len() == target_count
+                                                        && veylith_ledger::compute_pq_outputs_digest(
+                                                            &full,
+                                                        ) == expected_digest
+                                                    {
+                                                        pulled_pq_outputs = full;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx_bg.send((outcome, pulled_pq_outputs));
                         }
                         inflight_bg.store(false, Ordering::Release);
                     })
@@ -7683,12 +8126,15 @@ fn p2p_sync_loop_body(engine: Arc<RwLock<NodeEngine>>, shutdown: Arc<AtomicBool>
             let mut pulled_txs = Vec::new();
             let mut pulled_hdrs = Vec::new();
             let mut pulled_atts = Vec::new();
-            while let Ok(outcome) = pull_rx.try_recv() {
+            while let Ok((outcome, pulled_pq_outputs)) = pull_rx.try_recv() {
                 if let Some(raw_bundle) = outcome.checkpoint_bundle {
                     if let Ok(bundle) = serde_json::from_slice::<CheckpointSyncBundle>(&raw_bundle)
                     {
                         if let Ok(mut guard) = engine.write() {
-                            let _ = guard.import_verified_checkpoint(bundle);
+                            let _ = guard.import_verified_checkpoint_with_pq_outputs(
+                                bundle,
+                                pulled_pq_outputs,
+                            );
                         }
                     }
                 }

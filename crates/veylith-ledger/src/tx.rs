@@ -1164,4 +1164,112 @@ impl VeyTx {
         }
         Ok(out)
     }
+
+    /// Estimates owned heap plus inline bytes for bounding in-memory transaction caches
+    /// without allocating a serialized buffer.
+    pub fn approx_heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let base = size_of::<Self>();
+        let extra = match self {
+            Self::Shielded {
+                inputs, outputs, ..
+            } => inputs
+                .len()
+                .saturating_mul(size_of::<ShieldedSpend>().saturating_add(512))
+                .saturating_add(
+                    outputs
+                        .len()
+                        .saturating_mul(size_of::<ShieldedOutput>().saturating_add(2_048)),
+                ),
+            Self::Mixed {
+                shielded_inputs,
+                shielded_outputs,
+                ..
+            } => shielded_inputs
+                .len()
+                .saturating_mul(size_of::<ShieldedSpend>().saturating_add(512))
+                .saturating_add(
+                    shielded_outputs
+                        .len()
+                        .saturating_mul(size_of::<ShieldedOutput>().saturating_add(2_048)),
+                ),
+            Self::RingShielded {
+                inputs, outputs, ..
+            } => inputs
+                .len()
+                .saturating_mul(size_of::<RingSpend>().saturating_add(3_072))
+                .saturating_add(
+                    outputs
+                        .len()
+                        .saturating_mul(size_of::<ShieldedOutput>().saturating_add(2_048)),
+                ),
+            Self::Slash { .. } => 2usize.saturating_mul(size_of::<RoundTrapdoorSig>()),
+            Self::Transparent { outputs, .. } => {
+                outputs.len().saturating_mul(size_of::<TransparentOutput>())
+            }
+            Self::Unshield {
+                inputs,
+                shielded_change,
+                transparent_outputs,
+                ..
+            } => inputs
+                .len()
+                .saturating_mul(size_of::<RingSpend>().saturating_add(3_072))
+                .saturating_add(
+                    shielded_change
+                        .len()
+                        .saturating_mul(size_of::<ShieldedOutput>().saturating_add(2_048)),
+                )
+                .saturating_add(
+                    transparent_outputs
+                        .len()
+                        .saturating_mul(size_of::<TransparentOutput>()),
+                ),
+            Self::Shield { outputs, .. } => outputs
+                .len()
+                .saturating_mul(size_of::<ShieldedOutput>().saturating_add(2_048)),
+            Self::PqTransparent { outputs, .. } => size_of::<MlDsa65PublicKey>()
+                .saturating_add(size_of::<MlDsa65Signature>())
+                .saturating_add(outputs.len().saturating_mul(size_of::<TransparentOutput>())),
+            Self::PqShield { outputs, proof, .. } => size_of::<MlDsa65PublicKey>()
+                .saturating_add(size_of::<MlDsa65Signature>())
+                .saturating_add(size_of::<NoteV2TransferProof>())
+                .saturating_add(proof.proof_json.len())
+                .saturating_add(
+                    outputs
+                        .len()
+                        .saturating_mul(size_of::<PqShieldedOutput>().saturating_add(1_408)),
+                ),
+            Self::PqShielded { outputs, proof, .. } => size_of::<NoteV2TransferProof>()
+                .saturating_add(proof.proof_json.len())
+                .saturating_add(
+                    outputs
+                        .len()
+                        .saturating_mul(size_of::<PqShieldedOutput>().saturating_add(1_408)),
+                ),
+            Self::PqUnshield {
+                shielded_change,
+                transparent_outputs,
+                proof,
+                ..
+            } => size_of::<NoteV2TransferProof>()
+                .saturating_add(proof.proof_json.len())
+                .saturating_add(
+                    shielded_change
+                        .len()
+                        .saturating_mul(size_of::<PqShieldedOutput>().saturating_add(1_408)),
+                )
+                .saturating_add(
+                    transparent_outputs
+                        .len()
+                        .saturating_mul(size_of::<TransparentOutput>()),
+                ),
+            Self::PqSlash { .. } => size_of::<MlDsa65PublicKey>()
+                .saturating_add(2usize.saturating_mul(size_of::<MlDsa65Signature>())),
+            Self::RegisterPqAddress { .. } => size_of::<MlDsa65PublicKey>()
+                .saturating_add(size_of::<HybridKemPublicKey>())
+                .saturating_add(size_of::<MlDsa65Signature>()),
+        };
+        base.saturating_add(extra)
+    }
 }

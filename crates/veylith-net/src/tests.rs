@@ -1715,6 +1715,8 @@ fn handle_peer_stream_closes_silent_idle_connections() {
         received_attestations: VecDeque::new(),
         sync_responder: None,
         sync_req_last_from: HashMap::new(),
+        pq_notes_responder: None,
+        pq_notes_req_last_from: HashMap::new(),
         pq_only_mode: Arc::new(AtomicBool::new(false)),
     }));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -2453,4 +2455,111 @@ fn pass10_pq_onion_exit_rejects_classical_v1_without_penalizing_relay() {
         "innocent forwarding relay must never be penalized or banned for encrypted exit payloads"
     );
     node.shutdown();
+}
+
+#[test]
+fn pq_notes_wire_roundtrip_validation_and_live_p2p_range_pull() {
+    use veylith_crypto::pq_kem::HybridKemKeypair;
+    use veylith_crypto::{EncryptedMemo, MEMO_PLAINTEXT_LEN};
+    use veylith_ledger::{IndexedPqOutput, PqShieldedOutput};
+
+    let mut rng = DeterministicRng::from_seed(9910);
+    let kem = HybridKemKeypair::generate(&mut rng).expect("kem");
+    let kem_pk = kem.public_key();
+    let (_, sample_ct) = kem_pk.encapsulate(&mut rng).expect("encapsulate");
+
+    let make_item = |idx: usize| IndexedPqOutput {
+        leaf_index: idx,
+        output: PqShieldedOutput {
+            note_commitment: [idx as u64 + 1, 7, 13, 19],
+            kem_ct: sample_ct.clone(),
+            memo: EncryptedMemo {
+                ciphertext: vec![(idx & 0xFF) as u8; MEMO_PLAINTEXT_LEN],
+                tag: [0x5Au8; 32],
+            },
+        },
+    };
+
+    let all_items: Vec<IndexedPqOutput> = (0..300usize).map(make_item).collect();
+    let req = WireMessage::PqNotesRequest {
+        from_leaf: 0,
+        limit: 128,
+    };
+    let enc_req = encode_wire_message(&req).expect("encode req");
+    assert_eq!(
+        decode_wire_message_with_policy(&enc_req, true).unwrap(),
+        req
+    );
+    assert!(encode_wire_message(&WireMessage::PqNotesRequest {
+        from_leaf: 0,
+        limit: 0,
+    })
+    .is_err());
+
+    let page = WireMessage::PqNotesPage {
+        from_leaf: 10,
+        total_outputs: 300,
+        outputs: all_items[10..20].to_vec(),
+    };
+    let enc_page = encode_wire_message(&page).expect("encode page");
+    assert_eq!(
+        decode_wire_message_with_policy(&enc_page, true).unwrap(),
+        page
+    );
+
+    // Non-contiguous leaf index must be rejected by the wire decoder.
+    let mut bad_items = all_items[10..12].to_vec();
+    bad_items[1].leaf_index = 99;
+    let bad_enc = encode_wire_message(&WireMessage::PqNotesPage {
+        from_leaf: 10,
+        total_outputs: 300,
+        outputs: bad_items,
+    })
+    .expect("encode bad page");
+    assert!(decode_wire_message_with_policy(&bad_enc, true).is_err());
+
+    let dcfg = DandelionConfig {
+        fluff_prob_bps: 10_000,
+        ..DandelionConfig::default()
+    };
+    let mut server = P2pNode::spawn("127.0.0.1:0", 9911, 1, dcfg, Vec::new()).expect("srv");
+    server.enable_pq_only_mode();
+    let stored = Arc::new(all_items.clone());
+    let stored_cb = Arc::clone(&stored);
+    server.set_pq_notes_responder(Arc::new(move |from_leaf, limit| {
+        let total = stored_cb.len();
+        let start = (from_leaf as usize).min(total);
+        let end = start.saturating_add(limit).min(total);
+        (total as u64, stored_cb[start..end].to_vec())
+    }));
+
+    let mut client =
+        P2pNode::spawn("127.0.0.1:0", 9912, 1, dcfg, vec![server.local_addr()]).expect("cli");
+    client.enable_pq_only_mode();
+    client
+        .pin_tcp_peer(server.local_addr(), server.tcp_peer_pin())
+        .expect("pin srv");
+
+    // Unsolicited PqNotesPage on inbound gossip must be rejected.
+    assert!(!dispatch_inbound_wire_message(
+        page,
+        server.local_addr(),
+        &client.inner,
+        &client.sender,
+    ));
+
+    // Live multi-page P2P pull (300 notes = 256 + 44 across two pages on one authenticated stream).
+    let pulled = client
+        .pull_pq_notes_range(server.local_addr(), 0, 300)
+        .expect("pull 300 pq notes across 2 pages");
+    assert_eq!(pulled, all_items);
+
+    // Incremental delta pull starting at leaf 250 returns only the last 50 notes.
+    let delta = client
+        .pull_pq_notes_range(server.local_addr(), 250, 300)
+        .expect("pull tail 50 pq notes");
+    assert_eq!(delta, all_items[250..300].to_vec());
+
+    client.shutdown();
+    server.shutdown();
 }

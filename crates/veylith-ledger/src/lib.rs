@@ -16,8 +16,8 @@ use veylith_crypto::{
     compute_pq_shielded_address_id, extract_burn_secret, hash32, is_valid_non_identity_point,
     prove_asset_pedersen_opening, prove_spend_auth, verify_asset_pedersen_opening,
     verify_mixed_pedersen_balance, verify_spend_auth, verify_transparent_sig, AssetId,
-    ExcessSchnorrProof, MerkleAccumulator, MerkleProof, RangeProof64, RingBatchItem, RingMember,
-    RingSpendProof, ValueCommitment,
+    DomainHasher, ExcessSchnorrProof, MerkleAccumulator, MerkleProof, RangeProof64, RingBatchItem,
+    RingMember, RingSpendProof, ValueCommitment,
 };
 use veylith_prover::{FcmpDigest, FcmpTree, MAX_NOTE_V2_OUTPUTS, MAX_NOTE_V2_SPENDS};
 
@@ -219,6 +219,22 @@ pub struct LedgerSnapshot {
     pub pq_address_directory: Vec<PqAddressRecord>,
 }
 
+/// Computes a canonical 256-bit BLAKE3 commitment over all `IndexedPqOutput` entries
+/// (`leaf_index`, `note_commitment`, `kem_ct`, and `memo`) so decoupled paginated PQ note sync
+/// cannot tamper with encrypted memos or KEM ciphertexts while preserving the FCMP tree root.
+pub fn compute_pq_outputs_digest(outputs: &[IndexedPqOutput]) -> [u8; 32] {
+    let count_le = (outputs.len() as u64).to_le_bytes();
+    let mut hasher = DomainHasher::new(b"veylith.ledger.pq_outputs.v1", 1 + outputs.len());
+    hasher.update_part(&count_le);
+    for item in outputs {
+        let mut w = codec::BinWriter::with_capacity(1_500);
+        w.write_u64(item.leaf_index as u64);
+        codec::write_pq_output(&mut w, &item.output);
+        hasher.update_part(&w.into_vec());
+    }
+    hasher.finalize32()
+}
+
 /// Stateful MASP ledger engine for simulation, devnet execution, and storage persistence.
 #[derive(Clone, Debug)]
 pub struct LedgerState {
@@ -406,6 +422,16 @@ impl LedgerState {
 
     /// Exports a deterministic `LedgerSnapshot` (chronological roots, sorted nullifiers, and asset map).
     pub fn to_snapshot(&self) -> LedgerSnapshot {
+        self.to_snapshot_inner(true)
+    }
+
+    /// Exports a deterministic `LedgerSnapshot` omitting `pq_committed_outputs` so checkpoints
+    /// stay constant-size while committing to the omitted outputs via `compute_pq_outputs_digest`.
+    pub fn to_snapshot_without_pq_outputs(&self) -> LedgerSnapshot {
+        self.to_snapshot_inner(false)
+    }
+
+    fn to_snapshot_inner(&self, include_pq_outputs: bool) -> LedgerSnapshot {
         let valid_roots = self.valid_roots_ordered();
         let mut spent_nullifiers: Vec<[u8; 32]> = self.spent_nullifiers.iter().copied().collect();
         spent_nullifiers.sort();
@@ -458,7 +484,11 @@ impl LedgerState {
             ecosystem_infra_remaining_motes: self.ecosystem_infra_remaining_motes,
             ecosystem_infra_vested_released_motes: self.ecosystem_infra_vested_released_motes,
             pool_freeze: self.pool_freeze.clone(),
-            pq_committed_outputs: self.pq_committed_outputs.clone(),
+            pq_committed_outputs: if include_pq_outputs {
+                self.pq_committed_outputs.clone()
+            } else {
+                Vec::new()
+            },
             valid_fcmp_roots,
             spent_pq_nullifiers,
             pq_shielded_pool_motes: self.pq_shielded_pool_motes,

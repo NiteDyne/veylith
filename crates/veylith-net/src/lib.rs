@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use veylith_consensus::{compute_batch_root, BatchManifestEntry, DagHeader, MAX_BATCH_TX_DIGESTS};
 use veylith_crypto::onion::{peel_onion_packet, OnionKeypair, OnionPacket, OnionPeelResult};
 use veylith_crypto::{hash32, is_valid_non_identity_point};
-use veylith_ledger::VeyTx;
+use veylith_ledger::{IndexedPqOutput, VeyTx};
 
 mod bridge;
 mod dandelion;
@@ -41,10 +41,13 @@ pub(crate) use wire::{
 pub use wire::{
     decode_wire_message, decode_wire_message_with_policy, encode_wire_message, EncryptedPeerStream,
     P2pCheckpointAttestation, WireMessage, MAX_P2P_CHECKPOINT_BUNDLE_BYTES, MAX_P2P_FRAME_BYTES,
+    MAX_P2P_PQ_NOTES_PAGE,
 };
 
 /// Callback supplied by the host node engine to serve bounded `SyncRequest` frames over P2P.
 pub type SyncResponder = Arc<dyn Fn(u64, u64) -> Vec<WireMessage> + Send + Sync>;
+/// Callback supplied by the host node engine to serve paginated `PqNotesRequest` slices over P2P.
+pub type PqNotesResponder = Arc<dyn Fn(u64, usize) -> (u64, Vec<IndexedPqOutput>) + Send + Sync>;
 
 /// Verified consensus frames and optional checkpoint bundle returned by `P2pNode::pull_sync_from_peer`.
 #[derive(Clone, Debug, Default)]
@@ -60,6 +63,12 @@ pub struct PullSyncOutcome {
 pub const MAX_SYNC_RESPONSE_FRAMES: usize = 96;
 /// Minimum interval enforced per source IP between `SyncRequest` responses.
 const SYNC_REQUEST_COOLDOWN: Duration = Duration::from_millis(400);
+/// Minimum interval enforced per source IP between `PqNotesRequest` page responses.
+const PQ_NOTES_REQUEST_COOLDOWN: Duration = Duration::from_millis(40);
+/// Maximum pages fetched in a single `pull_pq_notes_range` call (`256 * 256 = 65,536` notes).
+pub const MAX_PQ_NOTES_PULL_PAGES: usize = 256;
+/// Maximum wall-clock duration permitted for a single `pull_pq_notes_range` transfer.
+const PULL_PQ_NOTES_DEADLINE: Duration = Duration::from_secs(15);
 /// Maximum wall-clock duration permitted for a single client `pull_sync_from_peer` round-trip.
 const PULL_SYNC_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -200,6 +209,8 @@ pub(crate) struct NodeInner {
     received_attestations: VecDeque<P2pCheckpointAttestation>,
     sync_responder: Option<SyncResponder>,
     sync_req_last_from: HashMap<IpAddr, Instant>,
+    pq_notes_responder: Option<PqNotesResponder>,
+    pq_notes_req_last_from: HashMap<IpAddr, Instant>,
     pub(crate) pq_only_mode: Arc<AtomicBool>,
 }
 
@@ -1096,6 +1107,8 @@ impl P2pNode {
             received_attestations: VecDeque::new(),
             sync_responder: None,
             sync_req_last_from: HashMap::new(),
+            pq_notes_responder: None,
+            pq_notes_req_last_from: HashMap::new(),
             pq_only_mode: Arc::new(AtomicBool::new(false)),
         }));
         let pq_only_mode = inner
@@ -1773,6 +1786,13 @@ impl P2pNode {
         }
     }
 
+    /// Registers a bounded callback invoked to answer inbound `WireMessage::PqNotesRequest` polls.
+    pub fn set_pq_notes_responder(&self, responder: PqNotesResponder) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.pq_notes_responder = Some(responder);
+        }
+    }
+
     /// Pulls missing consensus delta frames or a compact checkpoint bundle from `peer` over an
     /// outbound mutually-authenticated TCP connection (works through NAT without port forwarding).
     pub fn pull_sync_from_peer(
@@ -1883,7 +1903,9 @@ impl P2pNode {
                 Ok(
                     WireMessage::PeerExchange(_)
                     | WireMessage::OnionRelay(_)
-                    | WireMessage::SyncRequest { .. },
+                    | WireMessage::SyncRequest { .. }
+                    | WireMessage::PqNotesRequest { .. }
+                    | WireMessage::PqNotesPage { .. },
                 ) => {
                     frames_read += 1;
                 }
@@ -1896,6 +1918,121 @@ impl P2pNode {
             g.record_dial_result(peer, true);
         }
         Ok(out)
+    }
+
+    /// Pulls contiguous committed PQ notes in `start_leaf..target_count` from `peer` over a single
+    /// mutually-authenticated TCP connection for hydrating a verified detached checkpoint.
+    pub fn pull_pq_notes_range(
+        &self,
+        peer: SocketAddr,
+        start_leaf: u64,
+        target_count: usize,
+    ) -> Result<Vec<IndexedPqOutput>, NetError> {
+        let start_usize = usize::try_from(start_leaf)
+            .map_err(|_| NetError::Serialization(String::from("start_leaf overflow")))?;
+        if start_usize >= target_count {
+            return Ok(Vec::new());
+        }
+        let needed = target_count - start_usize;
+        let max_notes = MAX_PQ_NOTES_PULL_PAGES.saturating_mul(MAX_P2P_PQ_NOTES_PAGE);
+        if needed > max_notes {
+            return Err(NetError::Serialization(format!(
+                "requested PQ note span {needed} exceeds pull cap {max_notes}"
+            )));
+        }
+        let OutboundSender::Tcp {
+            identity,
+            pinned_peers,
+            tofu_peers,
+            inner,
+            ..
+        } = &self.sender
+        else {
+            return Err(NetError::Serialization(String::from(
+                "PQ note range pull requires TCP P2P transport",
+            )));
+        };
+        let norm = canonical_sock_addr(peer);
+        let expected_pin = pinned_peers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&norm).copied());
+        let mut conn =
+            match EncryptedPeerStream::connect_authenticated(&peer, identity, expected_pin) {
+                Ok(s) => s,
+                Err(NetError::InvalidHandshake) => {
+                    penalize_identity_mismatch(inner, pinned_peers, peer);
+                    return Err(NetError::InvalidHandshake);
+                }
+                Err(e) => return Err(e),
+            };
+        if let Err(err) = quic::check_peer_identity_against_pins(
+            peer,
+            conn.peer_v4_pin(),
+            pinned_peers,
+            tofu_peers,
+            true,
+        ) {
+            penalize_identity_mismatch(inner, pinned_peers, peer);
+            return Err(err);
+        }
+
+        let pq_only = self.pq_only_mode.load(Ordering::Acquire);
+        let deadline = Instant::now() + PULL_PQ_NOTES_DEADLINE;
+        let mut collected = Vec::with_capacity(needed);
+        let mut cursor = start_leaf;
+        let mut pages = 0usize;
+        while usize::try_from(cursor).is_ok_and(|c| c < target_count)
+            && pages < MAX_PQ_NOTES_PULL_PAGES
+        {
+            if Instant::now() >= deadline {
+                return Err(NetError::Timeout);
+            }
+            let remaining = target_count - (cursor as usize);
+            let limit = remaining.min(MAX_P2P_PQ_NOTES_PAGE) as u32;
+            conn.write_msg(&WireMessage::PqNotesRequest {
+                from_leaf: cursor,
+                limit,
+            })?;
+            let page = loop {
+                if Instant::now() >= deadline {
+                    return Err(NetError::Timeout);
+                }
+                match conn.read_msg_with_policy(pq_only) {
+                    Ok(WireMessage::PqNotesPage {
+                        from_leaf,
+                        total_outputs,
+                        outputs,
+                    }) => break (from_leaf, total_outputs, outputs),
+                    Err(NetError::Timeout) => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {
+                        return Err(NetError::Serialization(String::from(
+                            "unexpected wire message while awaiting PqNotesPage",
+                        )));
+                    }
+                }
+            };
+            let (resp_from, total_outputs, outputs) = page;
+            if resp_from != cursor
+                || u128::from(total_outputs) < (target_count as u128)
+                || outputs.is_empty()
+                || outputs.len() > remaining
+            {
+                return Err(NetError::Serialization(String::from(
+                    "peer returned incomplete or misaligned PqNotesPage",
+                )));
+            }
+            cursor = cursor.saturating_add(outputs.len() as u64);
+            collected.extend(outputs);
+            pages += 1;
+        }
+        if collected.len() != needed {
+            return Err(NetError::Serialization(String::from(
+                "incomplete PQ notes range fetch",
+            )));
+        }
+        Ok(collected)
     }
 
     /// Pulls missing state from the next non-banned peer in round-robin order.
@@ -2471,7 +2608,9 @@ fn dispatch_inbound_wire_message_with_pin(
         }
         WireMessage::SyncRequest { .. }
         | WireMessage::SyncEnd
-        | WireMessage::CheckpointBundle(_) => false,
+        | WireMessage::CheckpointBundle(_)
+        | WireMessage::PqNotesRequest { .. }
+        | WireMessage::PqNotesPage { .. } => false,
     }
 }
 
@@ -2726,6 +2865,49 @@ pub(crate) fn handle_peer_stream_with_idle_limit(
             }
             Err(_) => break,
         };
+
+        if let WireMessage::PqNotesRequest { from_leaf, limit } = msg {
+            let responder_opt = {
+                let Ok(mut guard) = inner.lock() else {
+                    break;
+                };
+                let ip = canonical_ip(peer_addr.ip());
+                let now = Instant::now();
+                let allowed = is_loopback_ip(&ip)
+                    || guard
+                        .pq_notes_req_last_from
+                        .get(&ip)
+                        .is_none_or(|prev| now.duration_since(*prev) >= PQ_NOTES_REQUEST_COOLDOWN);
+                if allowed {
+                    if !is_loopback_ip(&ip) {
+                        if guard.pq_notes_req_last_from.len() >= MAX_KNOWN_PEERS * 4 {
+                            guard.pq_notes_req_last_from.retain(|_, ts| {
+                                now.duration_since(*ts) < PQ_NOTES_REQUEST_COOLDOWN * 20
+                            });
+                        }
+                        guard.pq_notes_req_last_from.insert(ip, now);
+                    }
+                    guard.pq_notes_responder.clone()
+                } else {
+                    None
+                }
+            };
+            let clamped = (limit as usize).min(MAX_P2P_PQ_NOTES_PAGE);
+            let (total_outputs, outputs) = responder_opt
+                .map(|cb| cb(from_leaf, clamped))
+                .unwrap_or((0, Vec::new()));
+            let reply = WireMessage::PqNotesPage {
+                from_leaf,
+                total_outputs,
+                outputs,
+            };
+            if encrypted.write_msg(&reply).is_err() {
+                break;
+            }
+            last_activity = Instant::now();
+            consecutive_noops = 0;
+            continue;
+        }
 
         if let WireMessage::SyncRequest { epoch, from_round } = msg {
             let responder_opt = {

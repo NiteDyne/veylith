@@ -399,10 +399,12 @@ fn dispatch_get_rpc(req: &http::HttpRequest, engine: &Arc<RwLock<NodeEngine>>) -
         }
         "/api/checkpoint" => {
             let requester_ip = requester_ip_key(req);
+            let force_detach = query_param(&req.query, "detached")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let Ok(mut guard) = engine.write() else {
                 return RpcReply::poisoned_lock();
             };
-            match guard.export_checkpoint_bundle_for_rpc(&requester_ip) {
+            match guard.export_checkpoint_bundle_for_rpc(&requester_ip, force_detach) {
                 Ok(bundle) => RpcReply::json_ok(&bundle),
                 Err((status_line, msg)) => RpcReply::from_engine_err(status_line, msg),
             }

@@ -19,8 +19,8 @@ use veylith_crypto::pq_sig::{
     MlDsa65PublicKey, MlDsa65Signature, MLDSA65_P2P_HANDSHAKE_DOMAIN, MLDSA65_PUBLIC_KEY_LEN,
     MLDSA65_SIGNATURE_LEN,
 };
-use veylith_ledger::codec::{BinReader, BinWriter};
-use veylith_ledger::VeyTx;
+use veylith_ledger::codec::{read_pq_output, write_pq_output, BinReader, BinWriter};
+use veylith_ledger::{IndexedPqOutput, VeyTx};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{NetError, MAX_PEX_PEERS};
@@ -29,6 +29,8 @@ use crate::{NetError, MAX_PEX_PEERS};
 pub const MAX_P2P_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum serialized `CheckpointBundle` byte payload inside a single P2P frame.
 pub const MAX_P2P_CHECKPOINT_BUNDLE_BYTES: usize = MAX_P2P_FRAME_BYTES - 64;
+/// Maximum `IndexedPqOutput` records served in a single P2P `PqNotesPage` frame (`~366 KiB`).
+pub const MAX_P2P_PQ_NOTES_PAGE: usize = 256;
 /// Maximum wall-clock time permitted to finish reading a single P2P frame (anti-Slowloris).
 pub(crate) const MAX_P2P_FRAME_DURATION: Duration = Duration::from_secs(3);
 /// Overhead appended to encrypted wire ciphertext (32-byte keyed BLAKE3 MAC tag).
@@ -108,6 +110,14 @@ pub enum WireMessage {
     SyncEnd,
     /// Compact verified `CheckpointSyncBundle` JSON payload returned strictly in response to `SyncRequest`.
     CheckpointBundle(Vec<u8>),
+    /// Outbound request for a cursor-paginated slice of committed PQ notes (`from_leaf`, `limit`).
+    PqNotesRequest { from_leaf: u64, limit: u32 },
+    /// Bounded binary page of committed PQ notes returned strictly in response to `PqNotesRequest`.
+    PqNotesPage {
+        from_leaf: u64,
+        total_outputs: u64,
+        outputs: Vec<IndexedPqOutput>,
+    },
 }
 
 /// Encodes a `WireMessage` into canonical compact binary framing (eliminating ASCII JSON tags).
@@ -240,6 +250,40 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, NetError> {
             let mut w = BinWriter::with_capacity(1 + 4 + payload.len());
             w.write_u8(10);
             w.write_bytes(payload);
+            Ok(w.into_vec())
+        }
+        WireMessage::PqNotesRequest { from_leaf, limit } => {
+            if *limit == 0 || (*limit as usize) > MAX_P2P_PQ_NOTES_PAGE {
+                return Err(NetError::Serialization(format!(
+                    "PqNotesRequest limit {limit} out of range 1..={MAX_P2P_PQ_NOTES_PAGE}"
+                )));
+            }
+            let mut w = BinWriter::with_capacity(1 + 8 + 4);
+            w.write_u8(11);
+            w.write_u64(*from_leaf);
+            w.write_u32(*limit);
+            Ok(w.into_vec())
+        }
+        WireMessage::PqNotesPage {
+            from_leaf,
+            total_outputs,
+            outputs,
+        } => {
+            if outputs.len() > MAX_P2P_PQ_NOTES_PAGE {
+                return Err(NetError::Serialization(format!(
+                    "PqNotesPage outputs {} exceeds maximum {MAX_P2P_PQ_NOTES_PAGE}",
+                    outputs.len()
+                )));
+            }
+            let mut w = BinWriter::with_capacity(1 + 8 + 8 + 4 + outputs.len() * 1_500);
+            w.write_u8(12);
+            w.write_u64(*from_leaf);
+            w.write_u64(*total_outputs);
+            w.write_u32(outputs.len() as u32);
+            for item in outputs {
+                w.write_u64(item.leaf_index as u64);
+                write_pq_output(&mut w, &item.output);
+            }
             Ok(w.into_vec())
         }
     }
@@ -459,6 +503,77 @@ pub fn decode_wire_message_with_policy(
             r.finish()
                 .map_err(|e| NetError::Serialization(e.to_string()))?;
             Ok(WireMessage::CheckpointBundle(payload))
+        }
+        11 => {
+            let mut r = BinReader::new(body);
+            let from_leaf = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let limit = r
+                .read_u32()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            if limit == 0 || (limit as usize) > MAX_P2P_PQ_NOTES_PAGE {
+                return Err(NetError::Serialization(format!(
+                    "PqNotesRequest limit {limit} out of range 1..={MAX_P2P_PQ_NOTES_PAGE}"
+                )));
+            }
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            Ok(WireMessage::PqNotesRequest { from_leaf, limit })
+        }
+        12 => {
+            let mut r = BinReader::new(body);
+            let from_leaf = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let total_outputs = r
+                .read_u64()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            let count =
+                r.read_u32()
+                    .map_err(|e| NetError::Serialization(e.to_string()))? as usize;
+            if count > MAX_P2P_PQ_NOTES_PAGE {
+                return Err(NetError::Serialization(format!(
+                    "PqNotesPage outputs {count} exceeds maximum {MAX_P2P_PQ_NOTES_PAGE}"
+                )));
+            }
+            let Some(end_leaf) = from_leaf.checked_add(count as u64) else {
+                return Err(NetError::Serialization(String::from(
+                    "PqNotesPage leaf range overflow",
+                )));
+            };
+            if count > 0 && end_leaf > total_outputs {
+                return Err(NetError::Serialization(String::from(
+                    "PqNotesPage end_leaf exceeds total_outputs",
+                )));
+            }
+            let mut outputs = Vec::with_capacity(count);
+            for idx in 0..count {
+                let leaf_u64 = r
+                    .read_u64()
+                    .map_err(|e| NetError::Serialization(e.to_string()))?;
+                let expected = from_leaf.saturating_add(idx as u64);
+                if leaf_u64 != expected {
+                    return Err(NetError::Serialization(String::from(
+                        "non-contiguous leaf_index in PqNotesPage",
+                    )));
+                }
+                let leaf_index = usize::try_from(leaf_u64)
+                    .map_err(|_| NetError::Serialization(String::from("leaf_index overflow")))?;
+                let output =
+                    read_pq_output(&mut r).map_err(|e| NetError::Serialization(e.to_string()))?;
+                output
+                    .verify_integrity()
+                    .map_err(|e| NetError::Serialization(e.to_string()))?;
+                outputs.push(IndexedPqOutput { leaf_index, output });
+            }
+            r.finish()
+                .map_err(|e| NetError::Serialization(e.to_string()))?;
+            Ok(WireMessage::PqNotesPage {
+                from_leaf,
+                total_outputs,
+                outputs,
+            })
         }
         _ => Err(NetError::Serialization(format!(
             "unknown binary WireMessage tag {tag}"

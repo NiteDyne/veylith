@@ -740,7 +740,7 @@ fn run_consensus(rng: &mut DeterministicRng) {
     let r2_parents: Vec<[u8; 32]> = dag
         .headers
         .iter()
-        .filter_map(|((r, _), h)| (*r == 2).then_some(h.digest()))
+        .filter_map(|((r, _), d)| (*r == 2).then_some(*d))
         .collect();
     let evil_header = make_dag_header(&validators[2], &schedules[2], 3, r2_parents, [0xEE; 32]);
     let evidence = dag
@@ -1321,16 +1321,14 @@ fn run_attacks(rng: &mut DeterministicRng) {
      -> Vec<([u8; 32], Vec<[u8; 32]>)> {
         let mut to_b: Vec<DagHeader> = a
             .dag
-            .headers
-            .iter()
-            .filter(|(k, _)| !b.dag.headers.contains_key(*k))
+            .canonical_headers()
+            .filter(|(k, _)| !b.dag.headers.contains_key(k))
             .map(|(_, h)| h.clone())
             .collect();
         let mut to_a: Vec<DagHeader> = b
             .dag
-            .headers
-            .iter()
-            .filter(|(k, _)| !a.dag.headers.contains_key(*k))
+            .canonical_headers()
+            .filter(|(k, _)| !a.dag.headers.contains_key(k))
             .map(|(_, h)| h.clone())
             .collect();
         let mut withheld_for_a = Vec::new();
@@ -1401,9 +1399,8 @@ fn run_attacks(rng: &mut DeterministicRng) {
                 }
                 let missing: Vec<DagHeader> = src
                     .dag
-                    .headers
-                    .iter()
-                    .filter(|(k, _)| !dst.dag.headers.contains_key(*k))
+                    .canonical_headers()
+                    .filter(|(k, _)| !dst.dag.headers.contains_key(k))
                     .map(|(_, h)| h.clone())
                     .collect();
                 if !missing.is_empty() {
@@ -1642,10 +1639,9 @@ fn run_attacks(rng: &mut DeterministicRng) {
     let root_before = r_node.ledger.accumulator.root();
     let sample_hdr = r_node
         .dag
-        .headers
-        .values()
+        .canonical_headers()
         .next()
-        .cloned()
+        .map(|(_, h)| h.clone())
         .expect("signed header");
     drop(r_node);
 

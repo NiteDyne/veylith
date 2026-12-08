@@ -230,8 +230,15 @@ pub struct WaveCertSummary {
 pub const CHECKPOINT_BUNDLE_VERSION: u32 = 1;
 /// Maximum serialized byte size permitted for `CheckpointSyncBundle` responses and imports (8 MiB).
 pub const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum committed PQ notes embedded inline in `CheckpointSyncBundle`; beyond this threshold
+/// checkpoints omit `snapshot.pq_committed_outputs` and commit to them via `pq_outputs_digest`.
+pub const CHECKPOINT_INLINE_PQ_OUTPUTS_CAP: usize = 32;
 /// Number of trailing DAG rounds retained in pruned frontier checkpoints (2 full 3-round waves).
 pub const CHECKPOINT_FRONTIER_ROUNDS: u64 = 6;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Authenticated chain summary included in `CheckpointSyncBundle`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +259,12 @@ pub struct CheckpointStateSummary {
     pub executed_anchor_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub epoch_participation: Vec<([u8; 32], u64)>,
+    #[serde(default)]
+    pub pq_output_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_fcmp_root: Option<[u64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_outputs_digest: Option<[u8; 32]>,
     #[serde(default)]
     pub last_wave_cert: Option<WaveCertSummary>,
 }
@@ -288,6 +301,8 @@ pub struct CheckpointSyncBundle {
     pub frontier_manifests: Vec<veylith_consensus::BatchManifestEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frontier_txs: Vec<veylith_ledger::VeyTx>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pq_outputs_detached: bool,
     pub bundle_digest: [u8; 32],
     #[serde(default)]
     pub attestations: Vec<CheckpointAttestation>,

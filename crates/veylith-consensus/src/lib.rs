@@ -656,7 +656,8 @@ pub struct VeyDag {
     pub epoch_rounds: u64,
     pub epoch_beacon: [u8; 32],
     pub committee: BTreeMap<[u8; 32], [u8; 32]>,
-    pub headers: BTreeMap<(u64, [u8; 32]), DagHeader>,
+    /// Canonical (first-admitted) header digest per `(round, author)` referencing `headers_by_digest`.
+    pub headers: BTreeMap<(u64, [u8; 32]), [u8; 32]>,
     pub headers_by_digest: BTreeMap<[u8; 32], DagHeader>,
     author_round_digests: BTreeMap<(u64, [u8; 32]), Vec<[u8; 32]>>,
     parent_ref_counts: HashMap<[u8; 32], usize>,
@@ -808,6 +809,19 @@ impl VeyDag {
     /// Iterates over all retained headers including capped equivocating variants.
     pub fn all_headers(&self) -> impl Iterator<Item = &DagHeader> {
         self.headers_by_digest.values()
+    }
+
+    /// Returns the canonical (first-admitted) header for `(round, author)` if present.
+    pub fn header_at(&self, round: u64, author: &[u8; 32]) -> Option<&DagHeader> {
+        let digest = self.headers.get(&(round, *author))?;
+        self.headers_by_digest.get(digest)
+    }
+
+    /// Iterates over canonical (first-admitted) headers keyed by `(round, author)`.
+    pub fn canonical_headers(&self) -> impl Iterator<Item = ((u64, [u8; 32]), &DagHeader)> {
+        self.headers
+            .iter()
+            .filter_map(|(key, digest)| self.headers_by_digest.get(digest).map(|hdr| (*key, hdr)))
     }
 
     fn prune_illegal_needed_parent_refs(
@@ -1012,21 +1026,21 @@ impl VeyDag {
                 // Even if parents are missing, a valid second signature for (round, author) is
                 // cryptographic equivocation proof: record the equivocator and emit SlashEvidence
                 // immediately without admitting the orphan header into the DAG.
-                if let Some(existing) = self
+                if let Some(&existing_digest) = self
                     .headers
                     .get(&(header.round, header.author_burn_commitment))
-                    .cloned()
                 {
-                    let existing_digest = existing.digest();
                     if existing_digest != digest {
-                        self.known_equivocators
-                            .insert(header.author_burn_commitment);
-                        return Ok(Some(Self::build_slash_evidence(
-                            &existing,
-                            &header,
-                            existing_digest,
-                            digest,
-                        )));
+                        if let Some(existing) = self.headers_by_digest.get(&existing_digest) {
+                            self.known_equivocators
+                                .insert(header.author_burn_commitment);
+                            return Ok(Some(Self::build_slash_evidence(
+                                existing,
+                                &header,
+                                existing_digest,
+                                digest,
+                            )));
+                        }
                     }
                 }
                 return Err(ConsensusError::InvalidParent);
@@ -1041,9 +1055,11 @@ impl VeyDag {
         self.prune_illegal_needed_parent_refs(header.round, header.author_burn_commitment, digest);
 
         let key = (header.round, header.author_burn_commitment);
-        if let Some(existing) = self.headers.get(&key).cloned() {
-            let existing_digest = existing.digest();
+        if let Some(&existing_digest) = self.headers.get(&key) {
             if existing_digest != digest {
+                let Some(existing) = self.headers_by_digest.get(&existing_digest).cloned() else {
+                    return Err(ConsensusError::InvalidParent);
+                };
                 self.known_equivocators
                     .insert(header.author_burn_commitment);
                 let stored_len = self.author_round_digests.get(&key).map_or(1, Vec::len);
@@ -1111,8 +1127,8 @@ impl VeyDag {
         }
         self.max_admitted_round = self.max_admitted_round.max(header.round);
         self.needed_parents_by_ref.remove(&key);
-        self.headers_by_digest.insert(digest, header.clone());
-        self.headers.insert(key, header);
+        self.headers.insert(key, digest);
+        self.headers_by_digest.insert(digest, header);
         self.author_round_digests.insert(key, vec![digest]);
         self.try_commit_anchors();
         Ok(None)
@@ -1420,9 +1436,8 @@ mod tests {
 
         // Validator 0 double-signs at round 2 -> immediate SlashEvidence emitted and burned on ledger.
         let r1_parents: Vec<[u8; 32]> = dag
-            .headers
-            .iter()
-            .filter_map(|((r, _), h)| (*r == 1).then_some(h.digest()))
+            .canonical_headers()
+            .filter_map(|((r, _), h)| (r == 1).then_some(h.digest()))
             .collect();
         let evil = make_header(&vals[0], &schedules[0], 2, r1_parents, [99u8; 32]);
         let evidence = dag

@@ -1303,12 +1303,12 @@ impl SimCluster {
                 self.dag
                     .headers
                     .iter()
-                    .filter_map(|((r, author), hdr)| {
+                    .filter_map(|((r, author), digest)| {
                         if *r != target_round - 1 {
                             return None;
                         }
                         let author_idx = self.validator_idx_by_id.get(author).copied()?;
-                        (self.partition_group(author_idx) == group).then_some(hdr.digest())
+                        (self.partition_group(author_idx) == group).then_some(*digest)
                     })
                     .collect()
             };
@@ -1922,7 +1922,7 @@ impl SimCluster {
             self.dag
                 .headers
                 .iter()
-                .filter_map(|((r, _), h)| (*r == target_round - 1).then_some(h.digest()))
+                .filter_map(|((r, _), d)| (*r == target_round - 1).then_some(*d))
                 .take(quorum)
                 .collect()
         };

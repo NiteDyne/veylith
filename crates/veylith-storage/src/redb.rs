@@ -42,6 +42,8 @@ pub(crate) const REDB_ANTI_EQUIVOCATION: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("anti_equivocation");
 pub(crate) const REDB_CONSENSUS_META: TableDefinition<&str, &[u8]> =
     TableDefinition::new("consensus_meta");
+/// Bounded in-process `redb` page cache (`64 MiB`), replacing the `1 GiB` library default.
+pub const REDB_PAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -518,7 +520,10 @@ impl RedbLedgerStore {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
         let db_path = dir.join(REDB_FILE_NAME);
-        let db = Database::create(&db_path).map_err(map_redb_err)?;
+        let db = Database::builder()
+            .set_cache_size(REDB_PAGE_CACHE_BYTES)
+            .create(&db_path)
+            .map_err(map_redb_err)?;
         {
             let write_txn = db.begin_write().map_err(map_redb_err)?;
             {

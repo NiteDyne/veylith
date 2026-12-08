@@ -2009,10 +2009,8 @@ fn multi_operator_conflicting_double_spend_converges_identically_via_dag_order()
         let g = nodes[idx].read().unwrap();
         let hdrs: Vec<_> = g
             .dag
-            .headers
-            .values()
-            .filter(|h| h.round >= r_before)
-            .cloned()
+            .canonical_headers()
+            .filter_map(|((r, _), h)| (r >= r_before).then_some(h.clone()))
             .collect();
         let (mans, txs) = g.uncommitted_manifests_and_txs();
         replay_batches.push((idx, hdrs, mans, txs));
@@ -3353,8 +3351,8 @@ fn multi_operator_p2p_equivocation_relays_slash_tx_and_converges() {
                 .unwrap()
                 .dag
                 .headers
-                .values()
-                .filter(|h| h.round == 0)
+                .keys()
+                .filter(|(hr, _)| *hr == 0)
                 .count()
                 >= 4
         }) {
@@ -3367,7 +3365,7 @@ fn multi_operator_p2p_equivocation_relays_slash_tx_and_converges() {
         .enumerate()
         .map(|(i, n)| {
             let g = n.read().unwrap();
-            let r0_cnt = g.dag.headers.values().filter(|h| h.round == 0).count();
+            let r0_cnt = g.dag.headers.keys().filter(|(hr, _)| *hr == 0).count();
             (
                 i,
                 r0_cnt,
@@ -3383,8 +3381,8 @@ fn multi_operator_p2p_equivocation_relays_slash_tx_and_converges() {
                 .unwrap()
                 .dag
                 .headers
-                .values()
-                .filter(|h| h.round == 0)
+                .keys()
+                .filter(|(hr, _)| *hr == 0)
                 .count()
                 >= 4
         }),
@@ -5597,9 +5595,8 @@ fn checkpoint_attestation_stale_round_eviction_and_lagging_peer_header_catchup()
         all_slot_ref.advance_round(&[]).expect("advance ref round");
         let round_hdrs: Vec<_> = all_slot_ref
             .dag
-            .headers
-            .iter()
-            .filter_map(|((hr, _), h)| (*hr == r).then_some(h.clone()))
+            .canonical_headers()
+            .filter_map(|((hr, _), h)| (hr == r).then_some(h.clone()))
             .collect();
         let _ = node0.apply_remote_headers(round_hdrs);
         let _ = node0.collect_local_checkpoint_attestations();
@@ -5666,9 +5663,8 @@ fn checkpoint_attestation_stale_round_eviction_and_lagging_peer_header_catchup()
             .expect("advance 3-val round");
         let round_hdrs: Vec<_> = three_val_ref
             .dag
-            .headers
-            .iter()
-            .filter_map(|((hr, _), h)| (*hr == r).then_some(h.clone()))
+            .canonical_headers()
+            .filter_map(|((hr, _), h)| (hr == r).then_some(h.clone()))
             .collect();
         let _ = peer1.apply_remote_headers(round_hdrs);
     }
@@ -6569,4 +6565,287 @@ fn frontier_checkpoint_sync_mid_epoch_settles_identical_epoch_rewards_at_rollove
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recent_applied_txs_enforces_byte_budget_cap_under_stark_flood() {
+    use veylith_prover::{NoteV2PublicInputs, NoteV2TransferProof};
+
+    let mut engine = NodeEngine::new(9001).expect("devnet engine");
+    let oversized_proof = NoteV2TransferProof {
+        public_inputs: NoteV2PublicInputs {
+            fcmp_root: [1u64; 4],
+            init_nf_digest: [0u64; 4],
+            final_nf_digest: [0u64; 4],
+            init_out_digest: [0u64; 4],
+            final_out_digest: [0u64; 4],
+            transparent_in_motes: 0,
+            transparent_out_motes: 0,
+            fee_motes: 10_000,
+            spend_count: 1,
+            output_count: 1,
+            tx_binding_digest: [0u64; 4],
+            trace_rows: 256,
+        },
+        nullifiers: vec![[2u64; 4]],
+        output_commitments: vec![[3u64; 4]],
+        proof_json: vec![b'a'; 900 * 1024],
+    };
+    let stark_tx = VeyTx::PqShielded {
+        anchor_root: [1u64; 4],
+        outputs: Vec::new(),
+        fee_motes: 10_000,
+        proof: Box::new(oversized_proof),
+    };
+    let one_bytes = stark_tx.approx_heap_bytes();
+    assert!(one_bytes >= 900 * 1024);
+
+    for i in 0u16..64 {
+        let mut digest = [0u8; 32];
+        digest[..2].copy_from_slice(&i.to_le_bytes());
+        engine.record_recent_applied_tx(digest, stark_tx.clone());
+        let (cnt, bytes) = engine.recent_applied_tx_stats();
+        assert!(
+            bytes <= crate::engine::MAX_RECENT_APPLIED_TX_BYTES,
+            "byte budget exceeded at i={i}: {bytes}"
+        );
+        assert!(cnt <= crate::engine::MAX_RECENT_APPLIED_TXS);
+    }
+    let (final_cnt, final_bytes) = engine.recent_applied_tx_stats();
+    assert!(
+        final_cnt < 64,
+        "byte cap must evict STARK txs well before 256-count cap (got {final_cnt})"
+    );
+    assert!(final_bytes <= crate::engine::MAX_RECENT_APPLIED_TX_BYTES);
+    assert!(final_bytes >= 30 * 1024 * 1024);
+}
+
+#[test]
+fn detached_pq_checkpoint_stays_compact_rejects_tampered_notes_and_syncs_observer_over_p2p() {
+    use veylith_crypto::pq_kem::HybridKemKeypair;
+    use veylith_crypto::{
+        DeterministicRng, EncryptedMemo, TrapdoorValidatorKey, MEMO_PLAINTEXT_LEN,
+    };
+    use veylith_ledger::{IndexedPqOutput, PqShieldedOutput};
+
+    let mut rng = DeterministicRng::from_seed(14_401);
+    let cl_vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<veylith_crypto::MlDsa65Keypair> = (0..4usize)
+        .map(|i| {
+            let mut s = [0u8; 32];
+            s[0] = (i as u8) + 121;
+            s[31] = 0xE1;
+            veylith_crypto::MlDsa65Keypair::from_seed(&s).expect("pq val")
+        })
+        .collect();
+    let faucet_kp = veylith_crypto::MlDsa65Keypair::from_seed(&[0xE2; 32]).expect("faucet");
+    let dcfg = veylith_net::DandelionConfig {
+        fluff_prob_bps: 10_000,
+        ..veylith_net::DandelionConfig::default()
+    };
+    let p2p_val = Arc::new(
+        veylith_net::P2pNode::spawn("127.0.0.1:0", 14_410, 1, dcfg, Vec::new()).expect("val p2p"),
+    );
+    p2p_val.enable_pq_only_mode();
+
+    let mut eng_val = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 14_401,
+            mode: NodeMode::Testnet,
+            enable_faucet: true,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: Some(128),
+        },
+        None,
+        cl_vals,
+        pq_vals.clone(),
+        None,
+        Some(faucet_kp.clone()),
+        None,
+        true,
+    )
+    .expect("boot pq validator");
+    eng_val.attach_p2p(Arc::clone(&p2p_val));
+
+    // Populate 40 valid PQ shielded notes (> CHECKPOINT_INLINE_PQ_OUTPUTS_CAP = 32)
+    // preserving exact turnstile conservation via LedgerState::from_snapshot.
+    let kem = HybridKemKeypair::generate(&mut rng).expect("kem");
+    let kem_pk = kem.public_key();
+    let (_, sample_ct) = kem_pk.encapsulate(&mut rng).expect("encapsulate");
+    let mut snap = eng_val.ledger.to_snapshot();
+    let mut tree = veylith_prover::FcmpTree::default();
+    let mut roots = vec![tree.root()];
+    let note_count = CHECKPOINT_INLINE_PQ_OUTPUTS_CAP + 8;
+    for i in 0..note_count {
+        let cm = [i as u64 + 100, 11, 22, 33];
+        tree.append(cm).expect("append cm");
+        roots.push(tree.root());
+        snap.pq_committed_outputs.push(IndexedPqOutput {
+            leaf_index: i,
+            output: PqShieldedOutput {
+                note_commitment: cm,
+                kem_ct: sample_ct.clone(),
+                memo: EncryptedMemo {
+                    ciphertext: vec![(i & 0xFF) as u8; MEMO_PLAINTEXT_LEN],
+                    tag: [0x3Cu8; 32],
+                },
+            },
+        });
+    }
+    let shield_total = (note_count as u64) * veylith_ledger::MOTES_PER_VYLT;
+    let faucet_acct = snap
+        .transparent_accounts
+        .iter_mut()
+        .find(|(id, _)| *id == faucet_kp.account_id())
+        .expect("faucet account present");
+    faucet_acct.1.balance_motes -= shield_total;
+    snap.pq_shielded_pool_motes += shield_total;
+    snap.valid_fcmp_roots = roots;
+    eng_val.ledger = veylith_ledger::LedgerState::from_snapshot(snap).expect("valid 40-note snap");
+
+    // Advance past DELTA_PULL_MAX_ROUND_GAP so P2P pull-sync serves a detached CheckpointBundle.
+    for _ in 0..16 {
+        eng_val.advance_round(&[]).expect("advance round");
+    }
+    let target_round = eng_val.next_round;
+    let expected_root = eng_val.ledger.pq_note_tree.root();
+    let all_pq_outputs = eng_val.ledger.pq_committed_outputs.clone();
+
+    let detached = eng_val
+        .export_checkpoint_bundle()
+        .expect("export detached bundle");
+    assert!(
+        detached.pq_outputs_detached,
+        "checkpoint with > {CHECKPOINT_INLINE_PQ_OUTPUTS_CAP} PQ notes must detach outputs"
+    );
+    assert!(detached.snapshot.pq_committed_outputs.is_empty());
+    assert_eq!(detached.summary.pq_output_count, note_count);
+    assert_eq!(detached.summary.pq_fcmp_root, Some(expected_root));
+    assert_eq!(
+        detached.summary.pq_outputs_digest,
+        Some(veylith_ledger::compute_pq_outputs_digest(&all_pq_outputs))
+    );
+    let detached_bytes = serde_json::to_vec(&detached).unwrap().len();
+    let inline_notes_bytes = serde_json::to_vec(&all_pq_outputs).unwrap().len();
+    assert!(
+        inline_notes_bytes > 100_000,
+        "expected > 100 KB of omitted PQ note payloads, got {inline_notes_bytes} B"
+    );
+    assert!(
+        detached_bytes < 512 * 1024,
+        "detached checkpoint must stay compact (< 512 KiB), got {detached_bytes} B"
+    );
+
+    let genesis_committee: Vec<veylith_consensus::EpochValidator> = pq_vals
+        .iter()
+        .map(|kp| veylith_consensus::EpochValidator {
+            burn_commitment: kp.validator_id(),
+            epoch_slope_root: kp.public_key().pk_commitment(),
+        })
+        .collect();
+    let make_obs = || {
+        NodeEngine::new_pq_observer(
+            NodeConfig {
+                seed: 14_499,
+                mode: NodeMode::Testnet,
+                enable_faucet: false,
+                faucet_cooldown_secs: 0,
+                max_faucet_vylt: 100,
+                validator_slots: Some(Vec::new()),
+                epoch_rounds: Some(128),
+            },
+            None,
+            genesis_committee.clone(),
+            Some(faucet_kp.account_id()),
+        )
+        .expect("boot observer")
+    };
+
+    // 1. Pre-fetch quorum gate must reject sub-quorum / forged detached bundles before fetching notes.
+    let mut forged = detached.clone();
+    forged.attestations.clear();
+    let mut check_obs = make_obs();
+    assert!(
+        check_obs
+            .verify_checkpoint_quorum_for_detached_fetch(&forged)
+            .is_err(),
+        "sub-quorum detached checkpoint must be rejected before note fetch"
+    );
+    assert!(check_obs
+        .verify_checkpoint_quorum_for_detached_fetch(&detached)
+        .is_ok());
+
+    // 2. Direct import with missing or truncated PQ notes must fail.
+    assert!(check_obs
+        .import_verified_checkpoint(detached.clone())
+        .is_err());
+    assert!(check_obs
+        .import_verified_checkpoint_with_pq_outputs(
+            detached.clone(),
+            all_pq_outputs[..note_count - 1].to_vec(),
+        )
+        .is_err());
+
+    // 3. Flipping a single memo byte (leaving note_commitment & pq_fcmp_root identical!) must fail.
+    let mut tampered_memo = all_pq_outputs.clone();
+    tampered_memo[7].output.memo.ciphertext[0] ^= 0x01;
+    assert!(
+        check_obs
+            .import_verified_checkpoint_with_pq_outputs(detached.clone(), tampered_memo)
+            .is_err(),
+        "tampered memo ciphertext must be rejected by attested pq_outputs_digest"
+    );
+
+    // 4. Authentic detached import succeeds identically.
+    check_obs
+        .import_verified_checkpoint_with_pq_outputs(detached, all_pq_outputs.clone())
+        .expect("authentic detached checkpoint import");
+    assert_eq!(check_obs.ledger.pq_committed_outputs, all_pq_outputs);
+    assert_eq!(check_obs.ledger.pq_note_tree.root(), expected_root);
+
+    // 5. End-to-end live P2P observer pull-sync across detached checkpoint + paginated PqNotesPage.
+    let val_arc = Arc::new(RwLock::new(eng_val));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let h_val = spawn_p2p_sync_loop(Arc::clone(&val_arc), Arc::clone(&shutdown));
+
+    let p2p_obs = Arc::new(
+        veylith_net::P2pNode::spawn("127.0.0.1:0", 14_411, 1, dcfg, vec![p2p_val.local_addr()])
+            .expect("obs p2p"),
+    );
+    p2p_obs.enable_pq_only_mode();
+    p2p_obs
+        .pin_tcp_peer(p2p_val.local_addr(), p2p_val.tcp_peer_pin())
+        .expect("pin val on obs");
+    let mut live_obs = make_obs();
+    live_obs.attach_p2p(Arc::clone(&p2p_obs));
+    let obs_arc = Arc::new(RwLock::new(live_obs));
+    let h_obs = spawn_p2p_sync_loop(Arc::clone(&obs_arc), Arc::clone(&shutdown));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut synced = false;
+    while Instant::now() < deadline {
+        let g = obs_arc.read().unwrap();
+        if g.next_round >= target_round
+            && g.ledger.pq_committed_outputs.len() == note_count
+            && g.ledger.pq_note_tree.root() == expected_root
+            && g.ledger.pq_shielded_pool_motes == shield_total
+        {
+            synced = true;
+            break;
+        }
+        drop(g);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    shutdown.store(true, Ordering::Release);
+    let _ = h_obs.join();
+    let _ = h_val.join();
+    assert!(
+        synced,
+        "observer must hydrate detached PQ checkpoint via P2P paginated PqNotesPage"
+    );
 }
