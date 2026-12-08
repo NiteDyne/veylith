@@ -2016,3 +2016,124 @@ fn compact_66_char_pq_address_register_bulk_resolve_and_forged_directory_rejecti
     assert!(err.contains("forged PQ address bundle"), "got: {err}");
     let _ = srv.join();
 }
+
+#[test]
+fn cex_pq_hd_derive_child_offline_sign_and_pq_disclosure_e2e() {
+    use veylith_crypto::MlDsa65Keypair;
+
+    let mut rng = DeterministicRng::from_seed(9_601);
+    let mut store = WalletStore::default();
+    store.create_wallet(&mut rng, "treasury").expect("treasury");
+    store.create_wallet(&mut rng, "hot").expect("hot");
+
+    let treasury_pq = store
+        .get_entry("treasury")
+        .unwrap()
+        .pq_signing_keypair()
+        .unwrap();
+    let hot_entry = store.get_entry("hot").unwrap();
+    let hot_master_seed = hot_entry.pq_signing_keypair().unwrap().to_seed();
+    let user_deposit_kp = MlDsa65Keypair::derive_child(&hot_master_seed, 42).expect("child 42");
+    let sweep_target_kp = MlDsa65Keypair::derive_child(&hot_master_seed, 0).expect("child 0");
+
+    let validators: Vec<veylith_crypto::TrapdoorValidatorKey> = (0..4)
+        .map(|_| veylith_crypto::TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_validators: Vec<MlDsa65Keypair> =
+        (0..4).map(|_| MlDsa65Keypair::generate(&mut rng)).collect();
+    let node_engine = NodeEngine::new_with_store_and_faucet_pq(
+        veylith_node::NodeConfig {
+            seed: 9_601,
+            mode: veylith_node::NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: Some(64),
+        },
+        None,
+        validators,
+        pq_validators,
+        None,
+        Some(treasury_pq.account_id()),
+        true,
+    )
+    .expect("boot PQ node");
+
+    let engine = Arc::new(RwLock::new(node_engine));
+    let (addr, _handle) = spawn_http_server("127.0.0.1:0", engine).expect("bind server");
+    let client = RpcClient::new(addr.to_string());
+
+    // 1. Deposit into derived child #42 with exchange memo_tag.
+    let fee = DEFAULT_FEE_MOTES;
+    let dep_amount = 5 * MOTES_PER_VYLT;
+    let dep_tx = build_pq_transparent_tx_offline(
+        &mut rng,
+        &treasury_pq,
+        0,
+        user_deposit_kp.account_id(),
+        dep_amount,
+        fee,
+        Some(900_042),
+    )
+    .expect("offline deposit tx");
+    client.submit_tx(&dep_tx).expect("submit deposit");
+
+    let dep_acct = client
+        .fetch_transparent_account(&user_deposit_kp.public_key().transparent_address())
+        .expect("fetch deposit acct");
+    assert_eq!(dep_acct.balance_motes, dep_amount);
+    assert_eq!(dep_acct.nonce, 0);
+
+    // 2. Sweep from derived child #42 to cold/hot vault child #0 using air-gapped offline signing.
+    let sweep_amount = dep_amount - fee;
+    let sweep_tx = build_pq_transparent_tx_offline(
+        &mut rng,
+        &user_deposit_kp,
+        dep_acct.nonce,
+        sweep_target_kp.account_id(),
+        sweep_amount,
+        fee,
+        Some(1),
+    )
+    .expect("offline sweep tx");
+    client.submit_tx(&sweep_tx).expect("submit sweep");
+
+    let vault_acct = client
+        .fetch_transparent_account(&sweep_target_kp.public_key().transparent_address())
+        .expect("fetch vault acct");
+    assert_eq!(vault_acct.balance_motes, sweep_amount);
+
+    // 3. Shield a PQ note to `hot`, create a scoped PQ disclosure opening, and verify via RPC.
+    let shield_amount = 3 * MOTES_PER_VYLT;
+    let hot_owner_pk = hot_entry.pq_note_owner_pk().unwrap();
+    let hot_kem_pk = hot_entry
+        .to_keypair()
+        .unwrap()
+        .hybrid_kem_public_key()
+        .expect("hot kem pk");
+    let shield_tx = build_pq_shield_tx(
+        &mut rng,
+        &client,
+        &treasury_pq,
+        hot_owner_pk,
+        &hot_kem_pk,
+        shield_amount,
+        fee,
+        "audit-proof",
+    )
+    .expect("pq shield");
+    client.submit_tx(&shield_tx).expect("submit pq shield");
+
+    let opening = create_pq_disclosure(&client, hot_entry, 0).expect("create pq disclosure");
+    let verified = verify_pq_disclosure_via_node(&client, &opening).expect("verify pq disclosure");
+    assert!(verified.verified);
+    assert_eq!(verified.value_motes, shield_amount);
+    assert_eq!(verified.owner_pk, hot_owner_pk);
+
+    let mut bad_opening = opening;
+    bad_opening.value_motes += 1;
+    let rejected =
+        verify_pq_disclosure_via_node(&client, &bad_opening).expect("verify tampered disclosure");
+    assert!(!rejected.verified);
+}

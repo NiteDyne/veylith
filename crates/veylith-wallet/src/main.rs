@@ -7,15 +7,18 @@ use std::process::ExitCode;
 
 use rand_core::OsRng;
 use veylith_crypto::{
-    encode_hex, format_stealth_address, AddressNetwork, AssetId, ParsedAddress,
+    encode_hex, format_stealth_address, AddressNetwork, AssetId, MlDsa65Keypair, ParsedAddress,
     PaymentDisclosureProof, PaymentUri,
 };
+use veylith_node::VerifyPqDisclosureRequest;
 use veylith_wallet::{
     build_local_accumulator, build_pq_shield_tx, build_pq_shielded_tx, build_pq_transparent_tx,
-    build_pq_unshield_tx, build_preferred_private_send_tx, build_register_pq_address_tx,
-    build_shield_from_public_tx, build_transparent_send_tx, build_unshield_tx, create_disclosure,
-    format_vylt, parse_vylt_motes, scan_notes, scan_pq_notes, shield_to_address_motes,
-    turnstile_privacy_warnings, verify_disclosure_via_node, RpcClient, TurnstileFlow, WalletStore,
+    build_pq_transparent_tx_offline, build_pq_unshield_tx, build_preferred_private_send_tx,
+    build_register_pq_address_tx, build_shield_from_public_tx, build_transparent_send_tx,
+    build_unshield_tx, create_disclosure, create_pq_disclosure, format_vylt, parse_vylt_motes,
+    scan_notes, scan_pq_notes, shield_to_address_motes, turnstile_privacy_warnings,
+    verify_disclosure_via_node, verify_pq_disclosure_via_node, RpcClient, TurnstileFlow,
+    WalletStore,
 };
 use zeroize::Zeroizing;
 
@@ -46,6 +49,9 @@ fn print_usage() {
          \tshort-address --name <label>\n\
          \tregister-pq-address --name <label>\n\
          \tpublic-address --name <label>\n\
+         \tderive-child --name <label> --index <u32> [--testnet]\n\
+         \tsign-public-offline --from <label> [--child-index <u32>] --to <label|VYLTP...> --amount <vylt> --nonce <u64> --fee <vylt> [--memo-tag <u64>] [--out <file>]\n\
+         \tbroadcast-raw --tx <file>\n\
          \tpayment-uri --name <label> [--public] [--testnet] [--amount <vylt>] [--memo-tag <u64>]\n\
          \tpublic-balance (--name <label> | --address <VYLTP...>)\n\
          \tfaucet --to <label|addr> [--amount <vylt>]\n\
@@ -224,7 +230,13 @@ fn run_cli() -> Result<(), String> {
         && !client.is_transport_encrypted()
         && !matches!(
             cmd.as_str(),
-            "keygen" | "address" | "short-address" | "public-address" | "payment-uri"
+            "keygen"
+                | "address"
+                | "short-address"
+                | "public-address"
+                | "derive-child"
+                | "sign-public-offline"
+                | "payment-uri"
         )
     {
         eprintln!(
@@ -763,39 +775,153 @@ fn run_cli() -> Result<(), String> {
                 resp.tx_digest
             );
         }
+        "derive-child" => {
+            let name = take_flag_value(&mut args, "--name")?;
+            let idx_raw = take_flag_value(&mut args, "--index")?;
+            let index = idx_raw
+                .parse::<u32>()
+                .map_err(|_| format!("invalid --index '{idx_raw}': expected u32"))?;
+            let testnet = take_bool_flag(&mut args, "--testnet");
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let entry = store.get_entry(&name)?;
+            let master_seed = entry.pq_signing_keypair()?.to_seed();
+            let child = MlDsa65Keypair::derive_child(&master_seed, index)
+                .map_err(|e| format!("ML-DSA-65 child derivation failed: {e}"))?;
+            let net = if testnet {
+                AddressNetwork::Testnet
+            } else {
+                AddressNetwork::Mainnet
+            };
+            println!(
+                "child #{index} | address={} | account_id={}",
+                child.public_key().transparent_address_for_network(net),
+                encode_hex(&child.account_id())
+            );
+        }
+        "sign-public-offline" => {
+            let from = take_flag_value(&mut args, "--from")?;
+            let child_idx = match take_opt_flag(&mut args, "--child-index")? {
+                Some(raw) => Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --child-index '{raw}': expected u32"))?,
+                ),
+                None => None,
+            };
+            let to = take_flag_value(&mut args, "--to")?;
+            let amount_motes = parse_vylt_motes(&take_flag_value(&mut args, "--amount")?)?;
+            let nonce_raw = take_flag_value(&mut args, "--nonce")?;
+            let nonce = nonce_raw
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --nonce '{nonce_raw}': expected u64"))?;
+            let fee_motes = parse_vylt_motes(&take_flag_value(&mut args, "--fee")?)?;
+            let memo_tag = match take_opt_flag(&mut args, "--memo-tag")? {
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --memo-tag '{raw}': expected u64"))?,
+                ),
+                None => None,
+            };
+            let out_file = take_opt_flag(&mut args, "--out")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let entry = store.get_entry(&from)?;
+            let sender = if let Some(idx) = child_idx {
+                let master_seed = entry.pq_signing_keypair()?.to_seed();
+                MlDsa65Keypair::derive_child(&master_seed, idx)
+                    .map_err(|e| format!("ML-DSA-65 child derivation failed: {e}"))?
+            } else {
+                entry.pq_signing_keypair()?
+            };
+            let to_pubkey = store.resolve_pq_transparent_pubkey(&to)?;
+            let tx = build_pq_transparent_tx_offline(
+                &mut OsRng,
+                &sender,
+                nonce,
+                to_pubkey,
+                amount_motes,
+                fee_motes,
+                memo_tag,
+            )?;
+            let json = serde_json::to_string_pretty(&tx)
+                .map_err(|e| format!("failed serializing offline tx: {e}"))?;
+            if let Some(path) = out_file {
+                write_restricted_file(&path, json.as_bytes())?;
+                println!(
+                    "Signed offline PqTransparent tx (nonce={nonce}, amount={}) -> {path}",
+                    format_vylt(amount_motes)
+                );
+            } else {
+                println!("{json}");
+            }
+        }
+        "broadcast-raw" => {
+            let tx_file = take_flag_value(&mut args, "--tx")?;
+            if !args.is_empty() {
+                return Err(format!("unexpected arguments: {}", args.join(" ")));
+            }
+            let meta = fs::metadata(&tx_file)
+                .map_err(|e| format!("failed reading tx file metadata '{tx_file}': {e}"))?;
+            if meta.len() > 2 * 1024 * 1024 {
+                return Err(format!("tx file '{tx_file}' exceeds 2 MiB limit"));
+            }
+            let raw = fs::read_to_string(&tx_file)
+                .map_err(|e| format!("failed reading tx file '{tx_file}': {e}"))?;
+            let tx: veylith_ledger::VeyTx =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid VeyTx JSON: {e}"))?;
+            let resp = client.submit_tx(&tx)?;
+            println!(
+                "Broadcast raw tx -> epoch {} round {} (tx {})",
+                resp.epoch, resp.committed_round, resp.tx_digest
+            );
+        }
         "disclose" => {
             let name = take_flag_value(&mut args, "--name")?;
             let leaf_raw = take_flag_value(&mut args, "--leaf")?;
             let leaf_index = leaf_raw
                 .parse::<usize>()
                 .map_err(|_| format!("invalid --leaf '{leaf_raw}': expected usize"))?;
-            let auditor = take_flag_value(&mut args, "--auditor")?;
+            let auditor = take_opt_flag(&mut args, "--auditor")?;
             let out_file = take_opt_flag(&mut args, "--out")?;
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
             }
             if use_pq(&client)? {
-                return Err(String::from(
-                    "classical DLEQ payment disclosures do not apply to VeyNote v2 PQ notes",
-                ));
-            }
-            let owner = store.get_keypair(&name)?;
-            let proof = create_disclosure(&mut OsRng, &client, &owner, leaf_index, &auditor)?;
-            let json = serde_json::to_string_pretty(&proof)
-                .map_err(|e| format!("failed serializing proof: {e}"))?;
-            if let Some(path) = out_file {
-                write_restricted_file(&path, json.as_bytes())?;
-                println!("Wrote scoped payment disclosure proof for leaf #{leaf_index} to {path}");
+                let entry = store.get_entry(&name)?;
+                let opening = create_pq_disclosure(&client, entry, leaf_index)?;
+                let json = serde_json::to_string_pretty(&opening)
+                    .map_err(|e| format!("failed serializing PQ disclosure: {e}"))?;
+                if let Some(path) = out_file {
+                    write_restricted_file(&path, json.as_bytes())?;
+                    println!(
+                        "Wrote scoped PQ payment disclosure opening for leaf #{leaf_index} to {path}"
+                    );
+                } else {
+                    println!("{json}");
+                }
             } else {
-                println!("{json}");
+                let auditor = auditor.ok_or_else(|| {
+                    String::from("missing --auditor <text> for classical disclosure")
+                })?;
+                let owner = store.get_keypair(&name)?;
+                let proof = create_disclosure(&mut OsRng, &client, &owner, leaf_index, &auditor)?;
+                let json = serde_json::to_string_pretty(&proof)
+                    .map_err(|e| format!("failed serializing proof: {e}"))?;
+                if let Some(path) = out_file {
+                    write_restricted_file(&path, json.as_bytes())?;
+                    println!(
+                        "Wrote scoped payment disclosure proof for leaf #{leaf_index} to {path}"
+                    );
+                } else {
+                    println!("{json}");
+                }
             }
         }
         "verify-disclosure" => {
-            let leaf_raw = take_flag_value(&mut args, "--leaf")?;
-            let leaf_index = leaf_raw
-                .parse::<usize>()
-                .map_err(|_| format!("invalid --leaf '{leaf_raw}': expected usize"))?;
-            let auditor = take_flag_value(&mut args, "--auditor")?;
+            let leaf_opt = take_opt_flag(&mut args, "--leaf")?;
+            let auditor_opt = take_opt_flag(&mut args, "--auditor")?;
             let proof_file = take_flag_value(&mut args, "--proof")?;
             if !args.is_empty() {
                 return Err(format!("unexpected arguments: {}", args.join(" ")));
@@ -809,20 +935,46 @@ fn run_cli() -> Result<(), String> {
             }
             let raw = fs::read_to_string(&proof_file)
                 .map_err(|e| format!("failed reading proof file '{proof_file}': {e}"))?;
-            let proof: PaymentDisclosureProof = serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid disclosure proof JSON: {e}"))?;
-            let resp = verify_disclosure_via_node(&client, leaf_index, &auditor, &proof)?;
-            println!(
-                "Disclosure verified={} | leaf #{} | amount={} | recipient_address={} | recipient_view_pk={} | recipient_spend_pk={}",
-                resp.verified,
-                resp.leaf_index,
-                format_vylt(resp.amount_motes),
-                resp.recipient_address,
-                resp.recipient_view_pk,
-                resp.recipient_spend_pk
-            );
-            if !resp.verified {
-                return Err(String::from("disclosure proof verification failed"));
+            if let Ok(mut pq_req) = serde_json::from_str::<VerifyPqDisclosureRequest>(&raw) {
+                if let Some(leaf_raw) = leaf_opt {
+                    pq_req.leaf_index = leaf_raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --leaf '{leaf_raw}': expected usize"))?;
+                }
+                let resp = verify_pq_disclosure_via_node(&client, &pq_req)?;
+                println!(
+                    "PQ Disclosure verified={} | leaf #{} | amount={} | owner_pk={:?}",
+                    resp.verified,
+                    resp.leaf_index,
+                    format_vylt(resp.value_motes),
+                    resp.owner_pk
+                );
+                if !resp.verified {
+                    return Err(String::from("PQ disclosure verification failed"));
+                }
+            } else {
+                let leaf_raw = leaf_opt
+                    .ok_or_else(|| String::from("missing --leaf <index> for classical proof"))?;
+                let leaf_index = leaf_raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --leaf '{leaf_raw}': expected usize"))?;
+                let auditor = auditor_opt
+                    .ok_or_else(|| String::from("missing --auditor <text> for classical proof"))?;
+                let proof: PaymentDisclosureProof = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid disclosure proof JSON: {e}"))?;
+                let resp = verify_disclosure_via_node(&client, leaf_index, &auditor, &proof)?;
+                println!(
+                    "Disclosure verified={} | leaf #{} | amount={} | recipient_address={} | recipient_view_pk={} | recipient_spend_pk={}",
+                    resp.verified,
+                    resp.leaf_index,
+                    format_vylt(resp.amount_motes),
+                    resp.recipient_address,
+                    resp.recipient_view_pk,
+                    resp.recipient_spend_pk
+                );
+                if !resp.verified {
+                    return Err(String::from("disclosure proof verification failed"));
+                }
             }
         }
         other => return Err(format!("unknown command '{other}'")),

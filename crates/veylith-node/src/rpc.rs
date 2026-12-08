@@ -14,7 +14,7 @@ use crate::engine::{NodeEngine, PendingGossipBatch};
 use crate::http;
 use crate::types::{
     DemoDiscloseRequest, DemoSendRequest, DemoShieldRequest, FaucetRequest, NodeMode,
-    OnionSubmitResponse, VerifyDisclosureRequest,
+    OnionSubmitResponse, VerifyDisclosureRequest, VerifyPqDisclosureRequest,
 };
 use crate::{MAX_BATCH_TXS, MAX_HTTP_BODY_BYTES};
 
@@ -128,6 +128,7 @@ pub fn node_route_max_body_bytes(path: &str) -> usize {
         "/api/tx" => 2 * 1024 * 1024,
         "/api/onion" => 64 * 1024,
         "/api/verify_disclosure" | "/api/demo/verify_disclosure" => 32 * 1024,
+        "/api/verify_pq_disclosure" => 8 * 1024,
         _ => 16 * 1024,
     }
 }
@@ -426,6 +427,7 @@ pub(crate) fn dispatch_post_rpc(
         "/api/verify_disclosure" | "/api/demo/verify_disclosure" => {
             handle_post_verify_disclosure(req, engine)
         }
+        "/api/verify_pq_disclosure" => handle_post_verify_pq_disclosure(req, engine),
         "/api/demo/shield"
         | "/api/demo/send"
         | "/api/demo/disclose"
@@ -1043,6 +1045,31 @@ fn handle_post_verify_disclosure(
         return RpcReply::poisoned_lock();
     };
     match guard.verify_disclosure(&vreq) {
+        Ok(resp) => RpcReply::json_ok(&resp),
+        Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
+    }
+}
+
+fn handle_post_verify_pq_disclosure(
+    req: &http::HttpRequest,
+    engine: &Arc<RwLock<NodeEngine>>,
+) -> RpcReply {
+    let Ok(vreq) = serde_json::from_slice::<VerifyPqDisclosureRequest>(&req.body) else {
+        return RpcReply::json_err(400, "400 Bad Request", "invalid verify_pq_disclosure JSON");
+    };
+    let requester_key = requester_ip_key(req);
+    {
+        let Ok(mut guard) = engine.write() else {
+            return RpcReply::poisoned_lock();
+        };
+        if let Err((status, msg)) = guard.check_disclosure_rate_limit(&requester_key) {
+            return RpcReply::from_engine_err(status, msg);
+        }
+    }
+    let Ok(guard) = engine.read() else {
+        return RpcReply::poisoned_lock();
+    };
+    match guard.verify_pq_disclosure(&vreq) {
         Ok(resp) => RpcReply::json_ok(&resp),
         Err(e) => RpcReply::json_err(400, "400 Bad Request", &e),
     }

@@ -14,9 +14,9 @@ use veylith_crypto::{
 use veylith_node::http;
 use veylith_node::{
     FinalizedTxRecord, HealthResponse, NodeStateResponse, NotesResponse,
-    TransparentAccountResponse, VerifyDisclosureRequest,
+    TransparentAccountResponse, VerifyDisclosureRequest, VerifyPqDisclosureRequest,
 };
-use veylith_wallet::{verify_disclosure_via_node, RpcClient};
+use veylith_wallet::{verify_disclosure_via_node, verify_pq_disclosure_via_node, RpcClient};
 
 const EMBEDDED_EXPLORER_HTML: &str = include_str!("explorer.html");
 const MAX_EXPLORER_BODY_BYTES: usize = 32 * 1024;
@@ -32,6 +32,7 @@ const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(1);
 fn explorer_route_max_body_bytes(path: &str) -> usize {
     match path {
         "/api/verify_disclosure" => MAX_DISCLOSURE_BODY_BYTES,
+        "/api/verify_pq_disclosure" => 8 * 1024,
         _ => MAX_EXPLORER_GET_BODY_BYTES,
     }
 }
@@ -304,6 +305,14 @@ impl ExplorerProxy {
         verify_disclosure_via_node(&self.client, req.leaf_index, &req.auditor, &req.proof)
     }
 
+    /// Forwards a public `VerifyPqDisclosureRequest` without modifying upstream ledger state.
+    pub fn verify_pq_disclosure(
+        &self,
+        req: &VerifyPqDisclosureRequest,
+    ) -> Result<veylith_node::VerifyPqDisclosureResponse, String> {
+        verify_pq_disclosure_via_node(&self.client, req)
+    }
+
     /// Reads an unshielded public/exchange account snapshot from the upstream node.
     pub fn fetch_transparent_account(
         &self,
@@ -464,6 +473,34 @@ fn handle_explorer_request(
                 return http::json_err(stream, "400 Bad Request", "invalid verify_disclosure JSON");
             };
             match proxy.verify_disclosure(&vreq) {
+                Ok(resp) => http::json_ok(stream, &resp),
+                Err(e) if e.contains("429") => http::json_err(stream, "429 Too Many Requests", &e),
+                Err(e) => http::json_err(stream, "400 Bad Request", &e),
+            }
+        }
+        ("POST", "/api/verify_pq_disclosure") => {
+            if req.body.len() > 8 * 1024 {
+                return http::json_err(
+                    stream,
+                    "413 Payload Too Large",
+                    "verify_pq_disclosure request body too large",
+                );
+            }
+            if let Err(wait) = proxy.check_verify_rate(&explorer_requester_key(&req)) {
+                return http::json_err(
+                    stream,
+                    "429 Too Many Requests",
+                    &format!("explorer disclosure verify rate limit exceeded; retry in {wait}s"),
+                );
+            }
+            let Ok(vreq) = serde_json::from_slice::<VerifyPqDisclosureRequest>(&req.body) else {
+                return http::json_err(
+                    stream,
+                    "400 Bad Request",
+                    "invalid verify_pq_disclosure JSON",
+                );
+            };
+            match proxy.verify_pq_disclosure(&vreq) {
                 Ok(resp) => http::json_ok(stream, &resp),
                 Err(e) if e.contains("429") => http::json_err(stream, "429 Too Many Requests", &e),
                 Err(e) => http::json_err(stream, "400 Bad Request", &e),

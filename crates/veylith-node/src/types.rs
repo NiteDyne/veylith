@@ -473,6 +473,27 @@ pub struct VerifyDisclosureResponse {
     pub recipient_address: String,
 }
 
+/// Request payload for `POST /api/verify_pq_disclosure` proving ownership and value of a
+/// `VeyNote v2` PQ shielded note without exposing `spend_sk`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyPqDisclosureRequest {
+    pub leaf_index: usize,
+    pub owner_pk: [u64; 4],
+    pub value_motes: u64,
+    pub rho: u64,
+    pub rcm: u64,
+}
+
+/// Response payload for `POST /api/verify_pq_disclosure`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyPqDisclosureResponse {
+    pub verified: bool,
+    pub leaf_index: usize,
+    pub note_commitment: [u64; 4],
+    pub owner_pk: [u64; 4],
+    pub value_motes: u64,
+}
+
 /// Response payload for `POST /api/demo/equivocate`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EquivocateResponse {

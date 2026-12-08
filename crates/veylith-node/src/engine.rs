@@ -7514,6 +7514,50 @@ impl NodeEngine {
         }
     }
 
+    /// Verifies a scoped `VeyNote v2` post-quantum payment disclosure opening against public
+    /// `pq_committed_outputs` without requiring `spend_sk`.
+    pub fn verify_pq_disclosure(
+        &self,
+        req: &VerifyPqDisclosureRequest,
+    ) -> Result<VerifyPqDisclosureResponse, String> {
+        let indexed = self
+            .ledger
+            .pq_committed_outputs
+            .get(req.leaf_index)
+            .ok_or_else(|| format!("unknown PQ note leaf index {}", req.leaf_index))?;
+        let modulus = veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
+        let canonical = req.owner_pk.iter().all(|&limb| limb < modulus)
+            && req.rho < modulus
+            && req.rcm < modulus
+            && req.value_motes > 0
+            && req.value_motes <= veylith_prover::MAX_NOTE_V2_VALUE;
+        if canonical {
+            let expected_cm = veylith_prover::compute_note_commitment(
+                req.owner_pk,
+                req.value_motes,
+                0,
+                req.rho,
+                req.rcm,
+            );
+            if expected_cm == indexed.output.note_commitment {
+                return Ok(VerifyPqDisclosureResponse {
+                    verified: true,
+                    leaf_index: req.leaf_index,
+                    note_commitment: indexed.output.note_commitment,
+                    owner_pk: req.owner_pk,
+                    value_motes: req.value_motes,
+                });
+            }
+        }
+        Ok(VerifyPqDisclosureResponse {
+            verified: false,
+            leaf_index: req.leaf_index,
+            note_commitment: indexed.output.note_commitment,
+            owner_pk: [0u64; 4],
+            value_motes: 0,
+        })
+    }
+
     /// Simulates a live Byzantine double-sign by an active validator and burns its confidential stake.
     pub fn trigger_equivocation(&mut self) -> Result<EquivocateResponse, String> {
         let active = self.active_validator_indices();

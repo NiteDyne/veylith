@@ -6849,3 +6849,113 @@ fn detached_pq_checkpoint_stays_compact_rejects_tampered_notes_and_syncs_observe
         "observer must hydrate detached PQ checkpoint via P2P paginated PqNotesPage"
     );
 }
+
+#[test]
+fn verify_pq_disclosure_validates_opening_and_rejects_tamper_or_non_canonical_limbs() {
+    use veylith_crypto::poseidon2::GOLDILOCKS_MODULUS;
+    use veylith_crypto::pq_kem::HybridKemKeypair;
+    use veylith_crypto::{
+        DeterministicRng, EncryptedMemo, TrapdoorValidatorKey, MEMO_PLAINTEXT_LEN,
+    };
+    use veylith_ledger::{IndexedPqOutput, PqShieldedOutput};
+
+    let mut rng = DeterministicRng::from_seed(14_501);
+    let cl_vals: Vec<TrapdoorValidatorKey> = (0..4)
+        .map(|_| TrapdoorValidatorKey::generate(&mut rng))
+        .collect();
+    let pq_vals: Vec<veylith_crypto::MlDsa65Keypair> = (0..4usize)
+        .map(|i| {
+            let mut s = [0u8; 32];
+            s[0] = (i as u8) + 141;
+            s[31] = 0xD1;
+            veylith_crypto::MlDsa65Keypair::from_seed(&s).expect("pq val")
+        })
+        .collect();
+    let faucet_kp = veylith_crypto::MlDsa65Keypair::from_seed(&[0xD2; 32]).expect("faucet");
+    let mut eng = NodeEngine::new_with_store_and_faucet_pq_full(
+        NodeConfig {
+            seed: 14_501,
+            mode: NodeMode::Testnet,
+            enable_faucet: false,
+            faucet_cooldown_secs: 0,
+            max_faucet_vylt: 100,
+            validator_slots: None,
+            epoch_rounds: Some(64),
+        },
+        None,
+        cl_vals,
+        pq_vals,
+        None,
+        Some(faucet_kp.clone()),
+        None,
+        true,
+    )
+    .expect("boot pq node");
+
+    let kem = HybridKemKeypair::generate(&mut rng).expect("kem");
+    let (_, ct) = kem.public_key().encapsulate(&mut rng).expect("encapsulate");
+    let owner_pk = [11u64, 22, 33, 44];
+    let value_motes = 2 * veylith_ledger::MOTES_PER_VYLT;
+    let rho = 777u64;
+    let rcm = 888u64;
+    let cm = veylith_prover::compute_note_commitment(owner_pk, value_motes, 0, rho, rcm);
+
+    let mut snap = eng.ledger.to_snapshot();
+    let mut tree = veylith_prover::FcmpTree::default();
+    let r0 = tree.root();
+    tree.append(cm).expect("append");
+    let r1 = tree.root();
+    snap.pq_committed_outputs.push(IndexedPqOutput {
+        leaf_index: 0,
+        output: PqShieldedOutput {
+            note_commitment: cm,
+            kem_ct: ct,
+            memo: EncryptedMemo {
+                ciphertext: vec![0xAA; MEMO_PLAINTEXT_LEN],
+                tag: [0xBB; 32],
+            },
+        },
+    });
+    let acct = snap
+        .transparent_accounts
+        .iter_mut()
+        .find(|(id, _)| *id == faucet_kp.account_id())
+        .expect("faucet acct");
+    acct.1.balance_motes -= value_motes;
+    snap.pq_shielded_pool_motes += value_motes;
+    snap.valid_fcmp_roots = vec![r0, r1];
+    eng.ledger = veylith_ledger::LedgerState::from_snapshot(snap).expect("load snap");
+
+    let valid_req = VerifyPqDisclosureRequest {
+        leaf_index: 0,
+        owner_pk,
+        value_motes,
+        rho,
+        rcm,
+    };
+    let ok = eng.verify_pq_disclosure(&valid_req).expect("verify ok");
+    assert!(ok.verified);
+    assert_eq!(ok.value_motes, value_motes);
+    assert_eq!(ok.owner_pk, owner_pk);
+    assert_eq!(ok.note_commitment, cm);
+
+    // Wrong value must return verified=false.
+    let mut wrong_val = valid_req.clone();
+    wrong_val.value_motes += 1;
+    assert!(!eng.verify_pq_disclosure(&wrong_val).unwrap().verified);
+
+    // Non-canonical Goldilocks limb must return verified=false even if reduced mod p matches.
+    let mut non_canon = valid_req.clone();
+    non_canon.rho = GOLDILOCKS_MODULUS + rho;
+    assert!(!eng.verify_pq_disclosure(&non_canon).unwrap().verified);
+
+    // Value exceeding 59-bit bound or zero must return verified=false.
+    let mut zero_val = valid_req.clone();
+    zero_val.value_motes = 0;
+    assert!(!eng.verify_pq_disclosure(&zero_val).unwrap().verified);
+
+    // Out-of-bounds leaf index returns Err.
+    let mut bad_leaf = valid_req;
+    bad_leaf.leaf_index = 99;
+    assert!(eng.verify_pq_disclosure(&bad_leaf).is_err());
+}

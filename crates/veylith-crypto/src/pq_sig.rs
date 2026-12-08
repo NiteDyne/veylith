@@ -387,6 +387,25 @@ impl MlDsa65Keypair {
         Ok(Self::from_seed_unchecked(seed))
     }
 
+    /// Deterministically derives a hardened child `ML-DSA-65` keypair (`VYLTP...` sub-address)
+    /// from a non-zero 32-byte master seed and 32-bit child index using domain-separated BLAKE3.
+    pub fn derive_child(
+        master_seed: &[u8; MLDSA65_SEED_LEN],
+        index: u32,
+    ) -> Result<Self, PqSigError> {
+        if *master_seed == [0u8; MLDSA65_SEED_LEN] {
+            return Err(PqSigError::InvalidSeed);
+        }
+        let mut child_seed = Zeroizing::new(hash32(
+            b"veylith.mldsa65.hd_child.v1",
+            &[master_seed.as_slice(), &index.to_le_bytes()],
+        ));
+        if *child_seed == [0u8; MLDSA65_SEED_LEN] {
+            child_seed[0] = 1;
+        }
+        Self::from_seed(&child_seed)
+    }
+
     fn from_seed_unchecked(seed: &[u8; MLDSA65_SEED_LEN]) -> Self {
         let (pk_raw, sk_raw) = ml_dsa_65::KG::keygen_from_seed(seed);
         let pk_arr = Box::new(pk_raw.into_bytes());
@@ -476,6 +495,32 @@ mod tests {
             MlDsa65Keypair::from_seed(&[0u8; 32]).unwrap_err(),
             PqSigError::InvalidSeed
         );
+        assert_eq!(
+            MlDsa65Keypair::derive_child(&[0u8; 32], 0).unwrap_err(),
+            PqSigError::InvalidSeed
+        );
+
+        let master = [0x42u8; MLDSA65_SEED_LEN];
+        let c0a = MlDsa65Keypair::derive_child(&master, 0).expect("child 0");
+        let c0b = MlDsa65Keypair::derive_child(&master, 0).expect("child 0 deterministic");
+        let c1 = MlDsa65Keypair::derive_child(&master, 1).expect("child 1");
+        assert_eq!(c0a.account_id(), c0b.account_id());
+        assert_ne!(c0a.account_id(), c1.account_id());
+        assert_ne!(
+            c0a.account_id(),
+            MlDsa65Keypair::from_seed(&master).unwrap().account_id()
+        );
+        let addr0 = c0a.public_key().transparent_address();
+        assert_eq!(
+            crate::parse_transparent_address(&addr0).expect("valid VYLTP child"),
+            c0a.account_id()
+        );
+        let child_sig = c0a
+            .sign(&mut rng, MLDSA65_TRANSPARENT_TX_DOMAIN, b"cex-sweep")
+            .expect("child sign");
+        assert!(c0a
+            .public_key()
+            .verify(MLDSA65_TRANSPARENT_TX_DOMAIN, b"cex-sweep", &child_sig));
 
         let msg = b"veylith-mldsa65-test-payload";
         let sig = kp

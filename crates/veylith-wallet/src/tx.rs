@@ -29,7 +29,7 @@ use veylith_ledger::{
 };
 use veylith_node::{
     NotesResponse, PqNotesResponse, SubmitTxResponse, VerifyDisclosureRequest,
-    VerifyDisclosureResponse,
+    VerifyDisclosureResponse, VerifyPqDisclosureRequest, VerifyPqDisclosureResponse,
 };
 use veylith_prover::{
     bytes32_to_fcmp_digest, compute_note_commitment, compute_nullifier, prove_note_v2_transfer,
@@ -1048,6 +1048,36 @@ pub fn verify_disclosure_via_node(
     )
 }
 
+/// Builds a scoped `VeyNote v2` post-quantum payment disclosure opening for `leaf_index` owned by
+/// `entry` without exposing `spend_sk`.
+pub fn create_pq_disclosure(
+    client: &RpcClient,
+    entry: &crate::WalletEntry,
+    leaf_index: usize,
+) -> Result<VerifyPqDisclosureRequest, String> {
+    let notes = client.fetch_pq_notes()?;
+    let owned = scan_pq_notes(entry, &notes)?;
+    let target = owned
+        .into_iter()
+        .find(|n| n.leaf_index == leaf_index)
+        .ok_or_else(|| format!("PQ note leaf #{leaf_index} is not owned by this wallet"))?;
+    Ok(VerifyPqDisclosureRequest {
+        leaf_index,
+        owner_pk: entry.pq_note_owner_pk()?,
+        value_motes: target.value_motes,
+        rho: target.rho,
+        rcm: target.rcm,
+    })
+}
+
+/// Verifies a scoped `VeyNote v2` post-quantum payment disclosure against public chain state on `client`.
+pub fn verify_pq_disclosure_via_node(
+    client: &RpcClient,
+    req: &VerifyPqDisclosureRequest,
+) -> Result<VerifyPqDisclosureResponse, String> {
+    client.post_json("/api/verify_pq_disclosure", req)
+}
+
 /// Shields exact `amount_motes` to `recipient` via `client` using the node's recommended base fee.
 pub fn shield_to_address_motes(
     rng: &mut impl CryptoRngCore,
@@ -1209,6 +1239,37 @@ fn build_pq_output(
     ))
 }
 
+/// Builds and signs a post-quantum `VeyTx::PqTransparent` transfer (`ML-DSA-65`, suite v2)
+/// completely offline without querying a node (for air-gapped / HSM exchange custody).
+pub fn build_pq_transparent_tx_offline(
+    rng: &mut impl CryptoRngCore,
+    sender: &MlDsa65Keypair,
+    nonce: u64,
+    to_pubkey: [u8; 32],
+    amount_motes: u64,
+    fee_motes: u64,
+    memo_tag: Option<u64>,
+) -> Result<VeyTx, String> {
+    let _needed = validate_amount_and_needed(amount_motes, fee_motes)?;
+    let sender_id = sender.account_id();
+    let outputs = vec![TransparentOutput {
+        to_pubkey,
+        amount_motes,
+        memo_tag,
+    }];
+    let binding = compute_pq_transparent_tx_binding(&sender_id, nonce, &outputs, fee_motes);
+    let sig = sender
+        .sign(rng, MLDSA65_TRANSPARENT_TX_DOMAIN, &binding)
+        .map_err(|e| format!("ML-DSA-65 signing failed: {e}"))?;
+    Ok(VeyTx::PqTransparent {
+        from_pubkey: Box::new(sender.public_key()),
+        nonce,
+        outputs,
+        fee_motes,
+        signature: Box::new(sig),
+    })
+}
+
 /// Builds a signed post-quantum `VeyTx::PqTransparent` transfer (`ML-DSA-65`, suite v2).
 pub fn build_pq_transparent_tx(
     rng: &mut impl CryptoRngCore,
@@ -1230,22 +1291,15 @@ pub fn build_pq_transparent_tx(
             format_vylt(needed)
         ));
     }
-    let outputs = vec![TransparentOutput {
+    build_pq_transparent_tx_offline(
+        rng,
+        sender,
+        acct.nonce,
         to_pubkey,
         amount_motes,
-        memo_tag,
-    }];
-    let binding = compute_pq_transparent_tx_binding(&sender_id, acct.nonce, &outputs, fee_motes);
-    let sig = sender
-        .sign(rng, MLDSA65_TRANSPARENT_TX_DOMAIN, &binding)
-        .map_err(|e| format!("ML-DSA-65 signing failed: {e}"))?;
-    Ok(VeyTx::PqTransparent {
-        from_pubkey: Box::new(sender.public_key()),
-        nonce: acct.nonce,
-        outputs,
         fee_motes,
-        signature: Box::new(sig),
-    })
+        memo_tag,
+    )
 }
 
 /// Builds a signed `VeyTx::PqShield` moving funds from an `ML-DSA-65` public account into `VeyNote v2`.
